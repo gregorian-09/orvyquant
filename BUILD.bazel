@@ -1,0 +1,18 @@
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+
+py_library(
+    name = "engine",
+    srcs = [
+        "orvyquant/__init__.py",
+        "orvyquant/engine.py",
+        "orvyquant/events.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+py_binary(
+    name = "demo",
+    srcs = ["orvyquant/demo.py"],
+    main = "orvyquant/demo.py",
+    deps = [":engine"],
+)

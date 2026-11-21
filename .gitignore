@@ -1,0 +1,23 @@
+# Workspace and local settings
+/.agents/
+/.aws/
+/.codex/
+/.orvyquant-git/
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+
+# Bazel
+/bazel-*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+
+# OS metadata
+.DS_Store
