@@ -1,18 +1,16 @@
-load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 
-py_library(
+cc_library(
     name = "engine",
-    srcs = [
-        "orvyquant/__init__.py",
-        "orvyquant/engine.py",
-        "orvyquant/events.py",
+    hdrs = [
+        "orvyquant/engine.hpp",
+        "orvyquant/events.hpp",
     ],
     visibility = ["//visibility:public"],
 )
 
-py_binary(
+cc_binary(
     name = "demo",
-    srcs = ["orvyquant/demo.py"],
-    main = "orvyquant/demo.py",
+    srcs = ["orvyquant/demo.cpp"],
     deps = [":engine"],
 )

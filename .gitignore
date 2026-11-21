@@ -12,12 +12,10 @@
 # Bazel
 /bazel-*
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-.coverage
+# C++
+*.o
+*.obj
+/build/
 
 # OS metadata
 .DS_Store
