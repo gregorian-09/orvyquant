@@ -4,6 +4,7 @@ cc_library(
     name = "engine",
     hdrs = [
         "orvyquant/engine.hpp",
+        "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/events.hpp",
         "orvyquant/domain/instrument.hpp",
         "orvyquant/domain/instrument_catalog.hpp",
@@ -40,5 +41,11 @@ cc_test(
 cc_test(
     name = "tick_size_test",
     srcs = ["orvyquant/domain/tests/tick_size_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "result_test",
+    srcs = ["orvyquant/domain/tests/result_test.cpp"],
     deps = [":engine"],
 )

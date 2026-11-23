@@ -3,6 +3,7 @@
 /.aws/
 /.codex/
 /.orvyquant-git/
+/.clwb/
 .env
 .env.*
 !.env.example
