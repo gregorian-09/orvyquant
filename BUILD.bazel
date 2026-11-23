@@ -31,6 +31,7 @@ cc_library(
         "orvyquant/domain/headers/depth_update.hpp",
         "orvyquant/domain/headers/fill.hpp",
         "orvyquant/domain/headers/market_timestamp.hpp",
+        "orvyquant/domain/headers/money.hpp",
         "orvyquant/domain/headers/numeric_constraints.hpp",
         "orvyquant/domain/headers/ohlc_bar.hpp",
         "orvyquant/domain/headers/order_id.hpp",
@@ -104,6 +105,12 @@ cc_test(
 cc_test(
     name = "legacy_include_test",
     srcs = ["orvyquant/domain/tests/legacy_include_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "money_test",
+    srcs = ["orvyquant/domain/tests/money_test.cpp"],
     deps = [":engine"],
 )
 

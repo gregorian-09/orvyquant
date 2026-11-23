@@ -4,7 +4,6 @@
 #include "orvyquant/domain/headers/numeric_constraints.hpp"
 
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <type_traits>
 
@@ -66,16 +65,8 @@ namespace orvyquant {
          */
         template <detail::NonBooleanInteger Integer>
         [[nodiscard]] static constexpr std::optional<Price> from_scaled_units(Integer units) noexcept {
-            using Limits = std::numeric_limits<std::int64_t>;
-            if constexpr (std::numeric_limits<Integer>::digits > Limits::digits) {
-                if constexpr (std::is_signed_v<Integer>) {
-                    if (units < static_cast<Integer>(Limits::min())) {
-                        return std::nullopt;
-                    }
-                }
-                if (units > static_cast<Integer>(Limits::max())) {
-                    return std::nullopt;
-                }
+            if (!detail::fits_signed_64(units)) {
+                return std::nullopt;
             }
             return Price{static_cast<std::int64_t>(units)};
         }
