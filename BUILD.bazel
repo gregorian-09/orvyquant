@@ -29,6 +29,7 @@ cc_library(
         "orvyquant/domain/headers/depth_book.hpp",
         "orvyquant/domain/headers/depth_snapshot.hpp",
         "orvyquant/domain/headers/depth_update.hpp",
+        "orvyquant/domain/headers/fee_posting.hpp",
         "orvyquant/domain/headers/fill.hpp",
         "orvyquant/domain/headers/market_timestamp.hpp",
         "orvyquant/domain/headers/money.hpp",
@@ -82,6 +83,12 @@ cc_test(
 cc_test(
     name = "depth_update_test",
     srcs = ["orvyquant/domain/tests/depth_update_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "fee_posting_test",
+    srcs = ["orvyquant/domain/tests/fee_posting_test.cpp"],
     deps = [":engine"],
 )
 
