@@ -26,8 +26,16 @@ int main() {
 
     const auto timestamp = sys_days{2025y / January / 2} + hours{15};
     const std::array events{
-        MarketEvent{timestamp, eur_usd, 1'035'000},
-        MarketEvent{timestamp, aapl, 243'850'000},
+        MarketEvent{
+            .timestamp = timestamp,
+            .price_millionths = 1'035'000,
+            .instrument_id = eur_usd,
+        },
+        MarketEvent{
+            .timestamp = timestamp,
+            .price_millionths = 243'850'000,
+            .instrument_id = aapl,
+        },
     };
 
     orvyquant::replay(events, [&instruments](const MarketEvent& event) {

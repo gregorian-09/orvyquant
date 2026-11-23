@@ -12,8 +12,8 @@ namespace orvyquant {
     /// A price observation for an instrument in the replay's catalog.
     struct MarketEvent {
         std::chrono::sys_time<std::chrono::nanoseconds> timestamp{}; ///< System time since the Unix epoch.
-        InstrumentId instrument_id{}; ///< Instrument whose price was observed.
         std::int64_t price_millionths{}; ///< Price in millionths of the quoted unit.
+        InstrumentId instrument_id{}; ///< Instrument whose price was observed.
     };
 
     static_assert(sizeof(MarketEvent) <= 24, "MarketEvent exceeded its size budget");
