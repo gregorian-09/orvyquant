@@ -41,8 +41,8 @@ int main() {
         return 1;
     }
 
-    const auto timestamp = sys_days{2025y / January / 2} + hours{15};
-    const std::array events{
+    constexpr auto timestamp = sys_days{2025y / January / 2} + hours{15};
+    constexpr std::array events{
         MarketEvent{
             .timestamp = timestamp,
             .price = Price::from_scaled_units(103'500).value(),
