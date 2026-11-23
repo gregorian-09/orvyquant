@@ -21,6 +21,8 @@ cc_library(
     hdrs = [
         "orvyquant/engine.hpp",
         "orvyquant/domain/headers/decimal_price.hpp",
+        "orvyquant/domain/headers/numeric_constraints.hpp",
+        "orvyquant/domain/headers/quantity.hpp",
         "orvyquant/domain/headers/result.hpp",
     ] + _LEGACY_DOMAIN_HEADERS,
     visibility = ["//visibility:public"],
@@ -54,6 +56,12 @@ cc_test(
 cc_test(
     name = "price_test",
     srcs = ["orvyquant/domain/tests/price_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "quantity_test",
+    srcs = ["orvyquant/domain/tests/quantity_test.cpp"],
     deps = [":engine"],
 )
 

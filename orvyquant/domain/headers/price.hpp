@@ -1,18 +1,14 @@
 #ifndef ORVYQUANT_DOMAIN_PRICE_HPP
 #define ORVYQUANT_DOMAIN_PRICE_HPP
 
-#include <concepts>
+#include "orvyquant/domain/headers/numeric_constraints.hpp"
+
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <type_traits>
 
 namespace orvyquant {
-
-    namespace detail {
-        template <typename T>
-        concept NonBooleanInteger = std::integral<T> && !std::same_as<std::remove_cv_t<T>, bool>;
-    }
 
     /// Number of decimal places used by an instrument's quoted prices.
     class PriceScale {
