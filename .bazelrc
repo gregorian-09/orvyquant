@@ -1,1 +1,8 @@
+# Keep CLion's generated aspect packages out of recursive build, test, and query.
+# The CLion-specific Bazel launcher lifts this setting for IDE aspect invocations.
+common --deleted_packages=.clwb/aspects/intellij/common
+common --deleted_packages=.clwb/aspects/intellij/config
+common --deleted_packages=.clwb/aspects/intellij/intellij
+common --deleted_packages=.clwb/aspects/intellij/modules
+
 build --cxxopt=-std=c++23
