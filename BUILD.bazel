@@ -6,6 +6,7 @@ cc_library(
         "orvyquant/engine.hpp",
         "orvyquant/domain/events.hpp",
         "orvyquant/domain/instrument.hpp",
+        "orvyquant/domain/instrument_catalog.hpp",
         "orvyquant/domain/price.hpp",
         "orvyquant/domain/tick_size.hpp",
     ],
@@ -15,6 +16,12 @@ cc_library(
 cc_binary(
     name = "demo",
     srcs = ["orvyquant/demo.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "instrument_catalog_test",
+    srcs = ["orvyquant/domain/tests/instrument_catalog_test.cpp"],
     deps = [":engine"],
 )
 

@@ -1,17 +1,18 @@
 #include "orvyquant/engine.hpp"
 #include "orvyquant/domain/events.hpp"
 #include "orvyquant/domain/instrument.hpp"
+#include "orvyquant/domain/instrument_catalog.hpp"
 #include "orvyquant/domain/price.hpp"
 
 #include <array>
 #include <chrono>
 #include <print>
-#include <unordered_map>
+#include <stdexcept>
 
 int main() {
     using namespace std::chrono;
     using orvyquant::AssetClass;
-    using orvyquant::Instrument;
+    using orvyquant::InstrumentCatalog;
     using orvyquant::InstrumentId;
     using orvyquant::MarketEvent;
     using orvyquant::Price;
@@ -24,10 +25,11 @@ int main() {
     constexpr auto aapl_symbol = Symbol::parse("AAPL").value();
     constexpr auto forex_scale = PriceScale::from_decimal_places(5).value();
     constexpr auto stock_scale = PriceScale::from_decimal_places(2).value();
-    const std::unordered_map<InstrumentId, Instrument> instruments{
-        {eur_usd, {eur_usd_symbol, AssetClass::Forex, forex_scale}},
-        {aapl, {aapl_symbol, AssetClass::Stock, stock_scale}},
-    };
+    InstrumentCatalog instruments;
+    if (!instruments.insert(eur_usd, {eur_usd_symbol, AssetClass::Forex, forex_scale}) ||
+        !instruments.insert(aapl, {aapl_symbol, AssetClass::Stock, stock_scale})) {
+        return 1;
+    }
 
     const auto timestamp = sys_days{2025y / January / 2} + hours{15};
     const std::array events{
@@ -44,11 +46,14 @@ int main() {
     };
 
     orvyquant::replay(events, [&instruments](const MarketEvent& event) {
-        const auto& instrument = instruments.at(event.instrument_id);
+        const auto* instrument = instruments.find(event.instrument_id);
+        if (instrument == nullptr) {
+            throw std::logic_error("Demo event references an unknown instrument");
+        }
         std::println("{:%FT%T}Z {} {} (decimal scale {})",
                      floor<seconds>(event.timestamp),
-                     instrument.symbol.view(),
+                     instrument->symbol.view(),
                      event.price.scaled_units(),
-                     instrument.price_scale.decimal_places());
+                     instrument->price_scale.decimal_places());
     });
 }
