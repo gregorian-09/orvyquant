@@ -17,10 +17,14 @@ cc_library(
 
 cc_library(
     name = "engine",
-    srcs = ["orvyquant/domain/source/decimal_price.cpp"],
+    srcs = [
+        "orvyquant/domain/source/decimal_price.cpp",
+        "orvyquant/domain/source/depth_book.cpp",
+    ],
     hdrs = [
         "orvyquant/engine.hpp",
         "orvyquant/domain/headers/decimal_price.hpp",
+        "orvyquant/domain/headers/depth_book.hpp",
         "orvyquant/domain/headers/depth_snapshot.hpp",
         "orvyquant/domain/headers/depth_update.hpp",
         "orvyquant/domain/headers/numeric_constraints.hpp",
@@ -35,6 +39,12 @@ cc_library(
 cc_binary(
     name = "demo",
     srcs = ["orvyquant/demo.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "depth_book_test",
+    srcs = ["orvyquant/domain/tests/depth_book_test.cpp"],
     deps = [":engine"],
 )
 
