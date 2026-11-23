@@ -1,7 +1,7 @@
 #include "orvyquant/engine.hpp"
 #include "orvyquant/domain/headers/events.hpp"
 #include "orvyquant/domain/headers/instrument.hpp"
-#include "orvyquant/domain/instrument_catalog.hpp"
+#include "orvyquant/domain/headers/instrument_catalog.hpp"
 #include "orvyquant/domain/headers/price.hpp"
 
 #include <array>
@@ -12,6 +12,7 @@
 int main() {
     using namespace std::chrono;
     using orvyquant::AssetClass;
+    using orvyquant::Instrument;
     using orvyquant::InstrumentCatalog;
     using orvyquant::InstrumentId;
     using orvyquant::MarketEvent;
@@ -25,9 +26,18 @@ int main() {
     constexpr auto aapl_symbol = Symbol::parse("AAPL").value();
     constexpr auto forex_scale = PriceScale::from_decimal_places(5).value();
     constexpr auto stock_scale = PriceScale::from_decimal_places(2).value();
+    constexpr Instrument forex{
+        .symbol = eur_usd_symbol,
+        .asset_class = AssetClass::Forex,
+        .price_scale = forex_scale,
+    };
+    constexpr Instrument stock{
+        .symbol = aapl_symbol,
+        .asset_class = AssetClass::Stock,
+        .price_scale = stock_scale,
+    };
     InstrumentCatalog instruments;
-    if (!instruments.insert(eur_usd, {eur_usd_symbol, AssetClass::Forex, forex_scale}) ||
-        !instruments.insert(aapl, {aapl_symbol, AssetClass::Stock, stock_scale})) {
+    if (!instruments.insert(eur_usd, forex) || !instruments.insert(aapl, stock)) {
         return 1;
     }
 
