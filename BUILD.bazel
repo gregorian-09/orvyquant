@@ -23,6 +23,7 @@ cc_library(
     ],
     hdrs = [
         "orvyquant/engine.hpp",
+        "orvyquant/domain/headers/bar_event.hpp",
         "orvyquant/domain/headers/bar_interval.hpp",
         "orvyquant/domain/headers/decimal_price.hpp",
         "orvyquant/domain/headers/depth_book.hpp",
@@ -43,6 +44,12 @@ cc_library(
 cc_binary(
     name = "demo",
     srcs = ["orvyquant/demo.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "bar_event_test",
+    srcs = ["orvyquant/domain/tests/bar_event_test.cpp"],
     deps = [":engine"],
 )
 
