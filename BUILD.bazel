@@ -24,6 +24,7 @@ cc_library(
         "orvyquant/domain/headers/numeric_constraints.hpp",
         "orvyquant/domain/headers/quantity.hpp",
         "orvyquant/domain/headers/result.hpp",
+        "orvyquant/domain/headers/top_of_book.hpp",
     ] + _LEGACY_DOMAIN_HEADERS,
     visibility = ["//visibility:public"],
     deps = [":domain_legacy_includes"],
@@ -86,5 +87,11 @@ cc_test(
 cc_test(
     name = "result_monadic_test",
     srcs = ["orvyquant/domain/tests/result_monadic_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "top_of_book_test",
+    srcs = ["orvyquant/domain/tests/top_of_book_test.cpp"],
     deps = [":engine"],
 )
