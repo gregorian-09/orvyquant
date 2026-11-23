@@ -21,6 +21,7 @@ cc_library(
     hdrs = [
         "orvyquant/engine.hpp",
         "orvyquant/domain/headers/decimal_price.hpp",
+        "orvyquant/domain/headers/depth_snapshot.hpp",
         "orvyquant/domain/headers/depth_update.hpp",
         "orvyquant/domain/headers/numeric_constraints.hpp",
         "orvyquant/domain/headers/quantity.hpp",
@@ -34,6 +35,12 @@ cc_library(
 cc_binary(
     name = "demo",
     srcs = ["orvyquant/demo.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "depth_snapshot_test",
+    srcs = ["orvyquant/domain/tests/depth_snapshot_test.cpp"],
     deps = [":engine"],
 )
 
