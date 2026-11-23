@@ -7,6 +7,7 @@ cc_library(
         "orvyquant/domain/events.hpp",
         "orvyquant/domain/instrument.hpp",
         "orvyquant/domain/price.hpp",
+        "orvyquant/domain/tick_size.hpp",
     ],
     visibility = ["//visibility:public"],
 )
@@ -26,5 +27,11 @@ cc_test(
 cc_test(
     name = "price_test",
     srcs = ["orvyquant/domain/tests/price_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "tick_size_test",
+    srcs = ["orvyquant/domain/tests/tick_size_test.cpp"],
     deps = [":engine"],
 )
