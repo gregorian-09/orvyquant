@@ -1,12 +1,18 @@
 #ifndef ORVYQUANT_DOMAIN_PRICE_HPP
 #define ORVYQUANT_DOMAIN_PRICE_HPP
 
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <type_traits>
 
 namespace orvyquant {
+
+    namespace detail {
+        template <typename T>
+        concept NonBooleanInteger = std::integral<T> && !std::same_as<std::remove_cv_t<T>, bool>;
+    }
 
     /// Number of decimal places used by an instrument's quoted prices.
     class PriceScale {
@@ -19,8 +25,7 @@ namespace orvyquant {
          * @param decimal_places Number of places after the decimal point.
          * @return The scale, or `std::nullopt` outside the inclusive range 0 to 18.
          */
-        template <typename Integer,
-                  std::enable_if_t<std::is_integral_v<Integer> && !std::is_same_v<Integer, bool>, int> = 0>
+        template <detail::NonBooleanInteger Integer>
         [[nodiscard]] static constexpr std::optional<PriceScale> from_decimal_places(
             Integer decimal_places) noexcept {
             if constexpr (std::is_signed_v<Integer>) {
@@ -63,8 +68,7 @@ namespace orvyquant {
          * @param units Signed or unsigned count of the instrument's smallest decimal unit.
          * @return The price, or `std::nullopt` if `units` is outside the signed 64-bit range.
          */
-        template <typename Integer,
-                  std::enable_if_t<std::is_integral_v<Integer> && !std::is_same_v<Integer, bool>, int> = 0>
+        template <detail::NonBooleanInteger Integer>
         [[nodiscard]] static constexpr std::optional<Price> from_scaled_units(Integer units) noexcept {
             using Limits = std::numeric_limits<std::int64_t>;
             if constexpr (std::numeric_limits<Integer>::digits > Limits::digits) {

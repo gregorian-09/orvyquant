@@ -2,8 +2,10 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 
 cc_library(
     name = "engine",
+    srcs = ["orvyquant/domain/source/decimal_price.cpp"],
     hdrs = [
         "orvyquant/engine.hpp",
+        "orvyquant/domain/headers/decimal_price.hpp",
         "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/events.hpp",
         "orvyquant/domain/instrument.hpp",
@@ -47,5 +49,17 @@ cc_test(
 cc_test(
     name = "result_test",
     srcs = ["orvyquant/domain/tests/result_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "decimal_price_test",
+    srcs = ["orvyquant/domain/tests/decimal_price_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "result_monadic_test",
+    srcs = ["orvyquant/domain/tests/result_monadic_test.cpp"],
     deps = [":engine"],
 )
