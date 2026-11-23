@@ -33,7 +33,8 @@ namespace orvyquant {
          * @brief Starts tracking an accepted order with zero executed quantity.
          * @param id The order's unique identifier within the run.
          * @param request The accepted request, copied into the order.
-         * @pre The engine has completed acceptance checks for the request.
+         * @pre The engine has completed acceptance checks and reserved the ID
+         *      for this order. Use `OrderSubmissions` to accept retryable requests.
          * @return A working order with the full requested quantity open.
          */
         [[nodiscard]] static constexpr WorkingOrder from_accepted(
