@@ -29,10 +29,13 @@ cc_library(
         "orvyquant/domain/headers/depth_book.hpp",
         "orvyquant/domain/headers/depth_snapshot.hpp",
         "orvyquant/domain/headers/depth_update.hpp",
+        "orvyquant/domain/headers/fill.hpp",
         "orvyquant/domain/headers/market_timestamp.hpp",
         "orvyquant/domain/headers/numeric_constraints.hpp",
         "orvyquant/domain/headers/ohlc_bar.hpp",
+        "orvyquant/domain/headers/order_id.hpp",
         "orvyquant/domain/headers/order_request.hpp",
+        "orvyquant/domain/headers/order_side.hpp",
         "orvyquant/domain/headers/quantity.hpp",
         "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/headers/top_of_book.hpp",
@@ -75,6 +78,12 @@ cc_test(
 cc_test(
     name = "depth_update_test",
     srcs = ["orvyquant/domain/tests/depth_update_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "fill_test",
+    srcs = ["orvyquant/domain/tests/fill_test.cpp"],
     deps = [":engine"],
 )
 

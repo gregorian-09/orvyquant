@@ -2,6 +2,7 @@
 #define ORVYQUANT_DOMAIN_ORDER_REQUEST_HPP
 
 #include "orvyquant/domain/headers/instrument.hpp"
+#include "orvyquant/domain/headers/order_side.hpp"
 #include "orvyquant/domain/headers/price.hpp"
 #include "orvyquant/domain/headers/quantity.hpp"
 
@@ -11,18 +12,15 @@
 
 namespace orvyquant {
 
-    /// Direction of a requested trade.
-    enum class OrderSide : std::uint8_t { Buy, Sell };
-
     /// Price instruction carried by an order request.
     enum class OrderType : std::uint8_t { Market, Limit };
 
     /**
      * @brief A strategy's request to submit a market or limit order.
      *
-     * The request carries a positive quantity. The instrument catalog supplies
-     * the price and quantity units. Order acceptance, tick and lot rules, and
-     * execution timing are handled when the request is processed.
+     * The request carries a positive quantity in adapter-supplied units. The
+     * instrument catalog supplies the price scale. Order acceptance, tick and
+     * lot rules, and execution timing are handled when the request is processed.
      */
     class OrderRequest {
     public:
@@ -30,7 +28,7 @@ namespace orvyquant {
          * @brief Creates a request with no price limit.
          * @param instrument_id Catalog ID of the instrument to trade.
          * @param side Purchase or sale.
-         * @param quantity Requested size in instrument units.
+         * @param quantity Requested size in adapter-supplied quantity units.
          * @return The request, or `std::nullopt` for zero quantity.
          */
         [[nodiscard]] static constexpr std::optional<OrderRequest> market(
@@ -43,7 +41,7 @@ namespace orvyquant {
          * @brief Creates a request with an explicit limit price.
          * @param instrument_id Catalog ID of the instrument to trade.
          * @param side Purchase or sale.
-         * @param quantity Requested size in instrument units.
+         * @param quantity Requested size in adapter-supplied quantity units.
          * @param limit_price Maximum buy price or minimum sell price in the instrument scale.
          * @return The request, or `std::nullopt` for zero quantity.
          */
@@ -63,7 +61,7 @@ namespace orvyquant {
             return side_;
         }
 
-        /// Returns the positive size requested by the caller.
+        /// Returns the positive requested size in adapter-supplied units.
         [[nodiscard]] constexpr Quantity quantity() const noexcept {
             return quantity_;
         }
