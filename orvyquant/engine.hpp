@@ -7,13 +7,13 @@
 
 namespace orvyquant {
 
-template <std::ranges::input_range Events, typename Handler>
-    requires std::invocable<Handler&, std::ranges::range_reference_t<Events>>
-void replay(Events&& events, Handler&& handle_event) {
-    for (auto&& event : events) {
-        std::invoke(handle_event, static_cast<decltype(event)>(event));
+    template <std::ranges::input_range Events, typename Handler>
+        requires std::invocable<Handler&, std::ranges::range_reference_t<Events>>
+    void replay(Events&& events, Handler&& handle_event) {
+        for (auto&& event : events) {
+            std::invoke(handle_event, static_cast<decltype(event)>(event));
+        }
     }
-}
 
 }  // namespace orvyquant
 
