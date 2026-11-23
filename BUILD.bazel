@@ -36,6 +36,7 @@ cc_library(
         "orvyquant/domain/headers/order_id.hpp",
         "orvyquant/domain/headers/order_request.hpp",
         "orvyquant/domain/headers/order_side.hpp",
+        "orvyquant/domain/headers/order_status.hpp",
         "orvyquant/domain/headers/quantity.hpp",
         "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/headers/top_of_book.hpp",
@@ -114,6 +115,12 @@ cc_test(
 cc_test(
     name = "order_request_test",
     srcs = ["orvyquant/domain/tests/order_request_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "order_status_test",
+    srcs = ["orvyquant/domain/tests/order_status_test.cpp"],
     deps = [":engine"],
 )
 
