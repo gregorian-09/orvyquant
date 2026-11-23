@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_DECIMAL_PRICE_HPP
 #define ORVYQUANT_DOMAIN_DECIMAL_PRICE_HPP
 
-#include "orvyquant/domain/price.hpp"
+#include "orvyquant/domain/headers/price.hpp"
 #include "orvyquant/domain/headers/result.hpp"
 
 #include <cstdint>

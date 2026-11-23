@@ -5,6 +5,9 @@ cc_library(
     srcs = ["orvyquant/domain/source/decimal_price.cpp"],
     hdrs = [
         "orvyquant/engine.hpp",
+        "orvyquant/domain/headers/price.hpp",
+        "orvyquant/domain/headers/instrument.hpp",
+        "orvyquant/domain/headers/events.hpp",
         "orvyquant/domain/headers/decimal_price.hpp",
         "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/events.hpp",
