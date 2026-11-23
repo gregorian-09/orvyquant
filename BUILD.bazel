@@ -1,24 +1,30 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 
+_LEGACY_DOMAIN_HEADERS = [
+    "orvyquant/domain/headers/events.hpp",
+    "orvyquant/domain/headers/instrument.hpp",
+    "orvyquant/domain/headers/instrument_catalog.hpp",
+    "orvyquant/domain/headers/price.hpp",
+    "orvyquant/domain/headers/tick_size.hpp",
+]
+
+cc_library(
+    name = "domain_legacy_includes",
+    hdrs = _LEGACY_DOMAIN_HEADERS,
+    include_prefix = "orvyquant/domain",
+    strip_include_prefix = "orvyquant/domain/headers",
+)
+
 cc_library(
     name = "engine",
     srcs = ["orvyquant/domain/source/decimal_price.cpp"],
     hdrs = [
         "orvyquant/engine.hpp",
-        "orvyquant/domain/headers/instrument_catalog.hpp",
-        "orvyquant/domain/headers/tick_size.hpp",
-        "orvyquant/domain/headers/price.hpp",
-        "orvyquant/domain/headers/instrument.hpp",
-        "orvyquant/domain/headers/events.hpp",
         "orvyquant/domain/headers/decimal_price.hpp",
         "orvyquant/domain/headers/result.hpp",
-        "orvyquant/domain/events.hpp",
-        "orvyquant/domain/instrument.hpp",
-        "orvyquant/domain/instrument_catalog.hpp",
-        "orvyquant/domain/price.hpp",
-        "orvyquant/domain/tick_size.hpp",
-    ],
+    ] + _LEGACY_DOMAIN_HEADERS,
     visibility = ["//visibility:public"],
+    deps = [":domain_legacy_includes"],
 )
 
 cc_binary(
@@ -36,6 +42,12 @@ cc_test(
 cc_test(
     name = "instrument_test",
     srcs = ["orvyquant/domain/tests/instrument_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "legacy_include_test",
+    srcs = ["orvyquant/domain/tests/legacy_include_test.cpp"],
     deps = [":engine"],
 )
 
