@@ -28,9 +28,11 @@ cc_library(
         "orvyquant/domain/headers/depth_snapshot.hpp",
         "orvyquant/domain/headers/depth_update.hpp",
         "orvyquant/domain/headers/numeric_constraints.hpp",
+        "orvyquant/domain/headers/ohlc_bar.hpp",
         "orvyquant/domain/headers/quantity.hpp",
         "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/headers/top_of_book.hpp",
+        "orvyquant/domain/headers/trade.hpp",
     ] + _LEGACY_DOMAIN_HEADERS,
     visibility = ["//visibility:public"],
     deps = [":domain_legacy_includes"],
@@ -79,6 +81,12 @@ cc_test(
 )
 
 cc_test(
+    name = "ohlc_bar_test",
+    srcs = ["orvyquant/domain/tests/ohlc_bar_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "price_test",
     srcs = ["orvyquant/domain/tests/price_test.cpp"],
     deps = [":engine"],
@@ -117,5 +125,11 @@ cc_test(
 cc_test(
     name = "top_of_book_test",
     srcs = ["orvyquant/domain/tests/top_of_book_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "trade_test",
+    srcs = ["orvyquant/domain/tests/trade_test.cpp"],
     deps = [":engine"],
 )
