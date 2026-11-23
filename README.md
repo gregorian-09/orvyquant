@@ -15,5 +15,6 @@ bazel build //...
 bazel run //:demo
 ```
 
-The demo replays sample forex and stock prices in fixed-point millionths. Historical data ingestion,
-strategies, order execution, and portfolio accounting are future work.
+The demo replays sample forex and stock prices as signed scaled integers and
+prints each instrument's decimal scale. Historical data ingestion, strategies,
+order execution, and portfolio accounting are future work.

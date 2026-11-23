@@ -1,6 +1,8 @@
 #ifndef ORVYQUANT_DOMAIN_INSTRUMENT_HPP
 #define ORVYQUANT_DOMAIN_INSTRUMENT_HPP
 
+#include "orvyquant/domain/price.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +62,7 @@ namespace orvyquant {
     struct Instrument {
         Symbol symbol;                           ///< Display symbol. Several instruments may share it.
         AssetClass asset_class{AssetClass::Other}; ///< Asset classification.
+        PriceScale price_scale;                   ///< Scale used by prices for this instrument.
     };
 
     static_assert(sizeof(InstrumentId) == 4);
@@ -67,7 +70,7 @@ namespace orvyquant {
     static_assert(sizeof(AssetClass) == 1);
     static_assert(sizeof(Symbol) == 33);
     static_assert(std::is_trivially_copyable_v<Symbol>);
-    static_assert(sizeof(Instrument) == 34);
+    static_assert(sizeof(Instrument) == 35);
     static_assert(std::is_trivially_copyable_v<Instrument>);
 
 }  // namespace orvyquant

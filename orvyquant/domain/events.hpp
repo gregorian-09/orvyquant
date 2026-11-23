@@ -2,9 +2,9 @@
 #define ORVYQUANT_DOMAIN_EVENTS_HPP
 
 #include "orvyquant/domain/instrument.hpp"
+#include "orvyquant/domain/price.hpp"
 
 #include <chrono>
-#include <cstdint>
 #include <type_traits>
 
 namespace orvyquant {
@@ -12,7 +12,7 @@ namespace orvyquant {
     /// A price observation for an instrument in the replay's catalog.
     struct MarketEvent {
         std::chrono::sys_time<std::chrono::nanoseconds> timestamp{}; ///< System time since the Unix epoch.
-        std::int64_t price_millionths{}; ///< Price in millionths of the quoted unit.
+        Price price{}; ///< Observed price in the instrument's configured scale.
         InstrumentId instrument_id{}; ///< Instrument whose price was observed.
     };
 

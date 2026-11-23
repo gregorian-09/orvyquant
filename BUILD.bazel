@@ -6,6 +6,7 @@ cc_library(
         "orvyquant/engine.hpp",
         "orvyquant/domain/events.hpp",
         "orvyquant/domain/instrument.hpp",
+        "orvyquant/domain/price.hpp",
     ],
     visibility = ["//visibility:public"],
 )
@@ -18,6 +19,12 @@ cc_binary(
 
 cc_test(
     name = "instrument_test",
-    srcs = ["orvyquant/domain/instrument_test.cpp"],
+    srcs = ["orvyquant/domain/tests/instrument_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "price_test",
+    srcs = ["orvyquant/domain/tests/price_test.cpp"],
     deps = [":engine"],
 )
