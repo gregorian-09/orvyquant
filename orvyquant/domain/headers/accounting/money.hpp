@@ -1,6 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_MONEY_HPP
 #define ORVYQUANT_DOMAIN_MONEY_HPP
 
+#include "orvyquant/domain/headers/common/currency_id.hpp"
 #include "orvyquant/domain/headers/common/numeric_constraints.hpp"
 
 #include <cstdint>
@@ -9,9 +10,6 @@
 #include <type_traits>
 
 namespace orvyquant {
-
-    /// Identifies a currency under the caller's currency mapping for one simulation run.
-    enum class CurrencyId : std::uint32_t {};
 
     /**
      * @brief Exact signed monetary amount with an explicit currency and decimal scale.

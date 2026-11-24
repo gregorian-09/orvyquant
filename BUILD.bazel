@@ -265,6 +265,12 @@ cc_test(
 )
 
 cc_test(
+    name = "stock_terms_test",
+    srcs = ["orvyquant/domain/tests/instruments/stock_terms_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "tick_size_test",
     srcs = ["orvyquant/domain/tests/instruments/tick_size_test.cpp"],
     deps = [":engine"],
