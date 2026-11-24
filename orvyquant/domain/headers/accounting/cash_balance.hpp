@@ -1,6 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_CASH_BALANCE_HPP
 #define ORVYQUANT_DOMAIN_CASH_BALANCE_HPP
 
+#include "orvyquant/domain/headers/accounting/cash_posting.hpp"
 #include "orvyquant/domain/headers/accounting/fee_posting.hpp"
 #include "orvyquant/domain/headers/accounting/money.hpp"
 #include "orvyquant/domain/headers/common/result.hpp"
@@ -43,6 +44,17 @@ namespace orvyquant {
          */
         [[nodiscard]] constexpr Result<void, CashBalanceError> apply_cash(const Money delta) noexcept {
             return update(delta, balance_.checked_add(delta));
+        }
+
+        /**
+         * @brief Applies the signed amount recorded in a cash posting.
+         * @param posting Movement in the balance's currency and scale.
+         * @pre The caller applies each posting once at its effective ledger time.
+         * @return Success or an error, with the balance unchanged on failure.
+         */
+        [[nodiscard]] constexpr Result<void, CashBalanceError> apply_posting(
+            const CashPosting& posting) noexcept {
+            return apply_cash(posting.amount);
         }
 
         /**
