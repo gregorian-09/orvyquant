@@ -247,6 +247,12 @@ cc_test(
 )
 
 cc_test(
+    name = "position_test",
+    srcs = ["orvyquant/domain/tests/accounting/position_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "price_test",
     srcs = ["orvyquant/domain/tests/pricing/price_test.cpp"],
     deps = [":engine"],
