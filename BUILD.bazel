@@ -1,18 +1,96 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 
-_LEGACY_DOMAIN_HEADERS = [
-    "orvyquant/domain/headers/events.hpp",
-    "orvyquant/domain/headers/instrument.hpp",
-    "orvyquant/domain/headers/instrument_catalog.hpp",
-    "orvyquant/domain/headers/price.hpp",
-    "orvyquant/domain/headers/tick_size.hpp",
-]
+_ACCOUNTING_HEADERS = glob(["orvyquant/domain/headers/accounting/*.hpp"])
+_COMMON_HEADERS = glob(["orvyquant/domain/headers/common/*.hpp"])
+_EXECUTION_HEADERS = glob(["orvyquant/domain/headers/execution/*.hpp"])
+_INSTRUMENTS_HEADERS = glob(["orvyquant/domain/headers/instruments/*.hpp"])
+_MARKET_DATA_HEADERS = glob(["orvyquant/domain/headers/market_data/*.hpp"])
+_ORDERS_HEADERS = glob(["orvyquant/domain/headers/orders/*.hpp"])
+_PRICING_HEADERS = glob(["orvyquant/domain/headers/pricing/*.hpp"])
+
+# Keep the flat public include paths available through Bazel.
+cc_library(
+    name = "domain_flat_accounting_includes",
+    hdrs = _ACCOUNTING_HEADERS,
+    include_prefix = "orvyquant/domain/headers",
+    strip_include_prefix = "orvyquant/domain/headers/accounting",
+)
+
+cc_library(
+    name = "domain_flat_common_includes",
+    hdrs = _COMMON_HEADERS,
+    include_prefix = "orvyquant/domain/headers",
+    strip_include_prefix = "orvyquant/domain/headers/common",
+)
+
+cc_library(
+    name = "domain_flat_execution_includes",
+    hdrs = _EXECUTION_HEADERS,
+    include_prefix = "orvyquant/domain/headers",
+    strip_include_prefix = "orvyquant/domain/headers/execution",
+)
+
+cc_library(
+    name = "domain_flat_instruments_includes",
+    hdrs = _INSTRUMENTS_HEADERS,
+    include_prefix = "orvyquant/domain/headers",
+    strip_include_prefix = "orvyquant/domain/headers/instruments",
+)
+
+cc_library(
+    name = "domain_flat_market_data_includes",
+    hdrs = _MARKET_DATA_HEADERS,
+    include_prefix = "orvyquant/domain/headers",
+    strip_include_prefix = "orvyquant/domain/headers/market_data",
+)
+
+cc_library(
+    name = "domain_flat_orders_includes",
+    hdrs = _ORDERS_HEADERS,
+    include_prefix = "orvyquant/domain/headers",
+    strip_include_prefix = "orvyquant/domain/headers/orders",
+)
+
+cc_library(
+    name = "domain_flat_pricing_includes",
+    hdrs = _PRICING_HEADERS,
+    include_prefix = "orvyquant/domain/headers",
+    strip_include_prefix = "orvyquant/domain/headers/pricing",
+)
+
+# Preserve the original include paths that predate the headers directory.
+cc_library(
+    name = "domain_legacy_instruments_includes",
+    hdrs = [
+        "orvyquant/domain/headers/instruments/instrument.hpp",
+        "orvyquant/domain/headers/instruments/instrument_catalog.hpp",
+        "orvyquant/domain/headers/instruments/tick_size.hpp",
+    ],
+    include_prefix = "orvyquant/domain",
+    strip_include_prefix = "orvyquant/domain/headers/instruments",
+)
+
+cc_library(
+    name = "domain_legacy_market_data_includes",
+    hdrs = ["orvyquant/domain/headers/market_data/events.hpp"],
+    include_prefix = "orvyquant/domain",
+    strip_include_prefix = "orvyquant/domain/headers/market_data",
+)
+
+cc_library(
+    name = "domain_legacy_pricing_includes",
+    hdrs = ["orvyquant/domain/headers/pricing/price.hpp"],
+    include_prefix = "orvyquant/domain",
+    strip_include_prefix = "orvyquant/domain/headers/pricing",
+)
 
 cc_library(
     name = "domain_legacy_includes",
-    hdrs = _LEGACY_DOMAIN_HEADERS,
-    include_prefix = "orvyquant/domain",
-    strip_include_prefix = "orvyquant/domain/headers",
+    deps = [
+        ":domain_legacy_instruments_includes",
+        ":domain_legacy_market_data_includes",
+        ":domain_legacy_pricing_includes",
+    ],
 )
 
 cc_library(
@@ -21,60 +99,27 @@ cc_library(
         "orvyquant/domain/source/pricing/decimal_price.cpp",
         "orvyquant/domain/source/market_data/depth_book.cpp",
     ],
-    hdrs = [
-        "orvyquant/engine.hpp",
-        "orvyquant/domain/headers/market_data/bar_event.hpp",
-        "orvyquant/domain/headers/bar_event.hpp",
-        "orvyquant/domain/headers/market_data/bar_interval.hpp",
-        "orvyquant/domain/headers/bar_interval.hpp",
-        "orvyquant/domain/headers/pricing/decimal_price.hpp",
-        "orvyquant/domain/headers/decimal_price.hpp",
-        "orvyquant/domain/headers/market_data/depth_book.hpp",
-        "orvyquant/domain/headers/depth_book.hpp",
-        "orvyquant/domain/headers/market_data/depth_snapshot.hpp",
-        "orvyquant/domain/headers/depth_snapshot.hpp",
-        "orvyquant/domain/headers/market_data/depth_update.hpp",
-        "orvyquant/domain/headers/depth_update.hpp",
-        "orvyquant/domain/headers/accounting/fee_posting.hpp",
-        "orvyquant/domain/headers/fee_posting.hpp",
-        "orvyquant/domain/headers/execution/fill.hpp",
-        "orvyquant/domain/headers/fill.hpp",
-        "orvyquant/domain/headers/common/market_timestamp.hpp",
-        "orvyquant/domain/headers/market_timestamp.hpp",
-        "orvyquant/domain/headers/accounting/money.hpp",
-        "orvyquant/domain/headers/money.hpp",
-        "orvyquant/domain/headers/common/numeric_constraints.hpp",
-        "orvyquant/domain/headers/numeric_constraints.hpp",
-        "orvyquant/domain/headers/market_data/ohlc_bar.hpp",
-        "orvyquant/domain/headers/ohlc_bar.hpp",
-        "orvyquant/domain/headers/orders/order_id.hpp",
-        "orvyquant/domain/headers/order_id.hpp",
-        "orvyquant/domain/headers/orders/order_request.hpp",
-        "orvyquant/domain/headers/order_request.hpp",
-        "orvyquant/domain/headers/orders/order_side.hpp",
-        "orvyquant/domain/headers/order_side.hpp",
-        "orvyquant/domain/headers/orders/order_status.hpp",
-        "orvyquant/domain/headers/order_status.hpp",
-        "orvyquant/domain/headers/orders/order_submissions.hpp",
-        "orvyquant/domain/headers/order_submissions.hpp",
-        "orvyquant/domain/headers/common/quantity.hpp",
-        "orvyquant/domain/headers/quantity.hpp",
-        "orvyquant/domain/headers/common/result.hpp",
-        "orvyquant/domain/headers/result.hpp",
-        "orvyquant/domain/headers/market_data/top_of_book.hpp",
-        "orvyquant/domain/headers/top_of_book.hpp",
-        "orvyquant/domain/headers/market_data/trade.hpp",
-        "orvyquant/domain/headers/trade.hpp",
-        "orvyquant/domain/headers/orders/working_order.hpp",
-        "orvyquant/domain/headers/working_order.hpp",
-        "orvyquant/domain/headers/instruments/instrument.hpp",
-        "orvyquant/domain/headers/instruments/instrument_catalog.hpp",
-        "orvyquant/domain/headers/instruments/tick_size.hpp",
-        "orvyquant/domain/headers/market_data/events.hpp",
-        "orvyquant/domain/headers/pricing/price.hpp",
-    ] + _LEGACY_DOMAIN_HEADERS,
+    hdrs = (
+        ["orvyquant/engine.hpp"] +
+        _ACCOUNTING_HEADERS +
+        _COMMON_HEADERS +
+        _EXECUTION_HEADERS +
+        _INSTRUMENTS_HEADERS +
+        _MARKET_DATA_HEADERS +
+        _ORDERS_HEADERS +
+        _PRICING_HEADERS
+    ),
     visibility = ["//visibility:public"],
-    deps = [":domain_legacy_includes"],
+    deps = [
+        ":domain_flat_accounting_includes",
+        ":domain_flat_common_includes",
+        ":domain_flat_execution_includes",
+        ":domain_flat_instruments_includes",
+        ":domain_flat_market_data_includes",
+        ":domain_flat_orders_includes",
+        ":domain_flat_pricing_includes",
+        ":domain_legacy_includes",
+    ],
 )
 
 cc_binary(
