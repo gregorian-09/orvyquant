@@ -104,7 +104,7 @@ cc_library(
         "orvyquant/domain/source/replay/replay_scheduler.cpp",
     ],
     hdrs = (
-        ["orvyquant/engine.hpp"] +
+        ["orvyquant/engine/headers/engine.hpp"] +
         _ACCOUNTING_HEADERS +
         _COMMON_HEADERS +
         _EXECUTION_HEADERS +

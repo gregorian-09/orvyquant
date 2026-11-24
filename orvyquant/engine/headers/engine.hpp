@@ -1,9 +1,10 @@
-#ifndef ORVYQUANT_ENGINE_HPP
-#define ORVYQUANT_ENGINE_HPP
+#ifndef ORVYQUANT_ENGINE_HEADERS_ENGINE_HPP
+#define ORVYQUANT_ENGINE_HEADERS_ENGINE_HPP
 
 #include <concepts>
 #include <functional>
 #include <ranges>
+#include <utility>
 
 namespace orvyquant {
 
@@ -12,7 +13,7 @@ namespace orvyquant {
         requires std::invocable<Handler&, std::ranges::range_reference_t<Events>>
     void replay(Events&& events, Handler&& handle_event) {
         for (auto&& event : events) {
-            std::invoke(handle_event, static_cast<decltype(event)>(event));
+            std::invoke(handle_event, std::forward<decltype(event)>(event));
         }
     }
 
