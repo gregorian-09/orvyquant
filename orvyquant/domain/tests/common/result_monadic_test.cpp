@@ -92,7 +92,7 @@ namespace {
     static_assert(supports_void_and_error_type_changes());
 
     struct ExplicitMove {
-        explicit constexpr ExplicitMove(int payload) noexcept : payload{payload} {}
+        explicit constexpr ExplicitMove(int initial_payload) noexcept : payload{initial_payload} {}
         explicit constexpr ExplicitMove(ExplicitMove&&) noexcept = default;
         ExplicitMove(const ExplicitMove&) = delete;
 

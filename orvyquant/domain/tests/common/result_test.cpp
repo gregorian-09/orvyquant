@@ -48,7 +48,7 @@ namespace {
     }
 
     struct ThrowOnCopy {
-        explicit ThrowOnCopy(int value) noexcept : value{value} {}
+        explicit ThrowOnCopy(int initial_value) noexcept : value{initial_value} {}
 
         ThrowOnCopy(const ThrowOnCopy&) {
             throw std::runtime_error("copy failed");
