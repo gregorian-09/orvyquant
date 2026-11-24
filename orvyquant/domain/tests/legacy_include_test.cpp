@@ -7,5 +7,7 @@
 #include "orvyquant/domain/headers/order_side.hpp"
 #include "orvyquant/domain/headers/order_status.hpp"
 #include "orvyquant/domain/headers/working_order.hpp"
+#include "orvyquant/domain/headers/order_request.hpp"
+#include "orvyquant/domain/headers/order_submissions.hpp"
 
 int main() {}

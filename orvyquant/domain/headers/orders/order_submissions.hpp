@@ -1,0 +1,158 @@
+#ifndef ORVYQUANT_DOMAIN_ORDER_SUBMISSIONS_HPP
+#define ORVYQUANT_DOMAIN_ORDER_SUBMISSIONS_HPP
+
+#include "orvyquant/domain/headers/orders/order_id.hpp"
+#include "orvyquant/domain/headers/orders/order_request.hpp"
+#include "orvyquant/domain/headers/result.hpp"
+#include "orvyquant/domain/headers/orders/working_order.hpp"
+
+#include <compare>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <optional>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace orvyquant {
+
+    /// Identifies a submission source, such as a strategy or exit policy, within one run.
+    enum class OrderSubmitterId : std::uint32_t {};
+
+    /// Caller-assigned key. Reuse the same sequence for retries from the same submitter.
+    struct OrderSubmissionId {
+        std::uint64_t sequence;
+        OrderSubmitterId submitter;
+
+        friend constexpr auto operator<=>(const OrderSubmissionId&, const OrderSubmissionId&) = default;
+    };
+
+    static_assert(sizeof(OrderSubmissionId) <= 16);
+    static_assert(std::is_trivially_copyable_v<OrderSubmissionId>);
+
+    /// The original acceptance decision and whether this call recorded it.
+    struct OrderSubmissionReceipt {
+        std::optional<OrderId> order_id;  ///< Empty when the admission check rejected the request.
+        bool is_new;                      ///< True on the call that records the outcome.
+    };
+
+    static_assert(sizeof(OrderSubmissionReceipt) <= 24);
+    static_assert(std::is_trivially_copyable_v<OrderSubmissionReceipt>);
+
+    enum class OrderSubmissionError : std::uint8_t {
+        ConflictingRequest,  ///< The key already identifies different order instructions.
+        InProgress,          ///< Admission is running and this key has no completed outcome.
+        OrderIdsExhausted,    ///< No further accepted order IDs can be issued.
+    };
+
+    /**
+     * @brief Owns accepted orders and submission outcomes for one simulation run.
+     *
+     * The simulation state owner calls this registry on its run thread. Every
+     * submission key remains reserved for the run after a decision is recorded.
+     */
+    class OrderSubmissions {
+    public:
+        OrderSubmissions() = default;
+        OrderSubmissions(const OrderSubmissions&) = delete;
+        OrderSubmissions& operator=(const OrderSubmissions&) = delete;
+
+        /**
+         * @brief Checks a new request and records its outcome once.
+         * @tparam Check A callable returning `bool` from a read-only request.
+         * @param id The caller-assigned key for this submission and its retries.
+         * @param request Instructions to submit.
+         * @param check Read-only admission check. True accepts, false rejects.
+         * @return A receipt or a submission error. A matching retry reuses the
+         *         original decision and order ID and sets `is_new` to false.
+         * @throws Any exception from the admission check or registry storage.
+         *
+         * Run order-creation effects for a new accepted receipt only. Failed
+         * checks that throw or storage failures leave the key available for retry.
+         * During an admission check, completed receipts remain readable.
+         * Fresh submissions and matching retries of the active key return
+         * `OrderSubmissionError::InProgress`. A rejection uses no `OrderId`.
+         */
+        template <typename Check>
+            requires requires(Check& check, const OrderRequest& request) {
+                { std::invoke(check, request) } -> std::same_as<bool>;
+            }
+        [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> submit(
+            const OrderSubmissionId id, const OrderRequest& request, Check&& check) {
+            using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            const auto position = submissions_.lower_bound(id);
+            if (position != submissions_.end() && position->first == id) {
+                const auto& submission = position->second;
+                if (!same_request(submission.request, request)) {
+                    return Outcome::failure(OrderSubmissionError::ConflictingRequest);
+                }
+                if (active_key_ == id) {
+                    return Outcome::failure(OrderSubmissionError::InProgress);
+                }
+                return Outcome::success({submission.order_id, false});
+            }
+            if (active_key_) {
+                return Outcome::failure(OrderSubmissionError::InProgress);
+            }
+
+            const auto entry = submissions_.emplace_hint(position, id, Submission{request});
+            auto& submission = entry->second;
+            active_key_ = id;
+            try {
+                if (std::invoke(check, std::as_const(submission.request))) {
+                    if (std::cmp_greater_equal(orders_.size(), std::numeric_limits<std::uint64_t>::max())) {
+                        active_key_.reset();
+                        submissions_.erase(entry);
+                        return Outcome::failure(OrderSubmissionError::OrderIdsExhausted);
+                    }
+                    const auto next_id = OrderId{static_cast<std::uint64_t>(orders_.size()) + 1};
+                    orders_.push_back(WorkingOrder::from_accepted(next_id, submission.request));
+                    submission.order_id = next_id;
+                }
+                active_key_.reset();
+                return Outcome::success({submission.order_id, true});
+            } catch (...) {
+                active_key_.reset();
+                submissions_.erase(entry);
+                throw;
+            }
+        }
+
+        /// Returns a snapshot of an accepted order, or an empty value for an unknown ID.
+        [[nodiscard]] std::optional<WorkingOrder> find(const OrderId id) const noexcept {
+            const auto number = static_cast<std::uint64_t>(id);
+            if (number == 0 || std::cmp_greater(number, orders_.size())) {
+                return std::nullopt;
+            }
+            return orders_[static_cast<std::size_t>(number - 1)];
+        }
+
+    private:
+        struct Submission {
+            OrderRequest request;
+            std::optional<OrderId> order_id{};
+        };
+
+        [[nodiscard]] static bool same_request(const OrderRequest& left,
+                                               const OrderRequest& right) noexcept {
+            if (left.instrument_id() != right.instrument_id() || left.side() != right.side() ||
+                left.quantity().scaled_units() != right.quantity().scaled_units() ||
+                left.type() != right.type()) {
+                return false;
+            }
+            const auto left_limit = left.limit_price();
+            return !left_limit || left_limit->scaled_units() == right.limit_price()->scaled_units();
+        }
+
+        std::map<OrderSubmissionId, Submission> submissions_;
+        std::vector<WorkingOrder> orders_;
+        std::optional<OrderSubmissionId> active_key_;
+    };
+
+}  // namespace orvyquant
+
+#endif
