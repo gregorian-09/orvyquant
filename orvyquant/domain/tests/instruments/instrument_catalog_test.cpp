@@ -1,4 +1,4 @@
-#include "orvyquant/domain/headers/instrument_catalog.hpp"
+#include "orvyquant/domain/headers/instruments/instrument_catalog.hpp"
 
 #include <cstdint>
 

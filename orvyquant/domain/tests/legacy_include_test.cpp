@@ -10,5 +10,8 @@
 #include "orvyquant/domain/headers/order_request.hpp"
 #include "orvyquant/domain/headers/order_submissions.hpp"
 #include "orvyquant/domain/headers/fill.hpp"
+#include "orvyquant/domain/headers/instrument.hpp"
+#include "orvyquant/domain/headers/instrument_catalog.hpp"
+#include "orvyquant/domain/headers/tick_size.hpp"
 
 int main() {}

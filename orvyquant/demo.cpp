@@ -1,7 +1,7 @@
 #include "orvyquant/engine.hpp"
 #include "orvyquant/domain/headers/events.hpp"
-#include "orvyquant/domain/headers/instrument.hpp"
-#include "orvyquant/domain/headers/instrument_catalog.hpp"
+#include "orvyquant/domain/headers/instruments/instrument.hpp"
+#include "orvyquant/domain/headers/instruments/instrument_catalog.hpp"
 #include "orvyquant/domain/headers/price.hpp"
 
 #include <array>

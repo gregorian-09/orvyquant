@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_ORDER_REQUEST_HPP
 #define ORVYQUANT_DOMAIN_ORDER_REQUEST_HPP
 
-#include "orvyquant/domain/headers/instrument.hpp"
+#include "orvyquant/domain/headers/instruments/instrument.hpp"
 #include "orvyquant/domain/headers/orders/order_side.hpp"
 #include "orvyquant/domain/headers/price.hpp"
 #include "orvyquant/domain/headers/quantity.hpp"

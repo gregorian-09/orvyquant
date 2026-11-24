@@ -1,4 +1,4 @@
-#include "orvyquant/domain/headers/instrument.hpp"
+#include "orvyquant/domain/headers/instruments/instrument.hpp"
 
 #include <string>
 #include <string_view>

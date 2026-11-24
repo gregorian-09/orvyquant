@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_FILL_HPP
 #define ORVYQUANT_DOMAIN_FILL_HPP
 
-#include "orvyquant/domain/headers/instrument.hpp"
+#include "orvyquant/domain/headers/instruments/instrument.hpp"
 #include "orvyquant/domain/headers/market_timestamp.hpp"
 #include "orvyquant/domain/headers/orders/order_id.hpp"
 #include "orvyquant/domain/headers/orders/order_side.hpp"
