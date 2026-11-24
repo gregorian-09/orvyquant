@@ -7,6 +7,7 @@
 
 namespace orvyquant {
 
+    /// Dispatches events in caller-supplied order. The caller schedules their delivery.
     template <std::ranges::input_range Events, typename Handler>
         requires std::invocable<Handler&, std::ranges::range_reference_t<Events>>
     void replay(Events&& events, Handler&& handle_event) {
