@@ -1,10 +1,13 @@
 #include "orvyquant/engine/headers/engine.hpp"
+#include "orvyquant/domain/headers/execution/next_bar_open.hpp"
+#include "orvyquant/domain/headers/orders/order_submissions.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <iterator>
+#include <optional>
 #include <ranges>
 #include <sstream>
 #include <variant>
@@ -68,6 +71,120 @@ namespace {
             }
         }, 3);
         return valid && result && trace == std::vector{100, 101, 201, 202, 203, 102, 103, 104};
+    }
+
+    bool fills_at_adjacent_open(const bool include_opening) {
+        constexpr auto boundary = opened + 1min;
+        constexpr auto close = boundary + 1min;
+        constexpr auto previous_interval = BarInterval::from_bounds(opened, boundary).value();
+        constexpr auto next_interval = BarInterval::from_bounds(boundary, close).value();
+        constexpr auto price = [](int units) { return Price::from_scaled_units(units).value(); };
+        constexpr OhlcBar previous_bar{
+            .open = price(100), .high = price(103), .low = price(99), .close = price(101), .volume = {},
+        };
+        constexpr OhlcBar next_bar{
+            .open = price(102), .high = price(105), .low = price(98), .close = price(104), .volume = {},
+        };
+        constexpr auto previous = BarEvent::from_observation(
+            instrument, previous_interval, boundary, previous_bar).value();
+        constexpr BarOpenEvent opening{.starts_at = boundary, .price = price(102), .instrument_id = instrument};
+        constexpr BarOpenEvent other_opening{
+            .starts_at = boundary, .price = price(999), .instrument_id = InstrumentId{43},
+        };
+        constexpr auto completed = BarEvent::from_observation(instrument, next_interval, close, next_bar).value();
+        static_assert(!ReplayEvent::from_payload(completed, boundary));
+
+        std::vector feed{
+            ReplayEvent::from_payload(previous, boundary).value(),
+            ReplayEvent::from_payload(other_opening, boundary).value(),
+        };
+        if (include_opening) {
+            feed.push_back(ReplayEvent::from_payload(opening, boundary).value());
+        }
+        feed.push_back(ReplayEvent::from_payload(completed, close).value());
+
+        constexpr OrderSubmissionId key{.sequence = 1, .submitter = OrderSubmitterId{1}};
+        constexpr OrderSubmissionId opening_key{.sequence = 2, .submitter = OrderSubmitterId{1}};
+        constexpr auto request = OrderRequest::market(
+            instrument, OrderSide::Buy, Quantity::from_scaled_units(1).value()).value();
+        OrderSubmissions orders;
+        std::optional<OrderId> accepted_order;
+        std::optional<OrderId> opening_order;
+        std::vector<int> trace;
+        bool valid = true;
+
+        const auto result = replay_scheduled(feed, [&](const ReplayEvent& event, const ReplayContext& context) {
+            if (const auto* bar = std::get_if<BarEvent>(&event.payload())) {
+                if (bar->interval().end() == boundary) {
+                    trace.push_back(1);
+                    const auto receipt = orders.submit(key, request, [](const OrderRequest&) { return true; });
+                    const auto update = orders.order_update(key, boundary);
+                    if (receipt) {
+                        accepted_order = receipt.value().order_id;
+                    }
+                    valid = valid && event.available_at() == boundary &&
+                            bar->bar().close.scaled_units() == 101 &&
+                            accepted_order && update &&
+                            context.schedule(ReplayEvent::from_payload(*update, boundary).value()).has_value();
+                } else {
+                    trace.push_back(6);
+                    valid = valid && event.available_at() == close &&
+                            bar->bar().high.scaled_units() == 105 &&
+                            bar->bar().low.scaled_units() == 98 &&
+                            bar->bar().close.scaled_units() == 104;
+                }
+            } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
+                trace.push_back(2);
+                valid = valid && event.available_at() == boundary &&
+                        update->effective_at() == boundary && update->order_id() == accepted_order;
+            } else if (const auto* open = std::get_if<BarOpenEvent>(&event.payload())) {
+                const auto cutoff = orders.acceptance_cutoff();
+                const auto order = accepted_order ? orders.find(*accepted_order) : std::nullopt;
+                if (!order) {
+                    valid = false;
+                    return;
+                }
+                const auto fill = next_bar_open_fill(event, *order, boundary, cutoff, ExecutionId{1});
+                if (open->instrument_id != instrument) {
+                    trace.push_back(3);
+                    valid = valid && !fill && order->open_quantity().scaled_units() == 1;
+                    return;
+                }
+
+                trace.push_back(4);
+                if (!fill) {
+                    valid = false;
+                    return;
+                }
+                const auto applied = orders.apply_fill(*fill);
+                valid = valid && applied && applied.value() == FillApplication::Applied &&
+                        context.schedule(ReplayEvent::from_payload(*fill, boundary).value()).has_value();
+
+                // Simulate a strategy submitting another market order after seeing the opening price.
+                if (open->price.scaled_units() == 102) {
+                    const auto receipt = orders.submit(opening_key, request, [](const OrderRequest&) { return true; });
+                    if (receipt) {
+                        opening_order = receipt.value().order_id;
+                    }
+                }
+                const auto late = opening_order ? orders.find(*opening_order) : std::nullopt;
+                valid = valid && late &&
+                        !next_bar_open_fill(event, *late, boundary, cutoff, ExecutionId{2});
+            } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                trace.push_back(5);
+                valid = valid && event.available_at() == boundary && fill->executed_at() == boundary &&
+                        fill->instrument_id() == instrument && fill->side() == OrderSide::Buy &&
+                        fill->price().scaled_units() == 102 && fill->quantity().scaled_units() == 1;
+            } else {
+                valid = false;
+            }
+        }, 1);
+        const auto order = accepted_order ? orders.find(*accepted_order) : std::nullopt;
+        const auto expected_trace = include_opening ? std::vector{1, 2, 3, 4, 5, 6} : std::vector{1, 2, 3, 6};
+        const auto expected_status = include_opening ? OrderStatus::Filled : OrderStatus::Working;
+        const auto late = opening_order ? orders.find(*opening_order) : std::nullopt;
+        return valid && result && order && order->status() == expected_status && trace == expected_trace &&
+               (late ? include_opening && late->open_quantity().scaled_units() == 1 : !include_opening);
     }
 
     bool delivers_same_time_followup_before_reading_the_next_row() {
@@ -222,6 +339,7 @@ namespace {
 
 int main() {
     if (!interleaves_followups_and_preserves_ties() ||
+        !fills_at_adjacent_open(true) || !fills_at_adjacent_open(false) ||
         !delivers_same_time_followup_before_reading_the_next_row()) {
         std::fputs("Scheduled replay broke event or input ordering\n", stderr);
         return 1;

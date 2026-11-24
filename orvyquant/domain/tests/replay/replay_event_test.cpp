@@ -12,6 +12,7 @@ namespace {
 
     using orvyquant::BarEvent;
     using orvyquant::BarInterval;
+    using orvyquant::BarOpenEvent;
     using orvyquant::ExecutionId;
     using orvyquant::Fill;
     using orvyquant::InstrumentId;
@@ -33,6 +34,7 @@ namespace {
     constexpr MarketTimestamp observed{9h + 30min};
     constexpr auto price = Price::from_scaled_units(10'000).value();
     constexpr MarketEvent observation{.timestamp = observed, .price = price, .instrument_id = instrument};
+    constexpr BarOpenEvent opening{.starts_at = observed, .price = price, .instrument_id = instrument};
     constexpr auto interval = BarInterval::from_bounds(observed - 1min, observed).value();
     constexpr auto bar = BarEvent::from_observation(
         instrument, interval, observed + 2ms,
@@ -55,6 +57,7 @@ namespace {
     }
 
     static_assert(respects_availability_bound(observation, observation.timestamp, 1ns));
+    static_assert(respects_availability_bound(opening, opening.starts_at, 1ns));
     static_assert(respects_availability_bound(bar, bar.available_at(), 1ns));
     static_assert(respects_availability_bound(fill, fill.executed_at(), 1ns));
     static_assert(respects_availability_bound(update, update.effective_at(), 1ns));
@@ -110,6 +113,7 @@ int main() {
     const volatile std::chrono::nanoseconds::rep runtime_step = 1;
     const std::chrono::nanoseconds step{runtime_step};
     if (!respects_availability_bound(observation, observation.timestamp, step) ||
+        !respects_availability_bound(opening, opening.starts_at, step) ||
         !respects_availability_bound(bar, bar.available_at(), step) ||
         !respects_availability_bound(fill, fill.executed_at(), step) ||
         !respects_availability_bound(update, update.effective_at(), step) ||

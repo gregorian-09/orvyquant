@@ -218,6 +218,12 @@ cc_test(
 )
 
 cc_test(
+    name = "next_bar_open_test",
+    srcs = ["orvyquant/domain/tests/execution/next_bar_open_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "ohlc_bar_test",
     srcs = ["orvyquant/domain/tests/market_data/ohlc_bar_test.cpp"],
     deps = [":engine"],

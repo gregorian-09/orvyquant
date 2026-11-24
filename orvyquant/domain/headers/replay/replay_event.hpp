@@ -4,6 +4,7 @@
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/market_data/bar_event.hpp"
+#include "orvyquant/domain/headers/market_data/bar_open_event.hpp"
 #include "orvyquant/domain/headers/market_data/events.hpp"
 #include "orvyquant/domain/headers/orders/order_update.hpp"
 
@@ -14,7 +15,7 @@
 namespace orvyquant {
 
     /// Payloads that can be delivered by the initial mixed-event replay.
-    using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate>;
+    using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate, BarOpenEvent>;
 
     /**
      * @brief Owns an event payload and its simulated availability time.
@@ -65,6 +66,10 @@ namespace orvyquant {
 
         static constexpr MarketTimestamp earliest_delivery(const BarEvent& event) noexcept {
             return event.available_at();
+        }
+
+        static constexpr MarketTimestamp earliest_delivery(const BarOpenEvent& event) noexcept {
+            return event.starts_at;
         }
 
         static constexpr MarketTimestamp earliest_delivery(const Fill& event) noexcept {

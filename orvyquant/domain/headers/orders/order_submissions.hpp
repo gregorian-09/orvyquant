@@ -150,6 +150,17 @@ namespace orvyquant {
             return std::nullopt;
         }
 
+        /**
+         * @brief Captures the IDs accepted by this registry so far.
+         * @return A cutoff that excludes any later acceptance, even at the same timestamp.
+         *
+         * Capture before exposing a market observation to strategy code when
+         * testing which orders were eligible to trade against that observation.
+         */
+        [[nodiscard]] OrderAcceptanceCutoff acceptance_cutoff() const noexcept {
+            return OrderAcceptanceCutoff{OrderId{static_cast<std::uint64_t>(orders_.size())}};
+        }
+
     private:
         [[nodiscard]] std::optional<std::size_t> order_index(const OrderId id) const noexcept {
             const auto number = static_cast<std::uint64_t>(id);
