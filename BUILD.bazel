@@ -240,6 +240,7 @@ cc_test(
     srcs = [
         "orvyquant/domain/tests/orders/order_submissions_allocation_test.cpp",
         "orvyquant/domain/tests/orders/order_submissions_test_allocator.cpp",
+        "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp",
     ],
     deps = [":engine"],
 )
@@ -261,6 +262,7 @@ cc_test(
     srcs = [
         "orvyquant/domain/tests/accounting/portfolio_ledger_test.cpp",
         "orvyquant/domain/tests/orders/order_submissions_test_allocator.cpp",
+        "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp",
     ],
     deps = [":engine"],
 )
@@ -293,8 +295,15 @@ cc_test(
     name = "replay_scheduler_test",
     srcs = [
         "orvyquant/domain/tests/orders/order_submissions_test_allocator.cpp",
+        "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp",
         "orvyquant/domain/tests/replay/replay_scheduler_test.cpp",
     ],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "scheduled_replay_test",
+    srcs = ["orvyquant/engine/tests/scheduled_replay_test.cpp"],
     deps = [":engine"],
 )
 

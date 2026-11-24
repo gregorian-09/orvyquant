@@ -1,4 +1,5 @@
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
+#include "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp"
 
 #include <barrier>
 #include <chrono>
@@ -9,13 +10,6 @@
 #include <new>
 #include <thread>
 #include <variant>
-
-namespace orvyquant::test {
-    void fail_allocation_after(std::size_t successful_allocations) noexcept;
-    void hook_allocation_after(std::size_t successful_allocations, void (*hook)(void*),
-                               void* context, bool fail) noexcept;
-    bool clear_allocation_fault() noexcept;
-}
 
 namespace {
 

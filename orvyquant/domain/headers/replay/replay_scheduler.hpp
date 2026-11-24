@@ -58,6 +58,14 @@ namespace orvyquant {
          */
         [[nodiscard]] Result<void, ReplayScheduleError> schedule(const ReplayEvent& event);
 
+        /// Returns the next availability time, or `std::nullopt` if empty or mutating.
+        [[nodiscard]] std::optional<MarketTimestamp> next_available_at() const noexcept {
+            if (mutation_active_ || pending_.empty()) {
+                return std::nullopt;
+            }
+            return pending_.front().event.available_at();
+        }
+
         /**
          * @brief Removes the next event and advances simulated time to its availability.
          * @return The next event, or `std::nullopt` if empty or called reentrantly.

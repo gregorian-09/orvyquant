@@ -1,4 +1,5 @@
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
+#include "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -6,15 +7,6 @@
 #include <cstdio>
 #include <new>
 #include <variant>
-
-namespace orvyquant::test {
-    void fail_next_allocation() noexcept;
-    void hook_allocation_after(std::size_t successful_allocations, void (*hook)(void*),
-                               void* context, bool fail) noexcept;
-    bool clear_allocation_fault() noexcept;
-    void hook_next_deallocation(void (*hook)(void*) noexcept, void* context) noexcept;
-    bool clear_deallocation_hook() noexcept;
-}
 
 namespace {
 
@@ -71,9 +63,11 @@ namespace {
         constexpr auto market = observation(opened, opened, 100);
         constexpr auto ack = ReplayEvent::from_payload(acknowledgment, opened + 2ms).value();
         constexpr auto report = ReplayEvent::from_payload(fill, opened + 5ms).value();
-        if (scheduler.now() || scheduler.pop_next() ||
+        if (scheduler.now() || scheduler.next_available_at() || scheduler.pop_next() ||
             !scheduler.schedule(report) || !scheduler.schedule(ack) || !scheduler.schedule(market) ||
-            scheduler.now() || !pops_observation(scheduler, opened, 100)) {
+            scheduler.now() || scheduler.next_available_at() != opened ||
+            !pops_observation(scheduler, opened, 100) ||
+            scheduler.next_available_at() != opened + 2ms || scheduler.now() != opened) {
             return false;
         }
         const auto second = scheduler.pop_next();
@@ -84,7 +78,8 @@ namespace {
         }
         const auto third = scheduler.pop_next();
         const auto* delivered_fill = third ? std::get_if<Fill>(&third->payload()) : nullptr;
-        return delivered_fill && *delivered_fill == fill && !scheduler.pop_next() &&
+        return delivered_fill && *delivered_fill == fill && !scheduler.next_available_at() &&
+               !scheduler.pop_next() &&
                scheduler.now() == opened + 5ms;
     }
 
@@ -139,7 +134,8 @@ namespace {
             const auto reserve = state.scheduler.reserve_pending(32);
             state.blocked = !result && result.error() == ReplayScheduleError::MutationInProgress &&
                             !reserve && reserve.error() == ReplayScheduleError::MutationInProgress &&
-                            !state.scheduler.pop_next() && state.scheduler.now() == opened;
+                            !state.scheduler.next_available_at() && !state.scheduler.pop_next() &&
+                            state.scheduler.now() == opened;
         }, &reentry, true);
         try {
             (void)scheduler.schedule(retry);

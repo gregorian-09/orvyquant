@@ -1,13 +1,9 @@
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
+#include "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <new>
-
-namespace orvyquant::test {
-    void fail_next_allocation() noexcept;
-    bool clear_allocation_fault() noexcept;
-}
 
 namespace {
 
