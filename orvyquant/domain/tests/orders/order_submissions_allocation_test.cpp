@@ -12,12 +12,18 @@ namespace orvyquant::test {
 namespace {
 
     using orvyquant::InstrumentId;
+    using orvyquant::ExecutionId;
+    using orvyquant::Fill;
+    using orvyquant::FillApplication;
+    using orvyquant::MarketTimestamp;
     using orvyquant::OrderId;
     using orvyquant::OrderRequest;
     using orvyquant::OrderSide;
+    using orvyquant::OrderStatus;
     using orvyquant::OrderSubmissionId;
     using orvyquant::OrderSubmissions;
     using orvyquant::OrderSubmitterId;
+    using orvyquant::Price;
     using orvyquant::Quantity;
 
     constexpr auto quantity = Quantity::from_scaled_units(100).value();
@@ -106,6 +112,47 @@ namespace {
         return false;
     }
 
+    bool execution_storage_failure_preserves_order() {
+        OrderSubmissions submissions;
+        if (!record_prior_decisions(submissions)) {
+            return false;
+        }
+        constexpr auto half = Quantity::from_scaled_units(50).value();
+        constexpr auto first = Fill::from_execution(ExecutionId{101}, first_order, InstrumentId{42},
+                                                    OrderSide::Buy, Price{}, half,
+                                                    MarketTimestamp{}).value();
+        constexpr auto second = Fill::from_execution(ExecutionId{102}, first_order, InstrumentId{42},
+                                                     OrderSide::Buy, Price{}, half,
+                                                     MarketTimestamp{}).value();
+        const auto original = submissions.apply_fill(first);
+        if (!original || original.value() != FillApplication::Applied) {
+            return false;
+        }
+        try {
+            orvyquant::test::fail_next_allocation();
+            (void)submissions.apply_fill(second);
+        } catch (const std::bad_alloc&) {
+            const auto prior_retry = submissions.apply_fill(first);
+            const auto unchanged = submissions.find(first_order);
+            if (!prior_retry || prior_retry.value() != FillApplication::AlreadyApplied ||
+                !unchanged || unchanged->status() != OrderStatus::PartiallyFilled ||
+                unchanged->filled_quantity().scaled_units() != 50 ||
+                unchanged->open_quantity().scaled_units() != 50) {
+                return false;
+            }
+            const auto applied = submissions.apply_fill(second);
+            const auto duplicate = submissions.apply_fill(second);
+            const auto complete = submissions.find(first_order);
+            return applied && applied.value() == FillApplication::Applied &&
+                   duplicate && duplicate.value() == FillApplication::AlreadyApplied &&
+                   complete && complete->status() == OrderStatus::Filled &&
+                   complete->filled_quantity().scaled_units() == 100 &&
+                   complete->open_quantity().scaled_units() == 0;
+        }
+        orvyquant::test::clear_allocation_fault();
+        return false;
+    }
+
 }  // namespace
 
 int main() {
@@ -115,6 +162,10 @@ int main() {
     }
     if (!working_order_storage_failure_preserves_decisions()) {
         std::fputs("Working-order allocation failure was not observed or corrupted registry state\n", stderr);
+        return 1;
+    }
+    if (!execution_storage_failure_preserves_order()) {
+        std::fputs("Execution allocation failure corrupted order state or blocked a retry\n", stderr);
         return 1;
     }
 }

@@ -98,6 +98,7 @@ cc_library(
     srcs = [
         "orvyquant/domain/source/pricing/decimal_price.cpp",
         "orvyquant/domain/source/market_data/depth_book.cpp",
+        "orvyquant/domain/source/orders/order_submissions.cpp",
     ],
     hdrs = (
         ["orvyquant/engine.hpp"] +
@@ -161,6 +162,12 @@ cc_test(
 cc_test(
     name = "fee_posting_test",
     srcs = ["orvyquant/domain/tests/accounting/fee_posting_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "fill_application_test",
+    srcs = ["orvyquant/domain/tests/execution/fill_application_test.cpp"],
     deps = [":engine"],
 )
 

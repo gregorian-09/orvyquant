@@ -1,9 +1,11 @@
 #ifndef ORVYQUANT_DOMAIN_ORDER_SUBMISSIONS_HPP
 #define ORVYQUANT_DOMAIN_ORDER_SUBMISSIONS_HPP
 
+#include "orvyquant/domain/headers/common/result.hpp"
+#include "orvyquant/domain/headers/execution/execution_id.hpp"
+#include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/orders/order_id.hpp"
 #include "orvyquant/domain/headers/orders/order_request.hpp"
-#include "orvyquant/domain/headers/common/result.hpp"
 #include "orvyquant/domain/headers/orders/working_order.hpp"
 
 #include <compare>
@@ -15,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -49,8 +52,14 @@ namespace orvyquant {
         OrderIdsExhausted,    ///< No further accepted order IDs can be issued.
     };
 
+    /// Indicates whether an execution changed the registered order.
+    enum class FillApplication : std::uint8_t {
+        Applied,         ///< This call applied the execution.
+        AlreadyApplied,  ///< The same execution had already been applied.
+    };
+
     /**
-     * @brief Owns accepted orders and submission outcomes for one simulation run.
+     * @brief Owns accepted orders, submission outcomes, and applied fills for one run.
      *
      * The simulation state owner calls this registry on its run thread. Every
      * submission key remains reserved for the run after a decision is recorded.
@@ -122,16 +131,36 @@ namespace orvyquant {
             }
         }
 
+        /**
+         * @brief Applies an execution to its registered order at most once per run.
+         * @param fill Execution with a stable ID and the order's price, quantity, and time conventions.
+         * @return `Applied` for a new execution, `AlreadyApplied` for an exact retry,
+         *         or an error. A retry can succeed after the order closes.
+         * @pre The execution model has checked price and timing for the original execution.
+         * @throws std::bad_alloc If execution storage cannot be allocated.
+         *
+         * A conflicting ID or failed application leaves the order and execution history
+         * unchanged. Publish downstream effects only for `Applied`.
+         */
+        [[nodiscard]] Result<FillApplication, ApplyFillError> apply_fill(const Fill& fill);
+
         /// Returns a snapshot of an accepted order, or an empty value for an unknown ID.
         [[nodiscard]] std::optional<WorkingOrder> find(const OrderId id) const noexcept {
+            if (const auto index = order_index(id)) {
+                return orders_[*index];
+            }
+            return std::nullopt;
+        }
+
+    private:
+        [[nodiscard]] std::optional<std::size_t> order_index(const OrderId id) const noexcept {
             const auto number = static_cast<std::uint64_t>(id);
             if (number == 0 || std::cmp_greater(number, orders_.size())) {
                 return std::nullopt;
             }
-            return orders_[static_cast<std::size_t>(number - 1)];
+            return static_cast<std::size_t>(number - 1);
         }
 
-    private:
         struct Submission {
             OrderRequest request;
             std::optional<OrderId> order_id{};
@@ -150,6 +179,7 @@ namespace orvyquant {
 
         std::map<OrderSubmissionId, Submission> submissions_;
         std::vector<WorkingOrder> orders_;
+        std::unordered_map<ExecutionId, Fill> executions_;
         std::optional<OrderSubmissionId> active_key_;
     };
 

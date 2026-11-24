@@ -8,6 +8,7 @@
 namespace {
 
     using orvyquant::ApplyFillError;
+    using orvyquant::ExecutionId;
     using orvyquant::Fill;
     using orvyquant::InstrumentId;
     using orvyquant::MarketTimestamp;
@@ -32,7 +33,7 @@ namespace {
     constexpr Fill execution(const std::uint64_t executed, const OrderId order_id = id,
                              const InstrumentId instrument_id = instrument,
                              const OrderSide side = OrderSide::Buy) {
-        return *Fill::from_execution(order_id, instrument_id, side, limit,
+        return *Fill::from_execution(ExecutionId{executed}, order_id, instrument_id, side, limit,
                                      Quantity::from_scaled_units(executed).value(),
                                      MarketTimestamp{});
     }

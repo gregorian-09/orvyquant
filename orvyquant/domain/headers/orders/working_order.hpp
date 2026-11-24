@@ -13,11 +13,14 @@
 
 namespace orvyquant {
 
-    /// Reasons an execution cannot be recorded against a `WorkingOrder`.
+    /// Reasons an execution cannot be recorded.
     enum class ApplyFillError : std::uint8_t {
-        OrderClosed,         ///< The order has reached a terminal state.
-        OrderMismatch,       ///< The order ID, instrument, or side differs.
-        ExcessQuantity,      ///< The execution exceeds the open quantity.
+        OrderClosed,          ///< The order has reached a terminal state.
+        OrderMismatch,        ///< The order ID, instrument, or side differs.
+        ExcessQuantity,       ///< The execution exceeds the open quantity.
+        UnknownOrder,         ///< No accepted order has the supplied ID.
+        ConflictingExecution, ///< A recorded execution ID was reused with different details.
+        AdmissionInProgress, ///< Order state may not change during admission.
     };
 
     /**
@@ -73,7 +76,8 @@ namespace orvyquant {
         /**
          * @brief Applies one execution and updates the lifecycle status.
          * @param fill An execution in the order's quantity units.
-         * @pre The caller submits each execution once, after checking its price and timing.
+         * @pre The caller checks price and timing and deduplicates delivery.
+         *      `OrderSubmissions::apply_fill()` handles deduplication for registered orders.
          * @return Success, or an error that leaves the order unchanged.
          *
          * Errors are checked in order of closure, identity, then quantity.
