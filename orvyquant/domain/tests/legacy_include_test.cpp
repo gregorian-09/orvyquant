@@ -18,5 +18,9 @@
 #include "orvyquant/domain/headers/events.hpp"
 #include "orvyquant/domain/headers/ohlc_bar.hpp"
 #include "orvyquant/domain/headers/trade.hpp"
+#include "orvyquant/domain/headers/depth_book.hpp"
+#include "orvyquant/domain/headers/depth_snapshot.hpp"
+#include "orvyquant/domain/headers/depth_update.hpp"
+#include "orvyquant/domain/headers/top_of_book.hpp"
 
 int main() {}

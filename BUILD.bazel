@@ -19,7 +19,7 @@ cc_library(
     name = "engine",
     srcs = [
         "orvyquant/domain/source/decimal_price.cpp",
-        "orvyquant/domain/source/depth_book.cpp",
+        "orvyquant/domain/source/market_data/depth_book.cpp",
     ],
     hdrs = [
         "orvyquant/engine.hpp",
@@ -28,8 +28,11 @@ cc_library(
         "orvyquant/domain/headers/market_data/bar_interval.hpp",
         "orvyquant/domain/headers/bar_interval.hpp",
         "orvyquant/domain/headers/decimal_price.hpp",
+        "orvyquant/domain/headers/market_data/depth_book.hpp",
         "orvyquant/domain/headers/depth_book.hpp",
+        "orvyquant/domain/headers/market_data/depth_snapshot.hpp",
         "orvyquant/domain/headers/depth_snapshot.hpp",
+        "orvyquant/domain/headers/market_data/depth_update.hpp",
         "orvyquant/domain/headers/depth_update.hpp",
         "orvyquant/domain/headers/fee_posting.hpp",
         "orvyquant/domain/headers/execution/fill.hpp",
@@ -51,6 +54,7 @@ cc_library(
         "orvyquant/domain/headers/order_submissions.hpp",
         "orvyquant/domain/headers/quantity.hpp",
         "orvyquant/domain/headers/result.hpp",
+        "orvyquant/domain/headers/market_data/top_of_book.hpp",
         "orvyquant/domain/headers/top_of_book.hpp",
         "orvyquant/domain/headers/market_data/trade.hpp",
         "orvyquant/domain/headers/trade.hpp",
@@ -85,19 +89,19 @@ cc_test(
 
 cc_test(
     name = "depth_book_test",
-    srcs = ["orvyquant/domain/tests/depth_book_test.cpp"],
+    srcs = ["orvyquant/domain/tests/market_data/depth_book_test.cpp"],
     deps = [":engine"],
 )
 
 cc_test(
     name = "depth_snapshot_test",
-    srcs = ["orvyquant/domain/tests/depth_snapshot_test.cpp"],
+    srcs = ["orvyquant/domain/tests/market_data/depth_snapshot_test.cpp"],
     deps = [":engine"],
 )
 
 cc_test(
     name = "depth_update_test",
-    srcs = ["orvyquant/domain/tests/depth_update_test.cpp"],
+    srcs = ["orvyquant/domain/tests/market_data/depth_update_test.cpp"],
     deps = [":engine"],
 )
 
@@ -208,7 +212,7 @@ cc_test(
 
 cc_test(
     name = "top_of_book_test",
-    srcs = ["orvyquant/domain/tests/top_of_book_test.cpp"],
+    srcs = ["orvyquant/domain/tests/market_data/top_of_book_test.cpp"],
     deps = [":engine"],
 )
 
