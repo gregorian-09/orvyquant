@@ -1,10 +1,10 @@
 #ifndef ORVYQUANT_DOMAIN_ORDER_SUBMISSIONS_HPP
 #define ORVYQUANT_DOMAIN_ORDER_SUBMISSIONS_HPP
 
-#include "orvyquant/domain/headers/order_id.hpp"
+#include "orvyquant/domain/headers/orders/order_id.hpp"
 #include "orvyquant/domain/headers/order_request.hpp"
 #include "orvyquant/domain/headers/result.hpp"
-#include "orvyquant/domain/headers/working_order.hpp"
+#include "orvyquant/domain/headers/orders/working_order.hpp"
 
 #include <compare>
 #include <concepts>

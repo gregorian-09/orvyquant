@@ -35,15 +35,19 @@ cc_library(
         "orvyquant/domain/headers/money.hpp",
         "orvyquant/domain/headers/numeric_constraints.hpp",
         "orvyquant/domain/headers/ohlc_bar.hpp",
+        "orvyquant/domain/headers/orders/order_id.hpp",
         "orvyquant/domain/headers/order_id.hpp",
         "orvyquant/domain/headers/order_request.hpp",
+        "orvyquant/domain/headers/orders/order_side.hpp",
         "orvyquant/domain/headers/order_side.hpp",
+        "orvyquant/domain/headers/orders/order_status.hpp",
         "orvyquant/domain/headers/order_status.hpp",
         "orvyquant/domain/headers/order_submissions.hpp",
         "orvyquant/domain/headers/quantity.hpp",
         "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/headers/top_of_book.hpp",
         "orvyquant/domain/headers/trade.hpp",
+        "orvyquant/domain/headers/orders/working_order.hpp",
         "orvyquant/domain/headers/working_order.hpp",
     ] + _LEGACY_DOMAIN_HEADERS,
     visibility = ["//visibility:public"],
@@ -136,7 +140,7 @@ cc_test(
 
 cc_test(
     name = "order_status_test",
-    srcs = ["orvyquant/domain/tests/order_status_test.cpp"],
+    srcs = ["orvyquant/domain/tests/orders/order_status_test.cpp"],
     deps = [":engine"],
 )
 
@@ -205,6 +209,6 @@ cc_test(
 
 cc_test(
     name = "working_order_test",
-    srcs = ["orvyquant/domain/tests/working_order_test.cpp"],
+    srcs = ["orvyquant/domain/tests/orders/working_order_test.cpp"],
     deps = [":engine"],
 )

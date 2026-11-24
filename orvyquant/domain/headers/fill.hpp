@@ -3,8 +3,8 @@
 
 #include "orvyquant/domain/headers/instrument.hpp"
 #include "orvyquant/domain/headers/market_timestamp.hpp"
-#include "orvyquant/domain/headers/order_id.hpp"
-#include "orvyquant/domain/headers/order_side.hpp"
+#include "orvyquant/domain/headers/orders/order_id.hpp"
+#include "orvyquant/domain/headers/orders/order_side.hpp"
 #include "orvyquant/domain/headers/price.hpp"
 #include "orvyquant/domain/headers/quantity.hpp"
 
