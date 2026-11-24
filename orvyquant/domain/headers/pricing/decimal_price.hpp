@@ -2,7 +2,7 @@
 #define ORVYQUANT_DOMAIN_DECIMAL_PRICE_HPP
 
 #include "orvyquant/domain/headers/pricing/price.hpp"
-#include "orvyquant/domain/headers/result.hpp"
+#include "orvyquant/domain/headers/common/result.hpp"
 
 #include <cstdint>
 #include <string_view>

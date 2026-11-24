@@ -1,4 +1,4 @@
-#include "orvyquant/domain/headers/result.hpp"
+#include "orvyquant/domain/headers/common/result.hpp"
 
 #include <memory>
 #include <stdexcept>

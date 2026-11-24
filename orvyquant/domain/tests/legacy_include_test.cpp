@@ -29,5 +29,6 @@
 #include "orvyquant/domain/headers/market_timestamp.hpp"
 #include "orvyquant/domain/headers/numeric_constraints.hpp"
 #include "orvyquant/domain/headers/quantity.hpp"
+#include "orvyquant/domain/headers/result.hpp"
 
 int main() {}

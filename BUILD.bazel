@@ -59,6 +59,7 @@ cc_library(
         "orvyquant/domain/headers/order_submissions.hpp",
         "orvyquant/domain/headers/common/quantity.hpp",
         "orvyquant/domain/headers/quantity.hpp",
+        "orvyquant/domain/headers/common/result.hpp",
         "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/headers/market_data/top_of_book.hpp",
         "orvyquant/domain/headers/top_of_book.hpp",
@@ -201,7 +202,7 @@ cc_test(
 
 cc_test(
     name = "result_test",
-    srcs = ["orvyquant/domain/tests/result_test.cpp"],
+    srcs = ["orvyquant/domain/tests/common/result_test.cpp"],
     deps = [":engine"],
 )
 
@@ -213,7 +214,7 @@ cc_test(
 
 cc_test(
     name = "result_monadic_test",
-    srcs = ["orvyquant/domain/tests/result_monadic_test.cpp"],
+    srcs = ["orvyquant/domain/tests/common/result_monadic_test.cpp"],
     deps = [":engine"],
 )
 
