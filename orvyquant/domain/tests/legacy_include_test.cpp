@@ -22,5 +22,7 @@
 #include "orvyquant/domain/headers/depth_snapshot.hpp"
 #include "orvyquant/domain/headers/depth_update.hpp"
 #include "orvyquant/domain/headers/top_of_book.hpp"
+#include "orvyquant/domain/headers/money.hpp"
+#include "orvyquant/domain/headers/fee_posting.hpp"
 
 int main() {}

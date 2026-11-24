@@ -34,10 +34,12 @@ cc_library(
         "orvyquant/domain/headers/depth_snapshot.hpp",
         "orvyquant/domain/headers/market_data/depth_update.hpp",
         "orvyquant/domain/headers/depth_update.hpp",
+        "orvyquant/domain/headers/accounting/fee_posting.hpp",
         "orvyquant/domain/headers/fee_posting.hpp",
         "orvyquant/domain/headers/execution/fill.hpp",
         "orvyquant/domain/headers/fill.hpp",
         "orvyquant/domain/headers/market_timestamp.hpp",
+        "orvyquant/domain/headers/accounting/money.hpp",
         "orvyquant/domain/headers/money.hpp",
         "orvyquant/domain/headers/numeric_constraints.hpp",
         "orvyquant/domain/headers/market_data/ohlc_bar.hpp",
@@ -107,7 +109,7 @@ cc_test(
 
 cc_test(
     name = "fee_posting_test",
-    srcs = ["orvyquant/domain/tests/fee_posting_test.cpp"],
+    srcs = ["orvyquant/domain/tests/accounting/fee_posting_test.cpp"],
     deps = [":engine"],
 )
 
@@ -137,7 +139,7 @@ cc_test(
 
 cc_test(
     name = "money_test",
-    srcs = ["orvyquant/domain/tests/money_test.cpp"],
+    srcs = ["orvyquant/domain/tests/accounting/money_test.cpp"],
     deps = [":engine"],
 )
 
