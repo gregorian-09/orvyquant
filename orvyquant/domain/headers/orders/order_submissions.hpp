@@ -1,14 +1,16 @@
 #ifndef ORVYQUANT_DOMAIN_ORDER_SUBMISSIONS_HPP
 #define ORVYQUANT_DOMAIN_ORDER_SUBMISSIONS_HPP
 
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/common/result.hpp"
 #include "orvyquant/domain/headers/execution/execution_id.hpp"
 #include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/orders/order_id.hpp"
 #include "orvyquant/domain/headers/orders/order_request.hpp"
+#include "orvyquant/domain/headers/orders/order_submission_id.hpp"
+#include "orvyquant/domain/headers/orders/order_update.hpp"
 #include "orvyquant/domain/headers/orders/working_order.hpp"
 
-#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -22,20 +24,6 @@
 #include <vector>
 
 namespace orvyquant {
-
-    /// Identifies a submission source, such as a strategy or exit policy, within one run.
-    enum class OrderSubmitterId : std::uint32_t {};
-
-    /// Caller-assigned key. Reuse the same sequence for retries from the same submitter.
-    struct OrderSubmissionId {
-        std::uint64_t sequence;
-        OrderSubmitterId submitter;
-
-        friend constexpr auto operator<=>(const OrderSubmissionId&, const OrderSubmissionId&) = default;
-    };
-
-    static_assert(sizeof(OrderSubmissionId) <= 16);
-    static_assert(std::is_trivially_copyable_v<OrderSubmissionId>);
 
     /// The original acceptance decision and whether this call recorded it.
     struct OrderSubmissionReceipt {
@@ -143,6 +131,16 @@ namespace orvyquant {
          * unchanged. Publish downstream effects only for `Applied`.
          */
         [[nodiscard]] Result<FillApplication, ApplyFillError> apply_fill(const Fill& fill);
+
+        /**
+         * @brief Reports the current outcome for a submission.
+         * @param id Original submission key.
+         * @param effective_at Effective time supplied by the simulation in Unix-epoch nanoseconds.
+         * @return The current accepted order snapshot or rejection. An unknown or
+         *         still-pending submission returns `std::nullopt`.
+         */
+        [[nodiscard]] std::optional<OrderUpdate> order_update(
+            OrderSubmissionId id, MarketTimestamp effective_at) const noexcept;
 
         /// Returns a snapshot of an accepted order, or an empty value for an unknown ID.
         [[nodiscard]] std::optional<WorkingOrder> find(const OrderId id) const noexcept {

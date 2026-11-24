@@ -2,6 +2,20 @@
 
 namespace orvyquant {
 
+    std::optional<OrderUpdate> OrderSubmissions::order_update(
+        const OrderSubmissionId id, const MarketTimestamp effective_at) const noexcept {
+        const auto entry = submissions_.find(id);
+        if (entry == submissions_.end() || active_key_ == id) {
+            return std::nullopt;
+        }
+        const auto& submission = entry->second;
+        if (submission.order_id) {
+            const auto index = *order_index(*submission.order_id);
+            return OrderUpdate::from_order(id, orders_[index], effective_at);
+        }
+        return OrderUpdate::rejected(id, submission.request.instrument_id(), effective_at);
+    }
+
     Result<FillApplication, ApplyFillError> OrderSubmissions::apply_fill(const Fill& fill) {
         using Outcome = Result<FillApplication, ApplyFillError>;
         if (active_key_) {
