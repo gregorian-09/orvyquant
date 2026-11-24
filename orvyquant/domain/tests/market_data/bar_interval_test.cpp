@@ -1,5 +1,5 @@
-#include "orvyquant/domain/headers/bar_interval.hpp"
-#include "orvyquant/domain/headers/events.hpp"
+#include "orvyquant/domain/headers/market_data/bar_interval.hpp"
+#include "orvyquant/domain/headers/market_data/events.hpp"
 #include "orvyquant/domain/headers/market_timestamp.hpp"
 
 #include <chrono>

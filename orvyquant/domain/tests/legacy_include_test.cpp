@@ -13,5 +13,10 @@
 #include "orvyquant/domain/headers/instrument.hpp"
 #include "orvyquant/domain/headers/instrument_catalog.hpp"
 #include "orvyquant/domain/headers/tick_size.hpp"
+#include "orvyquant/domain/headers/bar_event.hpp"
+#include "orvyquant/domain/headers/bar_interval.hpp"
+#include "orvyquant/domain/headers/events.hpp"
+#include "orvyquant/domain/headers/ohlc_bar.hpp"
+#include "orvyquant/domain/headers/trade.hpp"
 
 int main() {}

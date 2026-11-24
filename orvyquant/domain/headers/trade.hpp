@@ -1,23 +1,6 @@
-#ifndef ORVYQUANT_DOMAIN_TRADE_HPP
-#define ORVYQUANT_DOMAIN_TRADE_HPP
+#ifndef ORVYQUANT_DOMAIN_FORWARD_TRADE_HPP
+#define ORVYQUANT_DOMAIN_FORWARD_TRADE_HPP
 
-#include "orvyquant/domain/headers/price.hpp"
-#include "orvyquant/domain/headers/quantity.hpp"
-
-#include <optional>
-#include <type_traits>
-
-namespace orvyquant {
-
-    /// An observed trade. The surrounding event supplies instrument identity and timing.
-    struct Trade {
-        Price price{};                ///< Trade price in the instrument's scale.
-        std::optional<Quantity> size; ///< Reported size in instrument units, if supplied.
-    };
-
-    static_assert(sizeof(Trade) <= 24);
-    static_assert(std::is_trivially_copyable_v<Trade>);
-
-}  // namespace orvyquant
+#include "orvyquant/domain/headers/market_data/trade.hpp"
 
 #endif
