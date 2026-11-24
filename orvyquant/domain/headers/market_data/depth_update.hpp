@@ -2,7 +2,7 @@
 #define ORVYQUANT_DOMAIN_DEPTH_UPDATE_HPP
 
 #include "orvyquant/domain/headers/pricing/price.hpp"
-#include "orvyquant/domain/headers/quantity.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
 
 #include <cstdint>
 #include <type_traits>

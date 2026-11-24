@@ -1,6 +1,6 @@
 #include "orvyquant/domain/headers/market_data/bar_interval.hpp"
 #include "orvyquant/domain/headers/market_data/events.hpp"
-#include "orvyquant/domain/headers/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
 
 #include <chrono>
 #include <type_traits>

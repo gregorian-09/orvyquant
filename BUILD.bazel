@@ -39,9 +39,11 @@ cc_library(
         "orvyquant/domain/headers/fee_posting.hpp",
         "orvyquant/domain/headers/execution/fill.hpp",
         "orvyquant/domain/headers/fill.hpp",
+        "orvyquant/domain/headers/common/market_timestamp.hpp",
         "orvyquant/domain/headers/market_timestamp.hpp",
         "orvyquant/domain/headers/accounting/money.hpp",
         "orvyquant/domain/headers/money.hpp",
+        "orvyquant/domain/headers/common/numeric_constraints.hpp",
         "orvyquant/domain/headers/numeric_constraints.hpp",
         "orvyquant/domain/headers/market_data/ohlc_bar.hpp",
         "orvyquant/domain/headers/ohlc_bar.hpp",
@@ -55,6 +57,7 @@ cc_library(
         "orvyquant/domain/headers/order_status.hpp",
         "orvyquant/domain/headers/orders/order_submissions.hpp",
         "orvyquant/domain/headers/order_submissions.hpp",
+        "orvyquant/domain/headers/common/quantity.hpp",
         "orvyquant/domain/headers/quantity.hpp",
         "orvyquant/domain/headers/result.hpp",
         "orvyquant/domain/headers/market_data/top_of_book.hpp",
@@ -186,7 +189,7 @@ cc_test(
 
 cc_test(
     name = "quantity_test",
-    srcs = ["orvyquant/domain/tests/quantity_test.cpp"],
+    srcs = ["orvyquant/domain/tests/common/quantity_test.cpp"],
     deps = [":engine"],
 )
 

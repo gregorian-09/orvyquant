@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_MONEY_HPP
 #define ORVYQUANT_DOMAIN_MONEY_HPP
 
-#include "orvyquant/domain/headers/numeric_constraints.hpp"
+#include "orvyquant/domain/headers/common/numeric_constraints.hpp"
 
 #include <cstdint>
 #include <limits>

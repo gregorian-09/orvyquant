@@ -26,5 +26,8 @@
 #include "orvyquant/domain/headers/fee_posting.hpp"
 #include "orvyquant/domain/headers/price.hpp"
 #include "orvyquant/domain/headers/decimal_price.hpp"
+#include "orvyquant/domain/headers/market_timestamp.hpp"
+#include "orvyquant/domain/headers/numeric_constraints.hpp"
+#include "orvyquant/domain/headers/quantity.hpp"
 
 int main() {}

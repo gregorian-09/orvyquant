@@ -2,7 +2,7 @@
 #define ORVYQUANT_DOMAIN_DEPTH_SNAPSHOT_HPP
 
 #include "orvyquant/domain/headers/pricing/price.hpp"
-#include "orvyquant/domain/headers/quantity.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
 #include "orvyquant/domain/headers/market_data/top_of_book.hpp"
 
 #include <optional>

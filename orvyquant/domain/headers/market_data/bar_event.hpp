@@ -3,7 +3,7 @@
 
 #include "orvyquant/domain/headers/market_data/bar_interval.hpp"
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
-#include "orvyquant/domain/headers/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/market_data/ohlc_bar.hpp"
 
 #include <optional>

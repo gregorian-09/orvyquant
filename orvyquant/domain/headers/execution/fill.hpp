@@ -2,11 +2,11 @@
 #define ORVYQUANT_DOMAIN_FILL_HPP
 
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
-#include "orvyquant/domain/headers/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/orders/order_id.hpp"
 #include "orvyquant/domain/headers/orders/order_side.hpp"
 #include "orvyquant/domain/headers/pricing/price.hpp"
-#include "orvyquant/domain/headers/quantity.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
 
 #include <optional>
 #include <type_traits>

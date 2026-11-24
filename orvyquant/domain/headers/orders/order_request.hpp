@@ -4,7 +4,7 @@
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
 #include "orvyquant/domain/headers/orders/order_side.hpp"
 #include "orvyquant/domain/headers/pricing/price.hpp"
-#include "orvyquant/domain/headers/quantity.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
 
 #include <cstdint>
 #include <optional>

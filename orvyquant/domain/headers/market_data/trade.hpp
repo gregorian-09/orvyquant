@@ -2,7 +2,7 @@
 #define ORVYQUANT_DOMAIN_TRADE_HPP
 
 #include "orvyquant/domain/headers/pricing/price.hpp"
-#include "orvyquant/domain/headers/quantity.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
 
 #include <optional>
 #include <type_traits>

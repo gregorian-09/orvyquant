@@ -2,7 +2,7 @@
 #define ORVYQUANT_DOMAIN_EVENTS_HPP
 
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
-#include "orvyquant/domain/headers/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/pricing/price.hpp"
 
 #include <type_traits>

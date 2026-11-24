@@ -1,4 +1,4 @@
-#include "orvyquant/domain/headers/quantity.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
 
 #include <cstdint>
 #include <limits>

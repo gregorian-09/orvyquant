@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_BAR_INTERVAL_HPP
 #define ORVYQUANT_DOMAIN_BAR_INTERVAL_HPP
 
-#include "orvyquant/domain/headers/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
 
 #include <optional>
 #include <type_traits>

@@ -5,7 +5,7 @@
 #include "orvyquant/domain/headers/orders/order_id.hpp"
 #include "orvyquant/domain/headers/orders/order_request.hpp"
 #include "orvyquant/domain/headers/orders/order_status.hpp"
-#include "orvyquant/domain/headers/quantity.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
 #include "orvyquant/domain/headers/result.hpp"
 
 #include <cstdint>
