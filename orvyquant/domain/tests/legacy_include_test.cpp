@@ -9,5 +9,6 @@
 #include "orvyquant/domain/headers/working_order.hpp"
 #include "orvyquant/domain/headers/order_request.hpp"
 #include "orvyquant/domain/headers/order_submissions.hpp"
+#include "orvyquant/domain/headers/fill.hpp"
 
 int main() {}
