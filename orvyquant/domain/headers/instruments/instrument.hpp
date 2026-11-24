@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_INSTRUMENT_HPP
 #define ORVYQUANT_DOMAIN_INSTRUMENT_HPP
 
-#include "orvyquant/domain/headers/price.hpp"
+#include "orvyquant/domain/headers/pricing/price.hpp"
 
 #include <array>
 #include <cstddef>

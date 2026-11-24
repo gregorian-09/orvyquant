@@ -18,7 +18,7 @@ cc_library(
 cc_library(
     name = "engine",
     srcs = [
-        "orvyquant/domain/source/decimal_price.cpp",
+        "orvyquant/domain/source/pricing/decimal_price.cpp",
         "orvyquant/domain/source/market_data/depth_book.cpp",
     ],
     hdrs = [
@@ -27,6 +27,7 @@ cc_library(
         "orvyquant/domain/headers/bar_event.hpp",
         "orvyquant/domain/headers/market_data/bar_interval.hpp",
         "orvyquant/domain/headers/bar_interval.hpp",
+        "orvyquant/domain/headers/pricing/decimal_price.hpp",
         "orvyquant/domain/headers/decimal_price.hpp",
         "orvyquant/domain/headers/market_data/depth_book.hpp",
         "orvyquant/domain/headers/depth_book.hpp",
@@ -66,6 +67,7 @@ cc_library(
         "orvyquant/domain/headers/instruments/instrument_catalog.hpp",
         "orvyquant/domain/headers/instruments/tick_size.hpp",
         "orvyquant/domain/headers/market_data/events.hpp",
+        "orvyquant/domain/headers/pricing/price.hpp",
     ] + _LEGACY_DOMAIN_HEADERS,
     visibility = ["//visibility:public"],
     deps = [":domain_legacy_includes"],
@@ -178,7 +180,7 @@ cc_test(
 
 cc_test(
     name = "price_test",
-    srcs = ["orvyquant/domain/tests/price_test.cpp"],
+    srcs = ["orvyquant/domain/tests/pricing/price_test.cpp"],
     deps = [":engine"],
 )
 
@@ -202,7 +204,7 @@ cc_test(
 
 cc_test(
     name = "decimal_price_test",
-    srcs = ["orvyquant/domain/tests/decimal_price_test.cpp"],
+    srcs = ["orvyquant/domain/tests/pricing/decimal_price_test.cpp"],
     deps = [":engine"],
 )
 

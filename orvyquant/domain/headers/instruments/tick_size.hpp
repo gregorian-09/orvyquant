@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_TICK_SIZE_HPP
 #define ORVYQUANT_DOMAIN_TICK_SIZE_HPP
 
-#include "orvyquant/domain/headers/price.hpp"
+#include "orvyquant/domain/headers/pricing/price.hpp"
 
 #include <optional>
 #include <type_traits>

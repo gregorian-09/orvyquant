@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_DEPTH_UPDATE_HPP
 #define ORVYQUANT_DOMAIN_DEPTH_UPDATE_HPP
 
-#include "orvyquant/domain/headers/price.hpp"
+#include "orvyquant/domain/headers/pricing/price.hpp"
 #include "orvyquant/domain/headers/quantity.hpp"
 
 #include <cstdint>

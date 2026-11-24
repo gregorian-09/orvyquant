@@ -3,7 +3,7 @@
 
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
 #include "orvyquant/domain/headers/market_timestamp.hpp"
-#include "orvyquant/domain/headers/price.hpp"
+#include "orvyquant/domain/headers/pricing/price.hpp"
 
 #include <type_traits>
 

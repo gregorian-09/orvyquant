@@ -24,5 +24,7 @@
 #include "orvyquant/domain/headers/top_of_book.hpp"
 #include "orvyquant/domain/headers/money.hpp"
 #include "orvyquant/domain/headers/fee_posting.hpp"
+#include "orvyquant/domain/headers/price.hpp"
+#include "orvyquant/domain/headers/decimal_price.hpp"
 
 int main() {}

@@ -2,7 +2,7 @@
 #include "orvyquant/domain/headers/market_data/events.hpp"
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_catalog.hpp"
-#include "orvyquant/domain/headers/price.hpp"
+#include "orvyquant/domain/headers/pricing/price.hpp"
 
 #include <array>
 #include <chrono>
