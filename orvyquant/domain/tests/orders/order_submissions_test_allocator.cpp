@@ -15,6 +15,21 @@ namespace {
 
     std::optional<AllocationAction> allocation_action;
 
+    struct DeallocationAction {
+        void (*hook)(void*) noexcept;
+        void* context;
+    };
+
+    std::optional<DeallocationAction> deallocation_action;
+
+    void release(void* storage) noexcept {
+        if (storage && deallocation_action) {
+            const auto action = *std::exchange(deallocation_action, std::nullopt);
+            action.hook(action.context);
+        }
+        std::free(storage);
+    }
+
 }  // namespace
 
 namespace orvyquant::test {
@@ -34,6 +49,14 @@ namespace orvyquant::test {
 
     bool clear_allocation_fault() noexcept {
         return std::exchange(allocation_action, std::nullopt).has_value();
+    }
+
+    void hook_next_deallocation(void (*hook)(void*) noexcept, void* context) noexcept {
+        deallocation_action = DeallocationAction{hook, context};
+    }
+
+    bool clear_deallocation_hook() noexcept {
+        return std::exchange(deallocation_action, std::nullopt).has_value();
     }
 
 }  // namespace orvyquant::test
@@ -59,9 +82,9 @@ void* operator new(const std::size_t size) {
 }
 
 void operator delete(void* storage) noexcept {
-    std::free(storage);
+    release(storage);
 }
 
 void operator delete(void* storage, std::size_t) noexcept {
-    std::free(storage);
+    release(storage);
 }

@@ -1,0 +1,102 @@
+#ifndef ORVYQUANT_DOMAIN_REPLAY_SCHEDULER_HPP
+#define ORVYQUANT_DOMAIN_REPLAY_SCHEDULER_HPP
+
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/result.hpp"
+#include "orvyquant/domain/headers/replay/replay_event.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace orvyquant {
+
+    /// Why a replay event was rejected by the scheduler.
+    enum class ReplayScheduleError : std::uint8_t {
+        BeforeCurrentTime,  ///< The event would precede the last delivered event.
+        MutationInProgress, ///< A scheduler mutation is already active on the run thread.
+    };
+
+    /**
+     * @brief Orders the pending events and tracks simulated time for one replay.
+     *
+     * Events are ordered by availability. Equal times preserve enqueue order,
+     * including events enqueued at the current time. Enqueue feed events in
+     * their documented source order when ties matter. Access the scheduler
+     * on the thread that owns the simulation.
+     */
+    class ReplayScheduler {
+    public:
+        ReplayScheduler() = default;
+        ~ReplayScheduler() noexcept;
+        ReplayScheduler(const ReplayScheduler&) = delete;
+        ReplayScheduler& operator=(const ReplayScheduler&) = delete;
+
+        /**
+         * @brief Reserves storage for at least `capacity` pending events.
+         * @param capacity Total pending event capacity to reserve.
+         * @return Success, or `MutationInProgress` for a reentrant call.
+         * @throws std::bad_alloc If pending storage cannot be allocated.
+         * @throws std::length_error If `capacity` exceeds the storage limit.
+         *
+         * The scheduler retains capacity until destruction. Reserving leaves
+         * the queued events and simulated time unchanged, including on failure.
+         */
+        [[nodiscard]] Result<void, ReplayScheduleError> reserve_pending(std::size_t capacity);
+
+        /**
+         * @brief Copies an event into the pending sequence.
+         * @param event Validated event to enqueue. Keep it alive and unchanged
+         *              until this call returns, including during allocation callbacks.
+         * @return Success, or an error for a past event or reentrant mutation.
+         * @throws std::bad_alloc If pending storage cannot be allocated.
+         * @throws std::length_error If pending storage cannot grow beyond its limit.
+         *
+         * Scheduling allocates only when the queue must grow. It leaves simulated
+         * time unchanged. Failure leaves the pending sequence unchanged.
+         */
+        [[nodiscard]] Result<void, ReplayScheduleError> schedule(const ReplayEvent& event);
+
+        /**
+         * @brief Removes the next event and advances simulated time to its availability.
+         * @return The next event, or `std::nullopt` if empty or called reentrantly.
+         *
+         * Popping keeps the pending storage available for subsequent events.
+         */
+        [[nodiscard]] std::optional<ReplayEvent> pop_next() noexcept;
+
+        /// Returns the last popped event's availability, or `std::nullopt` before the first pop.
+        [[nodiscard]] std::optional<MarketTimestamp> now() const noexcept {
+            return now_;
+        }
+
+    private:
+        struct PendingEvent {
+            ReplayEvent event;
+            std::uint64_t sequence;
+        };
+
+        struct Later {
+            bool operator()(const PendingEvent& left, const PendingEvent& right) const noexcept {
+                const auto& [left_event, left_sequence] = left;
+                const auto& [right_event, right_sequence] = right;
+                if (left_event.available_at() == right_event.available_at()) {
+                    return left_sequence > right_sequence;
+                }
+                return left_event.available_at() > right_event.available_at();
+            }
+        };
+
+        void compact_sequences() noexcept;
+
+        std::vector<PendingEvent> pending_;
+        std::optional<MarketTimestamp> now_;
+        std::uint64_t next_sequence_{0};
+        // Keep guard writes visible to allocation and deallocation callbacks, including at destruction.
+        volatile bool mutation_active_{false};
+    };
+
+}  // namespace orvyquant
+
+#endif
