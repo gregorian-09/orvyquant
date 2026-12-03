@@ -1,3 +1,4 @@
+#include "orvyquant/domain/headers/accounting/flat_per_order_fee_model.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
 
 #include <array>
@@ -21,6 +22,7 @@ namespace {
     constexpr FeeCategoryId commission{1};
     constexpr MarketTimestamp accepted_at{10s};
     constexpr auto executed_at = accepted_at + 1min;
+    constexpr auto second_fill_at = executed_at + 1min;
     constexpr auto deferred_fee_at = executed_at + 30s;
     constexpr auto two_shares = Quantity::from_scaled_units(2).value();
     constexpr auto request = OrderRequest::market(stock, OrderSide::Buy, two_shares).value();
@@ -36,6 +38,11 @@ namespace {
     constexpr std::array feed{
         observation(accepted_at, price),
         observation(executed_at, price),
+    };
+    constexpr std::array partial_fill_feed{
+        observation(accepted_at, price),
+        observation(executed_at, price),
+        observation(second_fill_at, price),
     };
 
     struct ObservedFeeModel {
@@ -85,10 +92,31 @@ namespace {
                                     market->price, order.open_quantity(), event.available_at());
     }
 
+    [[nodiscard]] std::optional<Fill> fill_one_share_at_market(
+        const ReplayEvent& event, const WorkingOrder& order, MarketTimestamp,
+        OrderAcceptanceCutoff, const ExecutionId execution_id) {
+        const auto* market = std::get_if<MarketEvent>(&event.payload());
+        if (!market || market->instrument_id != stock || order.open_quantity().scaled_units() == 0) {
+            return std::nullopt;
+        }
+        constexpr auto one_share = Quantity::from_scaled_units(1).value();
+        return Fill::from_execution(execution_id, order.id(), stock, order.request().side(),
+                                    market->price, one_share, event.available_at());
+    }
+
     [[nodiscard]] CashPosting trade_cash(const Fill& fill) {
         // This fixture always fills two shares at 10.00, a debit of 20.00.
         return CashPosting{
             .amount = Money::from_scaled_units(usd, -2'000, 2).value(),
+            .source = fill.execution_id(),
+            .posting_time = fill.executed_at(),
+        };
+    }
+
+    [[nodiscard]] CashPosting trade_cash_per_share(const Fill& fill) {
+        // This fixture fills one share at 10.00 per execution.
+        return CashPosting{
+            .amount = Money::from_scaled_units(usd, -1'000, 2).value(),
             .source = fill.execution_id(),
             .posting_time = fill.executed_at(),
         };
@@ -313,6 +341,69 @@ namespace {
                position->quantity().scaled_units() == 2;
     }
 
+    bool flat_order_fee_obeys_partial_fill_timing(const FlatPerOrderFeeTiming timing,
+                                                   const std::int64_t first_fill_cash) {
+        constexpr auto fee_amount = Money::from_scaled_units(usd, 100, 2).value();
+        constexpr auto completed_cash = Money::from_scaled_units(usd, 97'900, 2).value();
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        FlatPerOrderFeeModel fees{fee_amount, commission, timing};
+        std::optional<OrderId> order_id;
+        bool submitted = false;
+        bool saw_partial = false;
+        bool saw_completed = false;
+        std::size_t fill_reports = 0;
+        const auto cash_model = [](const Fill& fill, const WorkingOrder&, const WorkingOrder&) {
+            return trade_cash_per_share(fill);
+        };
+        const auto replayed = replay_with_accounting(partial_fill_feed, fill_one_share_at_market,
+            cash_model, fees, ledger,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (event.available_at() == accepted_at) {
+                    const auto receipt = context.submit(submission, request);
+                    submitted = receipt && receipt.value().order_id.has_value();
+                    if (submitted) {
+                        order_id = receipt.value().order_id;
+                    }
+                    return;
+                }
+                if (std::holds_alternative<Fill>(event.payload())) {
+                    ++fill_reports;
+                    return;
+                }
+                const auto* market = std::get_if<MarketEvent>(&event.payload());
+                if (!market || !order_id || context.now() != event.available_at()) {
+                    return;
+                }
+                const auto cash = context.cash(usd);
+                const auto order = context.order(*order_id);
+                const auto position = context.position(stock);
+                if (market->timestamp == executed_at) {
+                    saw_partial = cash && cash->scaled_units() == first_fill_cash && order &&
+                        order->status() == OrderStatus::PartiallyFilled &&
+                        order->filled_quantity().scaled_units() == 1 && position &&
+                        position->side() == PositionSide::Long &&
+                        position->quantity().scaled_units() == 1;
+                } else if (market->timestamp == second_fill_at) {
+                    saw_completed = cash && cash->scaled_units() == 97'900 && order &&
+                        order->status() == OrderStatus::Filled &&
+                        order->filled_quantity().scaled_units() == 2 && position &&
+                        position->side() == PositionSide::Long &&
+                        position->quantity().scaled_units() == 2;
+                }
+            });
+
+        return replayed && submitted && saw_partial && saw_completed && fill_reports == 2 &&
+               has_cash(ledger, completed_cash);
+    }
+
+    bool built_in_flat_fee_waits_for_the_configured_fill_transition() {
+        return flat_order_fee_obeys_partial_fill_timing(FlatPerOrderFeeTiming::FirstFill, 98'900) &&
+               flat_order_fee_obeys_partial_fill_timing(FlatPerOrderFeeTiming::OrderFilled, 99'000);
+    }
+
 }  // namespace
 
 int main() {
@@ -320,7 +411,8 @@ int main() {
         !rejected_fee_rolls_back_trade_and_does_not_publish_a_fill() ||
         !pre_execution_fee_rejects_the_fill_transaction() ||
         !failed_deferred_fee_keeps_the_prior_execution_and_cash_unchanged() ||
-        !overflowing_deferred_fee_keeps_cash_unchanged()) {
+        !overflowing_deferred_fee_keeps_cash_unchanged() ||
+        !built_in_flat_fee_waits_for_the_configured_fill_transition()) {
         std::fputs("Replay accounting failed atomic commit or rollback checks\n", stderr);
         return 1;
     }
