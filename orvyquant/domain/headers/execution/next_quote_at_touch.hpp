@@ -4,7 +4,6 @@
 #include "orvyquant/domain/headers/orders/working_order.hpp"
 #include "orvyquant/domain/headers/replay/replay_event.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <optional>
 
@@ -17,7 +16,7 @@ namespace orvyquant {
     };
 
     /**
-     * @brief Fills marketable orders at the next fresh quote's displayed side.
+     * @brief Fills marketable orders at the next eligible quote's displayed side.
      *
      * Buys execute at the ask and sells at the bid. Known size is shared by
      * orders matched to the same quote event and consumed only after the
@@ -27,20 +26,17 @@ namespace orvyquant {
     class NextQuoteAtTouchPolicy {
     public:
         /**
-         * @brief Creates a policy with an explicit unknown-size rule and freshness bound.
+         * @brief Creates a policy with an explicit unknown-size rule.
          * @param unknown_size_rule Action when the relevant side omits displayed size.
-         * @param maximum_quote_age Maximum allowed observation-to-availability delay.
-         * @return The policy, or `std::nullopt` for a negative age or invalid enum value.
+         * @return The policy, or `std::nullopt` for an invalid enum value.
          */
         [[nodiscard]] static constexpr std::optional<NextQuoteAtTouchPolicy> create(
-            const UnknownQuoteSizeRule unknown_size_rule,
-            const std::chrono::nanoseconds maximum_quote_age) noexcept {
-            if (maximum_quote_age.count() < 0 ||
-                (unknown_size_rule != UnknownQuoteSizeRule::AssumeFullRemainder &&
-                 unknown_size_rule != UnknownQuoteSizeRule::WaitForKnownSize)) {
+            const UnknownQuoteSizeRule unknown_size_rule) noexcept {
+            if (unknown_size_rule != UnknownQuoteSizeRule::AssumeFullRemainder &&
+                unknown_size_rule != UnknownQuoteSizeRule::WaitForKnownSize) {
                 return std::nullopt;
             }
-            return NextQuoteAtTouchPolicy{unknown_size_rule, maximum_quote_age};
+            return NextQuoteAtTouchPolicy{unknown_size_rule};
         }
 
         /**
@@ -76,7 +72,8 @@ namespace orvyquant {
          * @param cutoff Orders accepted after this cutoff are ineligible.
          * @param execution Run-unique ID proposed by replay.
          * @return A side-priced fill, or empty when the quote is unusable,
-         *         stale, outside a limit, or lacks executable size.
+         *         outside a limit, or lacks executable size. Quote freshness
+         *         is determined by the replay's QuoteQualityPolicy.
          */
         [[nodiscard]] std::optional<Fill> operator()(
             const ReplayEvent& event, const WorkingOrder& order,
@@ -85,7 +82,7 @@ namespace orvyquant {
             const auto* quote = std::get_if<QuoteEvent>(&event.payload());
             if (!quote || quote != current_quote_ || event.available_at() != available_at_ ||
                 order.request().instrument_id() != quote->instrument_id ||
-                !cutoff.includes(order.id()) || accepted_at > event.available_at() || !is_fresh()) {
+                !cutoff.includes(order.id()) || accepted_at > event.available_at()) {
                 return std::nullopt;
             }
 
@@ -144,26 +141,13 @@ namespace orvyquant {
         }
 
     private:
-        constexpr NextQuoteAtTouchPolicy(
-            const UnknownQuoteSizeRule unknown_size_rule,
-            const std::chrono::nanoseconds maximum_quote_age) noexcept
-            : maximum_quote_age_{maximum_quote_age}, unknown_size_rule_{unknown_size_rule} {}
-
-        [[nodiscard]] bool is_fresh() const noexcept {
-            const auto observed = current_quote_->timestamp.time_since_epoch().count();
-            const auto available = available_at_.time_since_epoch().count();
-            if (available < observed) {
-                return false;
-            }
-            const auto age = static_cast<std::uint64_t>(available) - static_cast<std::uint64_t>(observed);
-            return age <= static_cast<std::uint64_t>(maximum_quote_age_.count());
-        }
+        constexpr explicit NextQuoteAtTouchPolicy(const UnknownQuoteSizeRule unknown_size_rule) noexcept
+            : unknown_size_rule_{unknown_size_rule} {}
 
         const QuoteEvent* current_quote_{};
         std::optional<Quantity> bid_remaining_{};
         std::optional<Quantity> ask_remaining_{};
         MarketTimestamp available_at_{};
-        std::chrono::nanoseconds maximum_quote_age_{};
         UnknownQuoteSizeRule unknown_size_rule_{};
     };
 

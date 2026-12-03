@@ -285,6 +285,7 @@ namespace {
         const auto* diagnostic = replayed ? nullptr : std::get_if<QuoteQualityDiagnostic>(&replayed.error());
         return diagnostic && diagnostic->instrument_id == stock && diagnostic->observed_at == crossed_at &&
                diagnostic->available_at == crossed_at && diagnostic->spread_state == SpreadState::Crossed &&
+               diagnostic->issue == QuoteQualityIssue::Crossed &&
                diagnostic->bid && diagnostic->bid->scaled_units() == 101 &&
                diagnostic->ask && diagnostic->ask->scaled_units() == 100 &&
                diagnostic->action == QuoteQualityAction::StopReplay &&
@@ -331,7 +332,7 @@ namespace {
                             const bool expect_fill) {
             constexpr auto quote_at = open_time + 1ns;
             const std::array input{close(open_time, 101), ask_quote(quote_at, quote_at, size)};
-            auto policy = NextQuoteAtTouchPolicy::create(rule, 0ns);
+            auto policy = NextQuoteAtTouchPolicy::create(rule);
             if (!policy) {
                 return false;
             }
@@ -363,7 +364,7 @@ namespace {
                 });
             return replayed && valid && fills == (expect_fill ? 1U : 0U);
         };
-        return !NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::WaitForKnownSize, -1ns) &&
+        return !NextQuoteAtTouchPolicy::create(static_cast<UnknownQuoteSizeRule>(255)) &&
                run(UnknownQuoteSizeRule::WaitForKnownSize, std::nullopt, false) &&
                run(UnknownQuoteSizeRule::AssumeFullRemainder, std::nullopt, true) &&
                run(UnknownQuoteSizeRule::AssumeFullRemainder, Quantity{}, false);
@@ -373,7 +374,7 @@ namespace {
         constexpr auto observed_at = open_time + 1ns;
         constexpr auto available_at = open_time + 3ns;
         constexpr std::array input{close(open_time, 101), ask_quote(observed_at, available_at, std::nullopt)};
-        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::AssumeFullRemainder, 1ns);
+        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::AssumeFullRemainder);
         if (!policy) {
             return false;
         }
@@ -393,8 +394,78 @@ namespace {
                 } else if (std::holds_alternative<Fill>(event.payload())) {
                     ++fills;
                 }
-            });
+            }, 0, QuoteQualityPolicy{.maximum_quote_age = 1ns});
         return replayed && working && fills == 0;
+    }
+
+    bool stale_quote_stops_with_a_distinct_diagnostic() {
+        constexpr auto observed_at = open_time + 1ns;
+        constexpr auto available_at = open_time + 3ns;
+        constexpr std::array input{ask_quote(observed_at, available_at, std::nullopt)};
+        std::size_t policy_calls = 0;
+        std::size_t strategy_calls = 0;
+        const auto policy = [&](const ReplayEvent&, const WorkingOrder&, MarketTimestamp,
+                                OrderAcceptanceCutoff, ExecutionId) -> std::optional<Fill> {
+            ++policy_calls;
+            return std::nullopt;
+        };
+        const auto replayed = replay_with_execution(input, policy,
+            [&](const ReplayEvent&, const ExecutionReplayContext&) { ++strategy_calls; }, 0,
+            QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::StopReplay,
+                               .maximum_quote_age = 1ns});
+        const auto* diagnostic = replayed ? nullptr : std::get_if<QuoteQualityDiagnostic>(&replayed.error());
+        return diagnostic && diagnostic->issue == QuoteQualityIssue::Stale &&
+               diagnostic->spread_state == SpreadState::Positive && diagnostic->instrument_id == stock &&
+               diagnostic->observed_at == observed_at && diagnostic->available_at == available_at &&
+               diagnostic->bid && diagnostic->bid->scaled_units() == 99 &&
+               diagnostic->ask && diagnostic->ask->scaled_units() == 100 &&
+               diagnostic->action == QuoteQualityAction::StopReplay &&
+               policy_calls == 0 && strategy_calls == 0;
+    }
+
+    bool stale_quote_policy_obeys_age_boundary_and_allow_action() {
+        constexpr auto observed_at = open_time + 1ns;
+        constexpr auto available_at = open_time + 3ns;
+        constexpr std::array input{close(open_time, 101), ask_quote(observed_at, available_at, std::nullopt)};
+        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::AssumeFullRemainder);
+        if (!policy) {
+            return false;
+        }
+        std::size_t fills = 0;
+        const auto boundary = replay_with_execution(input, *policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    static_cast<void>(context.submit(close_signal, buy));
+                } else if (std::holds_alternative<Fill>(event.payload())) {
+                    ++fills;
+                }
+            }, 0, QuoteQualityPolicy{.maximum_quote_age = 2ns});
+        if (!boundary || fills != 1) {
+            return false;
+        }
+
+        std::size_t custom_calls = 0;
+        const auto custom = [&](const ReplayEvent&, const WorkingOrder&, MarketTimestamp,
+                                OrderAcceptanceCutoff, ExecutionId) -> std::optional<Fill> {
+            ++custom_calls;
+            return std::nullopt;
+        };
+        const auto allowed = replay_with_execution(input, custom,
+            [](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    static_cast<void>(context.submit(close_signal, buy));
+                }
+            }, 0,
+            QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::AllowForExecution,
+                               .maximum_quote_age = 1ns});
+        constexpr std::array<ReplayEvent, 0> no_events{};
+        const auto invalid = replay_with_execution(no_events, custom,
+            [](const ReplayEvent&, const ExecutionReplayContext&) {}, 0,
+            QuoteQualityPolicy{.maximum_quote_age = -1ns});
+        return allowed && custom_calls == 1 && !invalid &&
+               std::get_if<ExecutionReplayFailure>(&invalid.error()) &&
+               std::get<ExecutionReplayFailure>(invalid.error()) ==
+                   ExecutionReplayFailure::InvalidQuoteQualityPolicy;
     }
 
     bool sell_orders_execute_at_the_bid() {
@@ -404,7 +475,7 @@ namespace {
             ask_quote(quote_at, quote_at, Quantity::from_scaled_units(1).value()),
         };
         constexpr auto sell = OrderRequest::market(stock, OrderSide::Sell, one).value();
-        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::AssumeFullRemainder, 0ns);
+        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::AssumeFullRemainder);
         if (!policy) {
             return false;
         }
@@ -439,7 +510,7 @@ namespace {
             ask_quote(first_quote_at, first_quote_at, Quantity::from_scaled_units(3).value()),
             ask_quote(second_quote_at, second_quote_at, Quantity::from_scaled_units(1).value()),
         };
-        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::WaitForKnownSize, 0ns);
+        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::WaitForKnownSize);
         if (!policy) {
             return false;
         }
@@ -497,6 +568,8 @@ int main() {
         !rejects_a_fill_that_violates_the_limit() ||
         !quote_events_reach_policy_with_invalid_quotes_preserved() ||
         !strict_quote_quality_returns_diagnostic_without_waiting_orders() ||
+        !stale_quote_stops_with_a_distinct_diagnostic() ||
+        !stale_quote_policy_obeys_age_boundary_and_allow_action() ||
         !explicit_allow_mode_passes_locked_quotes_to_execution_policy() ||
         !unknown_size_rule_requires_an_explicit_assumption() ||
         !stale_quote_does_not_trigger_execution() ||

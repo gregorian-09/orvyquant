@@ -148,6 +148,7 @@ namespace orvyquant {
         InvalidFill,
         ExecutionIdsExhausted,
         HistoricalFill, ///< The input supplied a fill in the engine's execution ID space.
+        InvalidQuoteQualityPolicy, ///< The configured maximum quote age is negative.
     };
 
     using ExecutionReplayError = std::variant<ReplayScheduleError, ApplyFillError,
@@ -311,18 +312,42 @@ namespace orvyquant {
                 const QuoteEventPolicyGuard<Policy> policy_event_guard{policy, event};
                 if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
                     const auto spread = quote->top_of_book.spread_state();
-                    if (spread != SpreadState::Positive) {
+                    const auto quote_issue = [spread]() -> std::optional<QuoteQualityIssue> {
+                        switch (spread) {
+                            case SpreadState::Incomplete: return QuoteQualityIssue::Incomplete;
+                            case SpreadState::Locked: return QuoteQualityIssue::Locked;
+                            case SpreadState::Crossed: return QuoteQualityIssue::Crossed;
+                            case SpreadState::Positive: return std::nullopt;
+                        }
+                        return QuoteQualityIssue::Incomplete;
+                    }();
+                    const auto stale = [&] {
+                        if (!quality.maximum_quote_age) {
+                            return false;
+                        }
+                        const auto observed = quote->timestamp.time_since_epoch().count();
+                        const auto available = event.available_at().time_since_epoch().count();
+                        if (available < observed) {
+                            return true;
+                        }
+                        const auto age = static_cast<std::uint64_t>(available) -
+                                         static_cast<std::uint64_t>(observed);
+                        return age > static_cast<std::uint64_t>(quality.maximum_quote_age->count());
+                    }();
+                    const auto issue = quote_issue ? quote_issue :
+                        (stale ? std::optional{QuoteQualityIssue::Stale} : std::nullopt);
+                    if (issue) {
                         switch (quality.invalid_quote_action) {
                             case QuoteQualityAction::SkipForExecution:
                                 return Outcome::success();
                             case QuoteQualityAction::StopReplay:
                                 return Outcome::failure(quote_quality_diagnostic(
-                                    *quote, event.available_at(), QuoteQualityAction::StopReplay));
+                                    *quote, event.available_at(), *issue, QuoteQualityAction::StopReplay));
                             case QuoteQualityAction::AllowForExecution:
                                 break;
                             default:
                                 return Outcome::failure(quote_quality_diagnostic(
-                                    *quote, event.available_at(), QuoteQualityAction::StopReplay));
+                                    *quote, event.available_at(), *issue, QuoteQualityAction::StopReplay));
                         }
                     }
                 }
@@ -466,7 +491,7 @@ namespace orvyquant {
      * @param strategy Called after execution for each successfully handled event,
      *                 including fill reports. Its event and context are borrowed.
      * @param pending_capacity Initial scheduler reservation.
-     * @param quote_quality Handling for non-positive two-sided quote observations.
+     * @param quote_quality Handling for non-positive quotes and, when configured, stale observations.
      * @return Success or the first replay or execution error.
      *
      * The engine matches orders before the strategy sees the observation.
@@ -488,6 +513,10 @@ namespace orvyquant {
     [[nodiscard]] Result<void, ExecutionReplayError> replay_with_execution(
         Events&& events, Policy&& policy, Handler&& strategy, const std::size_t pending_capacity = 0,
         const QuoteQualityPolicy quote_quality = {}) {
+        if (quote_quality.maximum_quote_age && quote_quality.maximum_quote_age->count() < 0) {
+            return Result<void, ExecutionReplayError>::failure(
+                ExecutionReplayFailure::InvalidQuoteQualityPolicy);
+        }
         detail::ExecutionReplayState state;
         return detail::run_scheduled_replay<ExecutionReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
@@ -517,7 +546,7 @@ namespace orvyquant {
      * @param ledger Owner-thread portfolio ledger with all required cash balances opened.
      * @param strategy Called after execution and accounting, with read-only cash and positions.
      * @param pending_capacity Initial capacity reserved for generated replay events.
-     * @param quote_quality Handling for non-positive two-sided quote observations.
+     * @param quote_quality Handling for non-positive quotes and, when configured, stale observations.
      * @return Success or the first replay, execution, order, or ledger failure.
      *
      * Fees effective at execution time commit atomically with trade cash and
@@ -527,7 +556,8 @@ namespace orvyquant {
      * its staged order and execution; a later fee failure leaves that fee
      * unapplied while earlier committed fills remain intact.
      * Quote quality is evaluated before matching, even when no order is
-     * pending for the quote's instrument. Skipped quote events still reach
+     * pending for the quote's instrument. Stale status is checked only when
+     * `maximum_quote_age` is configured. Skipped quote events still reach
      * strategy code; strict failures stop before strategy delivery.
      */
     template <ReplayEventRange Events, typename Policy, typename CashModel,
@@ -542,6 +572,10 @@ namespace orvyquant {
         Events&& events, Policy&& policy, CashModel&& cash_model, Model&& fee_model,
         PortfolioLedger& ledger, Handler&& strategy, const std::size_t pending_capacity = 0,
         const QuoteQualityPolicy quote_quality = {}) {
+        if (quote_quality.maximum_quote_age && quote_quality.maximum_quote_age->count() < 0) {
+            return Result<void, AccountingReplayError>::failure(
+                ExecutionReplayFailure::InvalidQuoteQualityPolicy);
+        }
         detail::ExecutionReplayState state{&ledger};
         return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {

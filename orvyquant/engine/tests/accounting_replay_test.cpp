@@ -480,6 +480,7 @@ namespace {
         const auto* diagnostic = strict_result
             ? nullptr : std::get_if<QuoteQualityDiagnostic>(&strict_result.error());
         return diagnostic && diagnostic->spread_state == SpreadState::Crossed &&
+               diagnostic->issue == QuoteQualityIssue::Crossed &&
                diagnostic->action == QuoteQualityAction::StopReplay && strict_strategy_calls == 0 &&
                policy_calls == 0 && fees.commits == 0 && has_cash(strict_ledger, opening_cash) &&
                !strict_ledger.position(stock);

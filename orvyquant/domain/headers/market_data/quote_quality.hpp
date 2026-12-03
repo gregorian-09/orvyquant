@@ -3,35 +3,45 @@
 
 #include "orvyquant/domain/headers/market_data/events.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <type_traits>
 
 namespace orvyquant {
 
-    /// Action to take when a quote is not a positive two-sided market.
+    /// Action to take when a quote fails configured quality checks.
     enum class QuoteQualityAction : std::uint8_t {
         SkipForExecution, ///< Preserve and deliver the quote, but do not match orders against it.
         StopReplay,       ///< Stop replay and return a diagnostic for the quote.
-        AllowForExecution,///< Pass the quote to the execution policy explicitly.
+        AllowForExecution, ///< Pass the quote to the execution policy explicitly.
+    };
+
+    /// Quality condition that caused a quote to be classified.
+    enum class QuoteQualityIssue : std::uint8_t {
+        Incomplete,
+        Locked,
+        Crossed,
+        Stale,
     };
 
     /**
-     * @brief Configures execution handling for locked, crossed, and incomplete quotes.
+     * @brief Configures execution handling for invalid and stale quotes.
      *
-     * Positive two-sided quotes always pass to the execution policy. In skip
-     * mode, invalid observations remain visible to the strategy callback;
-     * strict mode stops before that callback. This policy does not cache
-     * quotes, so a standing-quote execution policy must maintain its own
-     * state and enforce a freshness limit.
+     * Positive two-sided quotes pass to the execution policy unless the
+     * optional maximum age is exceeded. Age is the delay from quote
+     * observation to replay availability. In skip mode, rejected observations
+     * remain visible to strategy callbacks; strict mode stops before them.
+     * The same action applies to non-positive spreads and stale quotes.
      */
     struct QuoteQualityPolicy {
-        QuoteQualityAction invalid_quote_action{QuoteQualityAction::SkipForExecution}; ///< Locked/crossed/incomplete response.
+        QuoteQualityAction invalid_quote_action{QuoteQualityAction::SkipForExecution}; ///< Response to any quality issue.
+        std::optional<std::chrono::nanoseconds> maximum_quote_age{}; ///< No age check when absent; negative values are invalid.
     };
 
     /** @brief Describes a quote that stopped execution replay.
      *  Includes the observed and available times, instrument, spread state,
-     *  observed prices, and configured action.
+     *  issue, observed prices, and configured action.
      */
     struct QuoteQualityDiagnostic {
         MarketTimestamp observed_at{}; ///< Source observation time in Unix-epoch nanoseconds.
@@ -40,6 +50,7 @@ namespace orvyquant {
         std::optional<Price> ask{}; ///< Observed ask price, when present.
         InstrumentId instrument_id{}; ///< Instrument whose quote failed quality handling.
         SpreadState spread_state{SpreadState::Incomplete}; ///< Classification of the observed sides.
+        QuoteQualityIssue issue{QuoteQualityIssue::Incomplete}; ///< Specific condition reported.
         QuoteQualityAction action{QuoteQualityAction::StopReplay}; ///< Configured response.
     };
 
@@ -48,14 +59,15 @@ namespace orvyquant {
 
     /**
      * @brief Builds a diagnostic containing the quote values and replay times.
-     * @param event The invalid source quote.
+     * @param event The source quote associated with the quality issue.
      * @param available_at Simulated time at which the quote became available.
+     * @param issue Specific quality condition being reported.
      * @param action Action taken by the configured quality policy.
      * @return A value suitable for the replay error result.
      */
     [[nodiscard]] constexpr QuoteQualityDiagnostic quote_quality_diagnostic(
         const QuoteEvent& event, const MarketTimestamp available_at,
-        const QuoteQualityAction action) noexcept {
+        const QuoteQualityIssue issue, const QuoteQualityAction action) noexcept {
         return QuoteQualityDiagnostic{
             .observed_at = event.timestamp,
             .available_at = available_at,
@@ -65,6 +77,7 @@ namespace orvyquant {
                 ? std::optional<Price>{event.top_of_book.ask->price} : std::nullopt,
             .instrument_id = event.instrument_id,
             .spread_state = event.top_of_book.spread_state(),
+            .issue = issue,
             .action = action,
         };
     }
