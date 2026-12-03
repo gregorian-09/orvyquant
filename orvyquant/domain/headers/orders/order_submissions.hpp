@@ -51,9 +51,70 @@ namespace orvyquant {
      *
      * The simulation state owner calls this registry on its run thread. Every
      * submission key remains reserved for the run after a decision is recorded.
+     * Staged fill transactions reserve execution IDs and reject concurrent
+     * order mutations until they commit or roll back.
      */
     class OrderSubmissions {
     public:
+        /**
+         * @brief A staged order update that rolls back unless explicitly committed.
+         *
+         * The registry must outlive this object. While it is active, order
+         * mutations are rejected. The execution record is reserved during
+         * staging so allocation happens before downstream accounting commits.
+         */
+        class PreparedFill {
+        public:
+            PreparedFill(const PreparedFill&) = delete;
+            PreparedFill& operator=(const PreparedFill&) = delete;
+
+            PreparedFill(PreparedFill&& other) noexcept
+                : owner_{std::exchange(other.owner_, nullptr)}, order_index_{other.order_index_},
+                  execution_id_{other.execution_id_}, application_{other.application_},
+                  before_{other.before_}, after_{other.after_} {}
+
+            PreparedFill& operator=(PreparedFill&&) = delete;
+
+            ~PreparedFill() { rollback(); }
+
+            [[nodiscard]] FillApplication application() const noexcept { return application_; }
+            [[nodiscard]] const WorkingOrder& before() const noexcept { return *before_; }
+            [[nodiscard]] const WorkingOrder& after() const noexcept { return *after_; }
+
+            /// Commits the order snapshot. This operation cannot fail.
+            void commit() noexcept {
+                if (owner_) {
+                    owner_->orders_[order_index_] = *after_;
+                    owner_->fill_active_ = false;
+                    owner_ = nullptr;
+                }
+            }
+
+        private:
+            friend class OrderSubmissions;
+
+            PreparedFill(OrderSubmissions* owner, const std::size_t order_index,
+                         const ExecutionId execution_id, const FillApplication application,
+                         const WorkingOrder& before, const WorkingOrder& after) noexcept
+                : owner_{owner}, order_index_{order_index}, execution_id_{execution_id},
+                  application_{application}, before_{before}, after_{after} {}
+
+            void rollback() noexcept {
+                if (owner_) {
+                    owner_->executions_.erase(execution_id_);
+                    owner_->fill_active_ = false;
+                    owner_ = nullptr;
+                }
+            }
+
+            OrderSubmissions* owner_{};
+            std::size_t order_index_{};
+            ExecutionId execution_id_{};
+            FillApplication application_{FillApplication::AlreadyApplied};
+            std::optional<WorkingOrder> before_;
+            std::optional<WorkingOrder> after_;
+        };
+
         OrderSubmissions() = default;
         OrderSubmissions(const OrderSubmissions&) = delete;
         OrderSubmissions& operator=(const OrderSubmissions&) = delete;
@@ -81,6 +142,9 @@ namespace orvyquant {
         [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> submit(
             const OrderSubmissionId id, const OrderRequest& request, Check&& check) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            if (fill_active_) {
+                return Outcome::failure(OrderSubmissionError::InProgress);
+            }
             const auto position = submissions_.lower_bound(id);
             if (position != submissions_.end() && position->first == id) {
                 const auto& submission = position->second;
@@ -131,6 +195,18 @@ namespace orvyquant {
          * unchanged. Publish downstream effects only for `Applied`.
          */
         [[nodiscard]] Result<FillApplication, ApplyFillError> apply_fill(const Fill& fill);
+
+        /**
+         * @brief Reserves a fill and stages the resulting order state.
+         * @param fill New execution to validate and stage.
+         * @return A rollback-on-destruction transaction, or an application error.
+         * @throws std::bad_alloc If reserving execution history fails.
+         *
+         * Call `commit()` only after downstream accounting succeeds. An exact
+         * retry returns an inactive `AlreadyApplied` transaction and changes
+         * no state. While a new transaction is active, mutations are rejected.
+         */
+        [[nodiscard]] Result<PreparedFill, ApplyFillError> prepare_fill(const Fill& fill);
 
         /**
          * @brief Reports the current outcome for a submission.
@@ -190,6 +266,7 @@ namespace orvyquant {
         std::vector<WorkingOrder> orders_;
         std::unordered_map<ExecutionId, Fill> executions_;
         std::optional<OrderSubmissionId> active_key_;
+        bool fill_active_{false};
     };
 
 }  // namespace orvyquant

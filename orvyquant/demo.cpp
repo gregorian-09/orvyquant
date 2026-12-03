@@ -1,4 +1,5 @@
 #include "orvyquant/engine/headers/engine.hpp"
+#include "orvyquant/domain/headers/accounting/flat_per_order_fee_model.hpp"
 #include "orvyquant/domain/headers/market_data/events.hpp"
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_catalog.hpp"
@@ -6,8 +7,32 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <print>
 #include <stdexcept>
+#include <variant>
+
+namespace {
+
+    std::int64_t checked_notional(const orvyquant::Price price, const orvyquant::Quantity quantity) {
+        const auto price_units = price.scaled_units();
+        const auto quantity_units = quantity.scaled_units();
+        if (price_units < 0) {
+            throw std::overflow_error("Demo stock price cannot be negative");
+        }
+        if (price_units == 0) {
+            return 0;
+        }
+        const auto maximum_quantity = static_cast<std::uint64_t>(
+            std::numeric_limits<std::int64_t>::max() / price_units);
+        if (quantity_units > maximum_quantity) {
+            throw std::overflow_error("Demo trade notional exceeds int64_t");
+        }
+        return price_units * static_cast<std::int64_t>(quantity_units);
+    }
+
+}  // namespace
 
 int main() {
     using namespace std::chrono;
@@ -66,4 +91,67 @@ int main() {
                      event.price.scaled_units(),
                      instrument->price_scale.decimal_places());
     });
+
+    using namespace orvyquant;
+    constexpr CurrencyId usd{1};
+    constexpr auto one_share = Quantity::from_scaled_units(1).value();
+    constexpr auto request = OrderRequest::market(aapl, OrderSide::Buy, one_share).value();
+    constexpr auto opening_cash = Money::from_scaled_units(usd, 1'000'000, 2).value();
+    constexpr auto fee_amount = Money::from_scaled_units(usd, 100, 2).value();
+    constexpr auto next_time = timestamp + minutes{1};
+    const auto scheduled = [aapl](const MarketTimestamp at, const Price price) {
+        return ReplayEvent::from_payload(ReplayPayload{MarketEvent{
+            .timestamp = at, .price = price, .instrument_id = aapl}}, at).value();
+    };
+    const std::array accounting_events{
+        scheduled(timestamp, Price::from_scaled_units(24'385).value()),
+        scheduled(next_time, Price::from_scaled_units(24'500).value()),
+    };
+    PortfolioLedger ledger;
+    if (!ledger.open_cash_balance(opening_cash)) {
+        return 2;
+    }
+    FlatPerOrderFeeModel fees{fee_amount, FeeCategoryId{1}};
+    const auto execution_policy = [aapl](const ReplayEvent& event, const WorkingOrder& order,
+        MarketTimestamp, OrderAcceptanceCutoff, const ExecutionId execution_id) -> std::optional<Fill> {
+        const auto* market = std::get_if<MarketEvent>(&event.payload());
+        if (market == nullptr || market->instrument_id != aapl || order.open_quantity().scaled_units() == 0) {
+            return std::nullopt;
+        }
+        return Fill::from_execution(execution_id, order.id(), aapl, order.request().side(),
+                                    market->price, order.open_quantity(), event.available_at());
+    };
+    const auto cash_model = [usd](const Fill& fill, const WorkingOrder&, const WorkingOrder&) {
+        const auto notional = checked_notional(fill.price(), fill.quantity());
+        if (fill.side() == OrderSide::Buy && notional == std::numeric_limits<std::int64_t>::min()) {
+            throw std::overflow_error("Demo cash debit exceeds int64_t");
+        }
+        const auto movement = fill.side() == OrderSide::Buy ? -notional : notional;
+        return CashPosting{
+            .amount = Money::from_scaled_units(usd, movement, 2).value(),
+            .source = fill.execution_id(),
+            .posting_time = fill.executed_at(),
+        };
+    };
+    const OrderSubmissionId submission{.sequence = 1, .submitter = OrderSubmitterId{1}};
+    const auto replayed = replay_with_accounting(accounting_events, execution_policy, cash_model, fees, ledger,
+        [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+            if (event.available_at() == timestamp && std::holds_alternative<MarketEvent>(event.payload())) {
+                const auto receipt = context.submit(submission, request);
+                if (!receipt || !receipt.value().order_id) {
+                    throw std::logic_error("Demo order was not accepted");
+                }
+            }
+            if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                const auto cash = context.cash(usd);
+                const auto position = context.position(fill->instrument_id());
+                if (!cash || !position) {
+                    throw std::logic_error("Demo accounting state is unavailable");
+                }
+                std::println("Fill execution={} price_units={} quantity={} cash_units={} position={}",
+                    static_cast<std::uint64_t>(fill->execution_id()), fill->price().scaled_units(),
+                    fill->quantity().scaled_units(), cash->scaled_units(), position->quantity().scaled_units());
+            }
+        });
+    return replayed ? 0 : 3;
 }

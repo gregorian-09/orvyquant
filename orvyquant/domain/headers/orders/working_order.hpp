@@ -20,7 +20,7 @@ namespace orvyquant {
         ExcessQuantity,       ///< The execution exceeds the open quantity.
         UnknownOrder,         ///< No accepted order has the supplied ID.
         ConflictingExecution, ///< A recorded execution ID was reused with different details.
-        AdmissionInProgress, ///< Order state may not change during admission.
+        AdmissionInProgress, ///< Order state may not change during admission or a staged fill.
     };
 
     /**

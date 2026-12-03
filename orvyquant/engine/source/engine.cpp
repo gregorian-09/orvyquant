@@ -11,6 +11,14 @@ namespace orvyquant {
         return state_.order(id);
     }
 
+    std::optional<Money> ExecutionReplayContext::cash(const CurrencyId currency_id) const noexcept {
+        return state_.cash(currency_id);
+    }
+
+    std::optional<Position> ExecutionReplayContext::position(const InstrumentId instrument_id) const noexcept {
+        return state_.position(instrument_id);
+    }
+
     namespace detail {
 
         Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayState::submit(
@@ -80,7 +88,6 @@ namespace orvyquant {
             if (const auto applied = orders_.apply_fill(fill); !applied) {
                 return Outcome::failure(applied.error());
             }
-            ++last_execution_;
             return Outcome::success();
         }
 

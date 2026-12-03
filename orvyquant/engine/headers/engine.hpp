@@ -2,6 +2,9 @@
 #define ORVYQUANT_ENGINE_HEADERS_ENGINE_HPP
 
 #include "orvyquant/concepts/headers/concepts.hpp"
+#include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
+#include "orvyquant/domain/headers/accounting/fee_posting.hpp"
+#include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 
@@ -148,6 +151,10 @@ namespace orvyquant {
 
     using ExecutionReplayError = std::variant<ReplayScheduleError, ApplyFillError, ExecutionReplayFailure>;
 
+    /// Failure while committing an execution and its cash and fee effects.
+    using AccountingReplayError = std::variant<ReplayScheduleError, ApplyFillError,
+        ExecutionReplayFailure, TradePostingError>;
+
     namespace detail {
         class ExecutionReplayState;
     }
@@ -175,6 +182,12 @@ namespace orvyquant {
         /// Returns the current snapshot of an accepted order, if present.
         [[nodiscard]] std::optional<WorkingOrder> order(OrderId id) const noexcept;
 
+        /// Returns cash in the run's currency mapping, if accounting is enabled and opened.
+        [[nodiscard]] std::optional<Money> cash(CurrencyId currency_id) const noexcept;
+
+        /// Returns a position snapshot when accounting is enabled and tracked.
+        [[nodiscard]] std::optional<Position> position(InstrumentId instrument_id) const noexcept;
+
     private:
         friend class detail::ExecutionReplayState;
 
@@ -189,6 +202,8 @@ namespace orvyquant {
 
         class ExecutionReplayState {
         public:
+            explicit ExecutionReplayState(PortfolioLedger* ledger = nullptr) noexcept : ledger_{ledger} {}
+
             [[nodiscard]] ExecutionReplayContext context(const MarketTimestamp now) noexcept {
                 return ExecutionReplayContext{*this, now};
             }
@@ -200,41 +215,34 @@ namespace orvyquant {
                 return orders_.find(id);
             }
 
+            [[nodiscard]] std::optional<Money> cash(const CurrencyId currency_id) const noexcept {
+                return ledger_ ? ledger_->cash(currency_id) : std::nullopt;
+            }
+
+            [[nodiscard]] std::optional<Position> position(const InstrumentId instrument_id) const noexcept {
+                return ledger_ ? ledger_->position(instrument_id) : std::nullopt;
+            }
+
             template <typename Policy>
             [[nodiscard]] Result<void, ExecutionReplayError> match(
                 const ReplayEvent& event, const ReplayContext& replay, Policy& policy) {
-                using Outcome = Result<void, ExecutionReplayError>;
-                const auto instrument = observed_instrument(event);
-                if (!instrument) {
-                    return Outcome::success();
-                }
-                const auto pending = pending_.find(*instrument);
-                if (pending == pending_.end()) {
-                    return Outcome::success();
-                }
+                return match_impl<ExecutionReplayError>(event, policy,
+                    [this, &event, &replay](const Fill& fill, const WorkingOrder& order,
+                                            const ExecutionId execution) {
+                        return apply(fill, order, execution, event.available_at(), replay);
+                    });
+            }
 
-                const auto cutoff = orders_.acceptance_cutoff();
-                for (auto& [accepted_at, id] : pending->second) {
-                    if (last_execution_ == std::numeric_limits<std::uint64_t>::max()) {
-                        return Outcome::failure(ExecutionReplayFailure::ExecutionIdsExhausted);
-                    }
-                    const auto order = orders_.find(id);
-                    const ExecutionId execution{last_execution_ + 1};
-                    const auto fill = std::invoke(policy, event, *order, MarketTimestamp{accepted_at},
-                                                  OrderAcceptanceCutoff{cutoff}, ExecutionId{execution});
-                    if (!fill) {
-                        continue;
-                    }
-                    if (const auto applied = apply(*fill, *order, execution, event.available_at(), replay);
-                        !applied) {
-                        return applied;
-                    }
-                    if (fill->quantity().scaled_units() == order->open_quantity().scaled_units()) {
-                        id = OrderId{};
-                    }
-                }
-                std::erase_if(pending->second, [](const auto& entry) { return entry.id == OrderId{}; });
-                return Outcome::success();
+            template <typename Policy, CashPostingModel CashModel, FeeModel Model>
+            [[nodiscard]] Result<void, AccountingReplayError> match_accounted(
+                const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
+                CashModel& cash_model, Model& fee_model) {
+                return match_impl<AccountingReplayError>(event, policy,
+                    [this, &event, &replay, &cash_model, &fee_model](
+                        const Fill& fill, const WorkingOrder& order, const ExecutionId execution) {
+                        return apply_accounted(fill, order, execution, event.available_at(), replay,
+                                               cash_model, fee_model);
+                    });
             }
 
         private:
@@ -244,14 +252,102 @@ namespace orvyquant {
             };
 
             [[nodiscard]] static std::optional<InstrumentId> observed_instrument(const ReplayEvent& event);
+            template <typename Error, typename Policy, typename Apply>
+            [[nodiscard]] Result<void, Error> match_impl(
+                const ReplayEvent& event, Policy& policy, Apply&& apply_fill) {
+                using Outcome = Result<void, Error>;
+                const auto instrument = observed_instrument(event);
+                if (!instrument) {
+                    return Outcome::success();
+                }
+                const auto pending = pending_.find(*instrument);
+                if (pending == pending_.end()) {
+                    return Outcome::success();
+                }
+                const auto cutoff = orders_.acceptance_cutoff();
+                for (auto& [accepted_at, id] : pending->second) {
+                    if (last_execution_ == std::numeric_limits<std::uint64_t>::max()) {
+                        return Outcome::failure(ExecutionReplayFailure::ExecutionIdsExhausted);
+                    }
+                    const auto order = orders_.find(id);
+                    const auto proposed_execution = last_execution_ + 1;
+                    const auto fill = std::invoke(policy, event, *order, MarketTimestamp{accepted_at},
+                        OrderAcceptanceCutoff{cutoff}, ExecutionId{proposed_execution});
+                    if (!fill) {
+                        continue;
+                    }
+                    if (const auto applied = std::invoke(apply_fill, *fill, *order,
+                                                         ExecutionId{proposed_execution}); !applied) {
+                        return applied;
+                    }
+                    ++last_execution_;
+                    if (fill->quantity().scaled_units() == order->open_quantity().scaled_units()) {
+                        id = OrderId{};
+                    }
+                }
+                std::erase_if(pending->second, [](const auto& entry) { return entry.id == OrderId{}; });
+                return Outcome::success();
+            }
+
             [[nodiscard]] Result<void, ExecutionReplayError> apply(
                 const Fill& fill, const WorkingOrder& order, ExecutionId execution,
                 MarketTimestamp now, const ReplayContext& replay);
+            template <CashPostingModel CashModel, FeeModel Model>
+            [[nodiscard]] Result<void, AccountingReplayError> apply_accounted(
+                const Fill& fill, const WorkingOrder& order, const ExecutionId execution,
+                const MarketTimestamp now, const ReplayContext& replay,
+                CashModel& cash_model, Model& fee_model) {
+                using Outcome = Result<void, AccountingReplayError>;
+                const auto request = order.request();
+                const auto limit = request.limit_price();
+                const auto price = fill.price().scaled_units();
+                if (fill.execution_id() != execution || fill.executed_at() != now ||
+                    fill.order_id() != order.id() || fill.instrument_id() != request.instrument_id() ||
+                    fill.side() != request.side() ||
+                    fill.quantity().scaled_units() > order.open_quantity().scaled_units() ||
+                    (limit && (request.side() == OrderSide::Buy ? price > limit->scaled_units()
+                                                               : price < limit->scaled_units()))) {
+                    return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                }
+
+                auto prepared = orders_.prepare_fill(fill);
+                if (!prepared) {
+                    return Outcome::failure(prepared.error());
+                }
+                auto& staged = prepared.value();
+                if (staged.application() == FillApplication::AlreadyApplied) {
+                    return Outcome::success();
+                }
+
+                const auto cash_posting = std::invoke(cash_model, fill, staged.before(), staged.after());
+                auto proposal = fee_model.prepare(FeeModelEvent{
+                    .fill = fill,
+                    .order_before = staged.before(),
+                    .order_after = staged.after(),
+                });
+                const auto fee_postings = proposal.postings();
+
+                const auto report = ReplayEvent::from_payload(fill, now).value();
+                if (const auto queued = replay.schedule(report); !queued) {
+                    return Outcome::failure(queued.error());
+                }
+                const auto finalize = [&]() noexcept {
+                    fee_model.commit(std::move(proposal));
+                    staged.commit();
+                };
+                const auto posted = ledger_->apply_trade_with_fees(
+                    fill, cash_posting, fee_postings, finalize);
+                if (!posted) {
+                    return Outcome::failure(posted.error());
+                }
+                return Outcome::success();
+            }
 
             OrderSubmissions orders_;
             std::map<InstrumentId, std::vector<PendingOrder>> pending_;
             std::uint64_t last_execution_{0};
             volatile bool submitting_{false};
+            PortfolioLedger* ledger_{};
         };
 
     }  // namespace detail
@@ -295,6 +391,50 @@ namespace orvyquant {
                 return matched;
             }, [](const ReplayEvent& historical) {
                 using Outcome = Result<void, ExecutionReplayError>;
+                if (std::holds_alternative<Fill>(historical.payload())) {
+                    return Outcome::failure(ExecutionReplayFailure::HistoricalFill);
+                }
+                return Outcome::success();
+            }, pending_capacity);
+    }
+
+    /**
+     * @brief Replays fills and commits order, trade cash, fees, and positions atomically.
+     * @param events Historical observations in availability order; historical fills are rejected.
+     * @param policy Execution policy producing each proposed fill.
+     * @param cash_model Caller-supplied instrument-aware trade cash calculation.
+     * @param fee_model Fee model whose proposal commits only after ledger success.
+     * @param ledger Owner-thread portfolio ledger with all required cash balances opened.
+     * @param strategy Called after execution and accounting, with read-only cash and positions.
+     * @param pending_capacity Initial capacity reserved for generated replay events.
+     * @return Success or the first replay, execution, order, or ledger failure.
+     *
+     * This initial integration accepts only cash and fees effective at execution time.
+     * Future-dated fee postings fail explicitly until scheduled accounting events exist.
+     * On any failed accounting transaction, the staged order and execution record roll back.
+     */
+    template <ReplayEventRange Events, typename Policy, typename CashModel,
+              typename Model, typename Handler>
+        requires std::same_as<std::invoke_result_t<Policy&, const ReplayEvent&, const WorkingOrder&,
+                                                  MarketTimestamp, OrderAcceptanceCutoff, ExecutionId>,
+                              std::optional<Fill>> &&
+                 CashPostingModel<std::remove_reference_t<CashModel>> &&
+                 FeeModel<std::remove_reference_t<Model>> &&
+                 std::invocable<Handler&, const ReplayEvent&, const ExecutionReplayContext&>
+    [[nodiscard]] Result<void, AccountingReplayError> replay_with_accounting(
+        Events&& events, Policy&& policy, CashModel&& cash_model, Model&& fee_model,
+        PortfolioLedger& ledger, Handler&& strategy, const std::size_t pending_capacity = 0) {
+        detail::ExecutionReplayState state{&ledger};
+        return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),
+            [&](const ReplayEvent& event, const ReplayContext& replay) {
+                const auto matched = state.match_accounted(event, replay, policy, cash_model, fee_model);
+                if (matched) {
+                    const auto context = state.context(event.available_at());
+                    std::invoke(strategy, event, context);
+                }
+                return matched;
+            }, [](const ReplayEvent& historical) {
+                using Outcome = Result<void, AccountingReplayError>;
                 if (std::holds_alternative<Fill>(historical.payload())) {
                     return Outcome::failure(ExecutionReplayFailure::HistoricalFill);
                 }

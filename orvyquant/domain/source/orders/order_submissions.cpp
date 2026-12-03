@@ -18,29 +18,61 @@ namespace orvyquant {
 
     Result<FillApplication, ApplyFillError> OrderSubmissions::apply_fill(const Fill& fill) {
         using Outcome = Result<FillApplication, ApplyFillError>;
-        if (active_key_) {
+        auto prepared = prepare_fill(fill);
+        if (!prepared) {
+            return Outcome::failure(prepared.error());
+        }
+        const auto application = prepared.value().application();
+        if (application == FillApplication::Applied) {
+            prepared.value().commit();
+        }
+        return Outcome::success(application);
+    }
+
+    Result<OrderSubmissions::PreparedFill, ApplyFillError> OrderSubmissions::prepare_fill(
+        const Fill& fill) {
+        using Outcome = Result<PreparedFill, ApplyFillError>;
+        if (active_key_ || fill_active_) {
             return Outcome::failure(ApplyFillError::AdmissionInProgress);
         }
         const auto prior = executions_.find(fill.execution_id());
         if (prior != executions_.end()) {
-            return prior->second == fill
-                ? Outcome::success(FillApplication::AlreadyApplied)
-                : Outcome::failure(ApplyFillError::ConflictingExecution);
+            if (prior->second != fill) {
+                return Outcome::failure(ApplyFillError::ConflictingExecution);
+            }
+            const auto index = order_index(fill.order_id());
+            if (!index) {
+                return Outcome::failure(ApplyFillError::UnknownOrder);
+            }
+            const auto& current = orders_[*index];
+            return Outcome::success(PreparedFill{nullptr, *index, fill.execution_id(),
+                FillApplication::AlreadyApplied, current, current});
         }
         const auto index = order_index(fill.order_id());
         if (!index) {
             return Outcome::failure(ApplyFillError::UnknownOrder);
         }
 
-        // Keep the original order intact until the execution has been stored.
-        auto updated = orders_[*index];
+        const auto before = orders_[*index];
+        auto updated = before;
         const auto applied = updated.apply_fill(fill);
         if (!applied) {
             return Outcome::failure(applied.error());
         }
-        executions_.emplace(fill.execution_id(), fill);
-        orders_[*index] = updated;
-        return Outcome::success(FillApplication::Applied);
+        fill_active_ = true;
+        try {
+            const auto [entry, inserted] = executions_.emplace(fill.execution_id(), fill);
+            (void)entry;
+            if (!inserted) {
+                fill_active_ = false;
+                return Outcome::failure(ApplyFillError::ConflictingExecution);
+            }
+        } catch (...) {
+            fill_active_ = false;
+            throw;
+        }
+        return Outcome::success(PreparedFill{this, *index, fill.execution_id(),
+            FillApplication::Applied, before, updated});
     }
 
 }  // namespace orvyquant
