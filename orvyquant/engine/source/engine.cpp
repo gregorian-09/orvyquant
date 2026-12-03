@@ -55,7 +55,9 @@ namespace orvyquant {
             return std::visit([]<typename Payload>(const Payload& payload) -> std::optional<InstrumentId> {
                 if constexpr (std::same_as<Payload, BarEvent>) {
                     return payload.instrument_id();
-                } else if constexpr (std::same_as<Payload, MarketEvent> || std::same_as<Payload, BarOpenEvent>) {
+                } else if constexpr (std::same_as<Payload, MarketEvent> ||
+                                     std::same_as<Payload, BarOpenEvent> ||
+                                     std::same_as<Payload, QuoteEvent>) {
                     return payload.instrument_id;
                 } else {
                     return std::nullopt;

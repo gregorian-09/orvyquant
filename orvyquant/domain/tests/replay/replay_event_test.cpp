@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <optional>
 #include <type_traits>
 #include <variant>
 
@@ -26,8 +27,11 @@ namespace {
     using orvyquant::OrderUpdate;
     using orvyquant::Price;
     using orvyquant::Quantity;
+    using orvyquant::QuoteEvent;
+    using orvyquant::QuoteSide;
     using orvyquant::ReplayEvent;
     using orvyquant::ReplayPayload;
+    using orvyquant::TopOfBook;
     using namespace std::chrono_literals;
 
     constexpr InstrumentId instrument{42};
@@ -35,6 +39,15 @@ namespace {
     constexpr auto price = Price::from_scaled_units(10'000).value();
     constexpr MarketEvent observation{.timestamp = observed, .price = price, .instrument_id = instrument};
     constexpr BarOpenEvent opening{.starts_at = observed, .price = price, .instrument_id = instrument};
+    constexpr QuoteEvent quote{
+        .top_of_book = TopOfBook{
+            .bid = QuoteSide{.price = price, .displayed_size = std::nullopt},
+            .ask = QuoteSide{.price = Price::from_scaled_units(10'001).value(),
+                             .displayed_size = std::nullopt},
+        },
+        .timestamp = observed,
+        .instrument_id = instrument,
+    };
     constexpr auto interval = BarInterval::from_bounds(observed - 1min, observed).value();
     constexpr auto bar = BarEvent::from_observation(
         instrument, interval, observed + 2ms,
@@ -58,6 +71,7 @@ namespace {
 
     static_assert(respects_availability_bound(observation, observation.timestamp, 1ns));
     static_assert(respects_availability_bound(opening, opening.starts_at, 1ns));
+    static_assert(respects_availability_bound(quote, quote.timestamp, 1ns));
     static_assert(respects_availability_bound(bar, bar.available_at(), 1ns));
     static_assert(respects_availability_bound(fill, fill.executed_at(), 1ns));
     static_assert(respects_availability_bound(update, update.effective_at(), 1ns));
@@ -114,6 +128,7 @@ int main() {
     const std::chrono::nanoseconds step{runtime_step};
     if (!respects_availability_bound(observation, observation.timestamp, step) ||
         !respects_availability_bound(opening, opening.starts_at, step) ||
+        !respects_availability_bound(quote, quote.timestamp, step) ||
         !respects_availability_bound(bar, bar.available_at(), step) ||
         !respects_availability_bound(fill, fill.executed_at(), step) ||
         !respects_availability_bound(update, update.effective_at(), step) ||

@@ -39,6 +39,15 @@ namespace {
             BarOpenEvent{.starts_at = open_time, .price = price(102), .instrument_id = instrument}, open_time).value();
     }
 
+    constexpr ReplayEvent quote(const MarketTimestamp timestamp, const int bid, const int ask) {
+        const auto top = TopOfBook{
+            .bid = QuoteSide{.price = price(bid), .displayed_size = std::nullopt},
+            .ask = QuoteSide{.price = price(ask), .displayed_size = std::nullopt},
+        };
+        return ReplayEvent::from_payload(
+            QuoteEvent{.top_of_book = top, .timestamp = timestamp, .instrument_id = stock}, timestamp).value();
+    }
+
     constexpr std::array feed{close(open_time, 101), opening(other_stock), opening(stock), close(close_time, 104)};
 
     enum class Delivery { Signal, OtherOpening, Opening, Fill, Close };
@@ -168,13 +177,89 @@ namespace {
                std::get<ExecutionReplayFailure>(replayed.error()) == ExecutionReplayFailure::InvalidFill;
     }
 
+    bool quote_events_reach_policy_with_invalid_quotes_preserved() {
+        constexpr auto crossed_at = open_time + 1ns;
+        constexpr auto locked_at = open_time + 2ns;
+        constexpr auto valid_at = open_time + 3ns;
+        constexpr std::array input{
+            close(open_time, 101),
+            quote(crossed_at, 101, 100),
+            quote(locked_at, 100, 100),
+            quote(valid_at, 99, 100),
+        };
+
+        std::optional<OrderId> order_id;
+        std::size_t crossed = 0;
+        std::size_t locked = 0;
+        std::size_t positive = 0;
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto ask_policy = [&](const ReplayEvent& event, const WorkingOrder& order,
+                                    const MarketTimestamp accepted_at, OrderAcceptanceCutoff,
+                                    const ExecutionId execution) -> std::optional<Fill> {
+            const auto* observed = std::get_if<QuoteEvent>(&event.payload());
+            if (!observed) {
+                return std::nullopt;
+            }
+            valid = valid && accepted_at == open_time;
+            switch (observed->top_of_book.spread_state()) {
+                case SpreadState::Crossed:
+                    ++crossed;
+                    return std::nullopt;
+                case SpreadState::Locked:
+                    ++locked;
+                    return std::nullopt;
+                case SpreadState::Positive:
+                    ++positive;
+                    if (!observed->top_of_book.ask) {
+                        valid = false;
+                        return std::nullopt;
+                    }
+                    return Fill::from_execution(
+                        execution, order.id(), order.request().instrument_id(), order.request().side(),
+                        observed->top_of_book.ask->price, order.open_quantity(), event.available_at());
+                case SpreadState::Incomplete:
+                    valid = false;
+                    return std::nullopt;
+            }
+            return std::nullopt;
+        };
+        const auto replayed = replay_with_execution(input, ask_policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (const auto* bar = std::get_if<BarEvent>(&event.payload())) {
+                    const auto receipt = context.submit(close_signal, buy);
+                    valid = valid && bar->bar().close.scaled_units() == 101 && receipt &&
+                            receipt.value().is_new && receipt.value().order_id;
+                    if (receipt) {
+                        order_id = receipt.value().order_id;
+                    }
+                    return;
+                }
+                if (const auto* observed = std::get_if<QuoteEvent>(&event.payload())) {
+                    const auto order = order_id ? context.order(*order_id) : std::nullopt;
+                    valid = valid && order && order->status() ==
+                        (observed->timestamp == valid_at ? OrderStatus::Filled : OrderStatus::Working);
+                    return;
+                }
+                if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    ++fills;
+                    valid = valid && order_id && fill->order_id() == *order_id &&
+                            fill->price().scaled_units() == 100 && fill->executed_at() == valid_at;
+                    return;
+                }
+                valid = false;
+            });
+        return replayed && valid && crossed == 1 && locked == 1 && positive == 1 && fills == 1;
+    }
+
 }  // namespace
 
 int main() {
     if (!replays_same_feed_with(next_bar_open_fill, true) ||
         !custom_policy_can_leave_orders_pending() ||
         !rejects_a_colliding_historical_fill() ||
-        !rejects_a_fill_that_violates_the_limit()) {
+        !rejects_a_fill_that_violates_the_limit() ||
+        !quote_events_reach_policy_with_invalid_quotes_preserved()) {
         std::fputs("Execution replay broke policy selection, causality, or fill validation\n", stderr);
         return 1;
     }
