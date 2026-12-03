@@ -1,4 +1,5 @@
 #include "orvyquant/domain/headers/execution/next_bar_open.hpp"
+#include "orvyquant/domain/headers/execution/next_quote_at_touch.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
 
 #include <array>
@@ -55,6 +56,17 @@ namespace {
         };
         return ReplayEvent::from_payload(
             QuoteEvent{.top_of_book = top, .timestamp = timestamp, .instrument_id = stock}, timestamp).value();
+    }
+
+    constexpr ReplayEvent ask_quote(const MarketTimestamp observed_at, const MarketTimestamp available_at,
+                                    const std::optional<Quantity> displayed_size) {
+        const auto top = TopOfBook{
+            .bid = QuoteSide{.price = price(99), .displayed_size = std::nullopt},
+            .ask = QuoteSide{.price = price(100), .displayed_size = displayed_size},
+        };
+        return ReplayEvent::from_payload(
+            QuoteEvent{.top_of_book = top, .timestamp = observed_at, .instrument_id = stock},
+            available_at).value();
     }
 
     constexpr std::array feed{close(open_time, 101), opening(other_stock), opening(stock), close(close_time, 104)};
@@ -314,6 +326,168 @@ namespace {
         return replayed && valid && calls == 1;
     }
 
+    bool unknown_size_rule_requires_an_explicit_assumption() {
+        const auto run = [](const UnknownQuoteSizeRule rule, const std::optional<Quantity> size,
+                            const bool expect_fill) {
+            constexpr auto quote_at = open_time + 1ns;
+            const std::array input{close(open_time, 101), ask_quote(quote_at, quote_at, size)};
+            auto policy = NextQuoteAtTouchPolicy::create(rule, 0ns);
+            if (!policy) {
+                return false;
+            }
+            std::optional<OrderId> order_id;
+            bool valid = true;
+            std::size_t fills = 0;
+            const auto replayed = replay_with_execution(input, *policy,
+                [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                    if (std::holds_alternative<BarEvent>(event.payload())) {
+                        const auto receipt = context.submit(close_signal, buy);
+                        valid = valid && receipt && receipt.value().is_new && receipt.value().order_id;
+                        if (receipt) {
+                            order_id = receipt.value().order_id;
+                        }
+                    } else if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
+                        const auto order = order_id ? context.order(*order_id) : std::nullopt;
+                        valid = valid && order && order->status() ==
+                            (expect_fill ? OrderStatus::Filled : OrderStatus::Working) &&
+                            quote->top_of_book.ask &&
+                            quote->top_of_book.ask->displayed_size.has_value() == size.has_value() &&
+                            (!size || quote->top_of_book.ask->displayed_size->scaled_units() ==
+                                          size->scaled_units());
+                    } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                        ++fills;
+                        valid = valid && order_id && fill->order_id() == *order_id &&
+                                fill->price().scaled_units() == 100 &&
+                                fill->quantity().scaled_units() == 1;
+                    }
+                });
+            return replayed && valid && fills == (expect_fill ? 1U : 0U);
+        };
+        return !NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::WaitForKnownSize, -1ns) &&
+               run(UnknownQuoteSizeRule::WaitForKnownSize, std::nullopt, false) &&
+               run(UnknownQuoteSizeRule::AssumeFullRemainder, std::nullopt, true) &&
+               run(UnknownQuoteSizeRule::AssumeFullRemainder, Quantity{}, false);
+    }
+
+    bool stale_quote_does_not_trigger_execution() {
+        constexpr auto observed_at = open_time + 1ns;
+        constexpr auto available_at = open_time + 3ns;
+        constexpr std::array input{close(open_time, 101), ask_quote(observed_at, available_at, std::nullopt)};
+        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::AssumeFullRemainder, 1ns);
+        if (!policy) {
+            return false;
+        }
+        std::optional<OrderId> order_id;
+        std::size_t fills = 0;
+        bool working = false;
+        const auto replayed = replay_with_execution(input, *policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    const auto receipt = context.submit(close_signal, buy);
+                    if (receipt) {
+                        order_id = receipt.value().order_id;
+                    }
+                } else if (std::holds_alternative<QuoteEvent>(event.payload()) && order_id) {
+                    const auto order = context.order(*order_id);
+                    working = order && order->status() == OrderStatus::Working;
+                } else if (std::holds_alternative<Fill>(event.payload())) {
+                    ++fills;
+                }
+            });
+        return replayed && working && fills == 0;
+    }
+
+    bool sell_orders_execute_at_the_bid() {
+        constexpr auto quote_at = open_time + 1ns;
+        constexpr std::array input{
+            close(open_time, 101),
+            ask_quote(quote_at, quote_at, Quantity::from_scaled_units(1).value()),
+        };
+        constexpr auto sell = OrderRequest::market(stock, OrderSide::Sell, one).value();
+        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::AssumeFullRemainder, 0ns);
+        if (!policy) {
+            return false;
+        }
+        std::optional<OrderId> order_id;
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(input, *policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    const auto receipt = context.submit(close_signal, sell);
+                    if (receipt) {
+                        order_id = receipt.value().order_id;
+                    }
+                    valid = valid && receipt && receipt.value().is_new && order_id;
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    ++fills;
+                    valid = valid && fill->side() == OrderSide::Sell &&
+                            fill->price().scaled_units() == 99 && fill->executed_at() == quote_at;
+                }
+            });
+        return replayed && valid && order_id && fills == 1;
+    }
+
+    bool displayed_size_is_shared_and_partial_fills_reuse_the_order_id() {
+        constexpr auto first_quote_at = open_time + 1ns;
+        constexpr auto second_quote_at = open_time + 2ns;
+        constexpr auto two_shares = Quantity::from_scaled_units(2).value();
+        constexpr auto two_share_buy = OrderRequest::market(stock, OrderSide::Buy, two_shares).value();
+        constexpr OrderSubmissionId second_signal{.sequence = 3, .submitter = OrderSubmitterId{1}};
+        constexpr std::array input{
+            close(open_time, 101),
+            ask_quote(first_quote_at, first_quote_at, Quantity::from_scaled_units(3).value()),
+            ask_quote(second_quote_at, second_quote_at, Quantity::from_scaled_units(1).value()),
+        };
+        auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::WaitForKnownSize, 0ns);
+        if (!policy) {
+            return false;
+        }
+        std::optional<OrderId> first_order;
+        std::optional<OrderId> second_order;
+        std::array<OrderId, 3> fill_orders{};
+        std::array<std::uint64_t, 3> fill_sizes{};
+        std::size_t fill_count = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(input, *policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    const auto first = context.submit(open_signal, two_share_buy);
+                    const auto second = context.submit(second_signal, two_share_buy);
+                    valid = valid && first && second && first.value().is_new && second.value().is_new;
+                    if (first) {
+                        first_order = first.value().order_id;
+                    }
+                    if (second) {
+                        second_order = second.value().order_id;
+                    }
+                } else if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
+                    const auto first = first_order ? context.order(*first_order) : std::nullopt;
+                    const auto second = second_order ? context.order(*second_order) : std::nullopt;
+                    if (quote->timestamp == first_quote_at) {
+                        valid = valid && first && second && first->status() == OrderStatus::Filled &&
+                                second->status() == OrderStatus::PartiallyFilled &&
+                                second->filled_quantity().scaled_units() == 1;
+                    } else {
+                        valid = valid && second && second->status() == OrderStatus::Filled &&
+                                second->filled_quantity().scaled_units() == 2;
+                    }
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    valid = valid && fill_count < fill_orders.size() &&
+                            fill->execution_id() == ExecutionId{fill_count + 1};
+                    if (fill_count < fill_orders.size()) {
+                        fill_orders[fill_count] = fill->order_id();
+                        fill_sizes[fill_count] = fill->quantity().scaled_units();
+                    }
+                    ++fill_count;
+                }
+            });
+        return replayed && valid && first_order && second_order && fill_count == 3 &&
+               fill_orders[0] == *first_order && fill_sizes[0] == 2 &&
+               fill_orders[1] == *second_order && fill_sizes[1] == 1 &&
+               fill_orders[2] == *second_order && fill_sizes[2] == 1;
+    }
+
 }  // namespace
 
 int main() {
@@ -323,7 +497,11 @@ int main() {
         !rejects_a_fill_that_violates_the_limit() ||
         !quote_events_reach_policy_with_invalid_quotes_preserved() ||
         !strict_quote_quality_returns_diagnostic_without_waiting_orders() ||
-        !explicit_allow_mode_passes_locked_quotes_to_execution_policy()) {
+        !explicit_allow_mode_passes_locked_quotes_to_execution_policy() ||
+        !unknown_size_rule_requires_an_explicit_assumption() ||
+        !stale_quote_does_not_trigger_execution() ||
+        !sell_orders_execute_at_the_bid() ||
+        !displayed_size_is_shared_and_partial_fills_reuse_the_order_id()) {
         std::fputs("Execution replay broke policy selection, causality, or fill validation\n", stderr);
         return 1;
     }

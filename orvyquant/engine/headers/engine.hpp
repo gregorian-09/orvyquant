@@ -202,6 +202,38 @@ namespace orvyquant {
 
     namespace detail {
 
+        template <typename Policy>
+        class QuoteEventPolicyGuard {
+        public:
+            QuoteEventPolicyGuard(Policy& policy, const ReplayEvent& event) noexcept {
+                if constexpr (requires(Policy& candidate, const ReplayEvent& row) {
+                                  { candidate.begin_event(row) } noexcept;
+                                  { candidate.end_event() } noexcept;
+                              }) {
+                    if (std::holds_alternative<QuoteEvent>(event.payload())) {
+                        policy.begin_event(event);
+                        policy_ = &policy;
+                    }
+                }
+            }
+
+            QuoteEventPolicyGuard(const QuoteEventPolicyGuard&) = delete;
+            QuoteEventPolicyGuard& operator=(const QuoteEventPolicyGuard&) = delete;
+
+            ~QuoteEventPolicyGuard() noexcept {
+                if constexpr (requires(Policy& candidate) {
+                                  { candidate.end_event() } noexcept;
+                              }) {
+                    if (policy_) {
+                        policy_->end_event();
+                    }
+                }
+            }
+
+        private:
+            Policy* policy_{};
+        };
+
         class ExecutionReplayState {
         public:
             explicit ExecutionReplayState(PortfolioLedger* ledger = nullptr) noexcept : ledger_{ledger} {}
@@ -276,6 +308,7 @@ namespace orvyquant {
                 const ReplayEvent& event, Policy& policy, Apply&& apply_fill,
                 const QuoteQualityPolicy& quality) {
                 using Outcome = Result<void, Error>;
+                const QuoteEventPolicyGuard<Policy> policy_event_guard{policy, event};
                 if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
                     const auto spread = quote->top_of_book.spread_state();
                     if (spread != SpreadState::Positive) {
@@ -316,6 +349,11 @@ namespace orvyquant {
                     if (const auto applied = std::invoke(apply_fill, *fill, *order,
                                                          ExecutionId{proposed_execution}); !applied) {
                         return applied;
+                    }
+                    if constexpr (requires(Policy& candidate, const Fill& applied_fill) {
+                                      { candidate.on_fill_applied(applied_fill) } noexcept;
+                                  }) {
+                        policy.on_fill_applied(*fill);
                     }
                     ++last_execution_;
                     if (fill->quantity().scaled_units() == order->open_quantity().scaled_units()) {
@@ -421,7 +459,10 @@ namespace orvyquant {
      *               acceptance order. Receives the event, a read-only order
      *               snapshot, and value copies of acceptance time, cutoff, and
      *               proposed execution ID. Returns an optional fill. Borrowed
-     *               inputs expire on return.
+     *               inputs expire on return. Stateful policies may also
+     *               provide `noexcept begin_event` and `noexcept end_event`
+     *               hooks for quote events, plus `noexcept on_fill_applied`
+     *               for liquidity accounting.
      * @param strategy Called after execution for each successfully handled event,
      *                 including fill reports. Its event and context are borrowed.
      * @param pending_capacity Initial scheduler reservation.
@@ -435,6 +476,9 @@ namespace orvyquant {
      * reports are discarded. Earlier callback effects remain.
      * Skipped quotes remain visible to the strategy callback. Strict quote
      * quality failures stop before matching and before that callback.
+     * The optional event hooks bracket matching for each quote event, before
+     * quality checks and order matching;
+     * `on_fill_applied` runs only after the engine successfully applies a fill.
      */
     template <ReplayEventRange Events, typename Policy, typename Handler>
         requires std::same_as<std::invoke_result_t<Policy&, const ReplayEvent&, const WorkingOrder&,
@@ -465,7 +509,9 @@ namespace orvyquant {
     /**
      * @brief Replays fills and commits order, trade cash, fees, and positions atomically.
      * @param events Historical observations in availability order; historical fills are rejected.
-     * @param policy Execution policy producing each proposed fill.
+     * @param policy Execution policy producing each proposed fill. Stateful
+     *               policies may use the event and successful-fill hooks
+     *               documented for `replay_with_execution`.
      * @param cash_model Caller-supplied instrument-aware trade cash calculation.
      * @param fee_model Fee model whose proposal commits only after ledger success.
      * @param ledger Owner-thread portfolio ledger with all required cash balances opened.
