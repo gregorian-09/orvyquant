@@ -35,6 +35,18 @@ namespace {
             .timestamp = time, .price = value, .instrument_id = stock}}, time).value();
     }
 
+    constexpr ReplayEvent quote_observation(const MarketTimestamp time, const int bid_units,
+                                            const int ask_units) {
+        const auto book = TopOfBook{
+            .bid = QuoteSide{.price = Price::from_scaled_units(bid_units).value(),
+                             .displayed_size = std::nullopt},
+            .ask = QuoteSide{.price = Price::from_scaled_units(ask_units).value(),
+                             .displayed_size = std::nullopt},
+        };
+        return ReplayEvent::from_payload(ReplayPayload{QuoteEvent{
+            .top_of_book = book, .timestamp = time, .instrument_id = stock}}, time).value();
+    }
+
     constexpr std::array feed{
         observation(accepted_at, price),
         observation(executed_at, price),
@@ -404,6 +416,75 @@ namespace {
                flat_order_fee_obeys_partial_fill_timing(FlatPerOrderFeeTiming::OrderFilled, 99'000);
     }
 
+    bool accounting_replay_skips_crossed_quotes_by_default() {
+        const std::array input{observation(accepted_at, price),
+                               quote_observation(executed_at, 1'001, 1'000)};
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        constexpr auto fee = Money::from_scaled_units(usd, 100, 2).value();
+        ObservedFeeModel fees{fee};
+        std::optional<OrderId> order_id;
+        std::size_t policy_calls = 0;
+        std::size_t fill_reports = 0;
+        bool submitted = false;
+        bool quote_left_order_working = false;
+        const auto policy = [&](const ReplayEvent& event, const WorkingOrder& order,
+                                MarketTimestamp, OrderAcceptanceCutoff, ExecutionId execution)
+            -> std::optional<Fill> {
+            const auto* quote = std::get_if<QuoteEvent>(&event.payload());
+            if (!quote) {
+                return std::nullopt;
+            }
+            ++policy_calls;
+            return Fill::from_execution(execution, order.id(), stock, OrderSide::Buy,
+                                        quote->top_of_book.ask->price, order.open_quantity(),
+                                        event.available_at());
+        };
+        const auto cash_model = [](const Fill& fill, const WorkingOrder&, const WorkingOrder&) {
+            return trade_cash(fill);
+        };
+        const auto replayed = replay_with_accounting(input, policy, cash_model, fees, ledger,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (const auto* market = std::get_if<MarketEvent>(&event.payload());
+                    market && market->timestamp == accepted_at) {
+                    const auto receipt = context.submit(submission, request);
+                    submitted = receipt && receipt.value().order_id.has_value();
+                    if (submitted) {
+                        order_id = receipt.value().order_id;
+                    }
+                } else if (std::holds_alternative<QuoteEvent>(event.payload()) && order_id) {
+                    const auto order = context.order(*order_id);
+                    quote_left_order_working = order && order->status() == OrderStatus::Working;
+                } else if (std::holds_alternative<Fill>(event.payload())) {
+                    ++fill_reports;
+                }
+            });
+        if (!replayed || !submitted || !quote_left_order_working || policy_calls != 0 ||
+            fill_reports != 0 || fees.commits != 0 || !has_cash(ledger, opening_cash) ||
+            ledger.position(stock)) {
+            return false;
+        }
+
+        const std::array strict_input{quote_observation(executed_at, 1'001, 1'000)};
+        PortfolioLedger strict_ledger;
+        if (!strict_ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        std::size_t strict_strategy_calls = 0;
+        const auto strict_result = replay_with_accounting(
+            strict_input, policy, cash_model, fees, strict_ledger,
+            [&](const ReplayEvent&, const ExecutionReplayContext&) { ++strict_strategy_calls; }, 0,
+            QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::StopReplay});
+        const auto* diagnostic = strict_result
+            ? nullptr : std::get_if<QuoteQualityDiagnostic>(&strict_result.error());
+        return diagnostic && diagnostic->spread_state == SpreadState::Crossed &&
+               diagnostic->action == QuoteQualityAction::StopReplay && strict_strategy_calls == 0 &&
+               policy_calls == 0 && fees.commits == 0 && has_cash(strict_ledger, opening_cash) &&
+               !strict_ledger.position(stock);
+    }
+
 }  // namespace
 
 int main() {
@@ -412,7 +493,8 @@ int main() {
         !pre_execution_fee_rejects_the_fill_transaction() ||
         !failed_deferred_fee_keeps_the_prior_execution_and_cash_unchanged() ||
         !overflowing_deferred_fee_keeps_cash_unchanged() ||
-        !built_in_flat_fee_waits_for_the_configured_fill_transition()) {
+        !built_in_flat_fee_waits_for_the_configured_fill_transition() ||
+        !accounting_replay_skips_crossed_quotes_by_default()) {
         std::fputs("Replay accounting failed atomic commit or rollback checks\n", stderr);
         return 1;
     }

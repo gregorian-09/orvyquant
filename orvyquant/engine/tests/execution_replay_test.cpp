@@ -48,6 +48,15 @@ namespace {
             QuoteEvent{.top_of_book = top, .timestamp = timestamp, .instrument_id = stock}, timestamp).value();
     }
 
+    constexpr ReplayEvent incomplete_quote(const MarketTimestamp timestamp) {
+        const auto top = TopOfBook{
+            .bid = QuoteSide{.price = price(99), .displayed_size = std::nullopt},
+            .ask = std::nullopt,
+        };
+        return ReplayEvent::from_payload(
+            QuoteEvent{.top_of_book = top, .timestamp = timestamp, .instrument_id = stock}, timestamp).value();
+    }
+
     constexpr std::array feed{close(open_time, 101), opening(other_stock), opening(stock), close(close_time, 104)};
 
     enum class Delivery { Signal, OtherOpening, Opening, Fill, Close };
@@ -180,18 +189,21 @@ namespace {
     bool quote_events_reach_policy_with_invalid_quotes_preserved() {
         constexpr auto crossed_at = open_time + 1ns;
         constexpr auto locked_at = open_time + 2ns;
-        constexpr auto valid_at = open_time + 3ns;
+        constexpr auto incomplete_at = open_time + 3ns;
+        constexpr auto valid_at = open_time + 4ns;
         constexpr std::array input{
             close(open_time, 101),
             quote(crossed_at, 101, 100),
             quote(locked_at, 100, 100),
+            incomplete_quote(incomplete_at),
             quote(valid_at, 99, 100),
         };
 
         std::optional<OrderId> order_id;
-        std::size_t crossed = 0;
-        std::size_t locked = 0;
         std::size_t positive = 0;
+        std::size_t strategy_crossed = 0;
+        std::size_t strategy_locked = 0;
+        std::size_t strategy_incomplete = 0;
         std::size_t fills = 0;
         bool valid = true;
         const auto ask_policy = [&](const ReplayEvent& event, const WorkingOrder& order,
@@ -202,27 +214,15 @@ namespace {
                 return std::nullopt;
             }
             valid = valid && accepted_at == open_time;
-            switch (observed->top_of_book.spread_state()) {
-                case SpreadState::Crossed:
-                    ++crossed;
-                    return std::nullopt;
-                case SpreadState::Locked:
-                    ++locked;
-                    return std::nullopt;
-                case SpreadState::Positive:
-                    ++positive;
-                    if (!observed->top_of_book.ask) {
-                        valid = false;
-                        return std::nullopt;
-                    }
-                    return Fill::from_execution(
-                        execution, order.id(), order.request().instrument_id(), order.request().side(),
-                        observed->top_of_book.ask->price, order.open_quantity(), event.available_at());
-                case SpreadState::Incomplete:
-                    valid = false;
-                    return std::nullopt;
+            if (observed->top_of_book.spread_state() != SpreadState::Positive ||
+                !observed->top_of_book.ask) {
+                valid = false;
+                return std::nullopt;
             }
-            return std::nullopt;
+            ++positive;
+            return Fill::from_execution(
+                execution, order.id(), order.request().instrument_id(), order.request().side(),
+                observed->top_of_book.ask->price, order.open_quantity(), event.available_at());
         };
         const auto replayed = replay_with_execution(input, ask_policy,
             [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
@@ -236,6 +236,9 @@ namespace {
                     return;
                 }
                 if (const auto* observed = std::get_if<QuoteEvent>(&event.payload())) {
+                    strategy_crossed += observed->top_of_book.spread_state() == SpreadState::Crossed;
+                    strategy_locked += observed->top_of_book.spread_state() == SpreadState::Locked;
+                    strategy_incomplete += observed->top_of_book.spread_state() == SpreadState::Incomplete;
                     const auto order = order_id ? context.order(*order_id) : std::nullopt;
                     valid = valid && order && order->status() ==
                         (observed->timestamp == valid_at ? OrderStatus::Filled : OrderStatus::Working);
@@ -249,7 +252,66 @@ namespace {
                 }
                 valid = false;
             });
-        return replayed && valid && crossed == 1 && locked == 1 && positive == 1 && fills == 1;
+        return replayed && valid && strategy_crossed == 1 && strategy_locked == 1 &&
+               strategy_incomplete == 1 &&
+               positive == 1 && fills == 1;
+    }
+
+    bool strict_quote_quality_returns_diagnostic_without_waiting_orders() {
+        constexpr auto crossed_at = open_time + 1ns;
+        constexpr std::array input{quote(crossed_at, 101, 100)};
+        std::size_t policy_calls = 0;
+        std::size_t strategy_calls = 0;
+        const auto policy = [&](const ReplayEvent&, const WorkingOrder&, MarketTimestamp,
+                                OrderAcceptanceCutoff, ExecutionId) -> std::optional<Fill> {
+            ++policy_calls;
+            return std::nullopt;
+        };
+        const auto replayed = replay_with_execution(input, policy,
+            [&](const ReplayEvent&, const ExecutionReplayContext&) { ++strategy_calls; }, 0,
+            QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::StopReplay});
+        const auto* diagnostic = replayed ? nullptr : std::get_if<QuoteQualityDiagnostic>(&replayed.error());
+        return diagnostic && diagnostic->instrument_id == stock && diagnostic->observed_at == crossed_at &&
+               diagnostic->available_at == crossed_at && diagnostic->spread_state == SpreadState::Crossed &&
+               diagnostic->bid && diagnostic->bid->scaled_units() == 101 &&
+               diagnostic->ask && diagnostic->ask->scaled_units() == 100 &&
+               diagnostic->action == QuoteQualityAction::StopReplay &&
+               policy_calls == 0 && strategy_calls == 0;
+    }
+
+    bool explicit_allow_mode_passes_locked_quotes_to_execution_policy() {
+        constexpr auto locked_at = open_time + 1ns;
+        constexpr std::array input{close(open_time, 101), quote(locked_at, 100, 100)};
+        std::optional<OrderId> order_id;
+        std::size_t calls = 0;
+        bool valid = true;
+        const auto policy = [&](const ReplayEvent& event, const WorkingOrder& order,
+                                MarketTimestamp, OrderAcceptanceCutoff, ExecutionId execution)
+            -> std::optional<Fill> {
+            const auto* observed = std::get_if<QuoteEvent>(&event.payload());
+            if (!observed) {
+                return std::nullopt;
+            }
+            ++calls;
+            valid = valid && observed->top_of_book.spread_state() == SpreadState::Locked;
+            return Fill::from_execution(execution, order.id(), stock, OrderSide::Buy,
+                                        observed->top_of_book.ask->price, order.open_quantity(),
+                                        event.available_at());
+        };
+        const auto replayed = replay_with_execution(input, policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    const auto receipt = context.submit(close_signal, buy);
+                    if (receipt) {
+                        order_id = receipt.value().order_id;
+                    }
+                    valid = valid && receipt && receipt.value().is_new && order_id;
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    valid = valid && order_id && fill->order_id() == *order_id &&
+                            fill->price().scaled_units() == 100 && fill->executed_at() == locked_at;
+                }
+            }, 0, QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::AllowForExecution});
+        return replayed && valid && calls == 1;
     }
 
 }  // namespace
@@ -259,7 +321,9 @@ int main() {
         !custom_policy_can_leave_orders_pending() ||
         !rejects_a_colliding_historical_fill() ||
         !rejects_a_fill_that_violates_the_limit() ||
-        !quote_events_reach_policy_with_invalid_quotes_preserved()) {
+        !quote_events_reach_policy_with_invalid_quotes_preserved() ||
+        !strict_quote_quality_returns_diagnostic_without_waiting_orders() ||
+        !explicit_allow_mode_passes_locked_quotes_to_execution_policy()) {
         std::fputs("Execution replay broke policy selection, causality, or fill validation\n", stderr);
         return 1;
     }

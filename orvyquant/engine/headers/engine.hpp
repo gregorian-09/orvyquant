@@ -5,6 +5,7 @@
 #include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
 #include "orvyquant/domain/headers/accounting/fee_posting.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
+#include "orvyquant/domain/headers/market_data/quote_quality.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 
@@ -149,11 +150,12 @@ namespace orvyquant {
         HistoricalFill, ///< The input supplied a fill in the engine's execution ID space.
     };
 
-    using ExecutionReplayError = std::variant<ReplayScheduleError, ApplyFillError, ExecutionReplayFailure>;
+    using ExecutionReplayError = std::variant<ReplayScheduleError, ApplyFillError,
+        ExecutionReplayFailure, QuoteQualityDiagnostic>;
 
     /// Failure while committing an execution and its cash and fee effects.
     using AccountingReplayError = std::variant<ReplayScheduleError, ApplyFillError,
-        ExecutionReplayFailure, TradePostingError>;
+        ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic>;
 
     namespace detail {
         class ExecutionReplayState;
@@ -225,24 +227,25 @@ namespace orvyquant {
 
             template <typename Policy>
             [[nodiscard]] Result<void, ExecutionReplayError> match(
-                const ReplayEvent& event, const ReplayContext& replay, Policy& policy) {
+                const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
+                const QuoteQualityPolicy& quality) {
                 return match_impl<ExecutionReplayError>(event, policy,
                     [this, &event, &replay](const Fill& fill, const WorkingOrder& order,
                                             const ExecutionId execution) {
                         return apply(fill, order, execution, event.available_at(), replay);
-                    });
+                    }, quality);
             }
 
             template <typename Policy, CashPostingModel CashModel, FeeModel Model>
             [[nodiscard]] Result<void, AccountingReplayError> match_accounted(
                 const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
-                CashModel& cash_model, Model& fee_model) {
+                CashModel& cash_model, Model& fee_model, const QuoteQualityPolicy& quality) {
                 return match_impl<AccountingReplayError>(event, policy,
                     [this, &event, &replay, &cash_model, &fee_model](
                         const Fill& fill, const WorkingOrder& order, const ExecutionId execution) {
                         return apply_accounted(fill, order, execution, event.available_at(), replay,
                                                cash_model, fee_model);
-                    });
+                    }, quality);
             }
 
             [[nodiscard]] Result<void, AccountingReplayError> apply_fee_event(
@@ -270,8 +273,26 @@ namespace orvyquant {
             [[nodiscard]] static std::optional<InstrumentId> observed_instrument(const ReplayEvent& event);
             template <typename Error, typename Policy, typename Apply>
             [[nodiscard]] Result<void, Error> match_impl(
-                const ReplayEvent& event, Policy& policy, Apply&& apply_fill) {
+                const ReplayEvent& event, Policy& policy, Apply&& apply_fill,
+                const QuoteQualityPolicy& quality) {
                 using Outcome = Result<void, Error>;
+                if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
+                    const auto spread = quote->top_of_book.spread_state();
+                    if (spread != SpreadState::Positive) {
+                        switch (quality.invalid_quote_action) {
+                            case QuoteQualityAction::SkipForExecution:
+                                return Outcome::success();
+                            case QuoteQualityAction::StopReplay:
+                                return Outcome::failure(quote_quality_diagnostic(
+                                    *quote, event.available_at(), QuoteQualityAction::StopReplay));
+                            case QuoteQualityAction::AllowForExecution:
+                                break;
+                            default:
+                                return Outcome::failure(quote_quality_diagnostic(
+                                    *quote, event.available_at(), QuoteQualityAction::StopReplay));
+                        }
+                    }
+                }
                 const auto instrument = observed_instrument(event);
                 if (!instrument) {
                     return Outcome::success();
@@ -401,9 +422,10 @@ namespace orvyquant {
      *               snapshot, and value copies of acceptance time, cutoff, and
      *               proposed execution ID. Returns an optional fill. Borrowed
      *               inputs expire on return.
-     * @param strategy Called after execution for each event, including fill
-     *                 reports. Its event and context are borrowed for the callback.
+     * @param strategy Called after execution for each successfully handled event,
+     *                 including fill reports. Its event and context are borrowed.
      * @param pending_capacity Initial scheduler reservation.
+     * @param quote_quality Handling for non-positive two-sided quote observations.
      * @return Success or the first replay or execution error.
      *
      * The engine matches orders before the strategy sees the observation.
@@ -411,6 +433,8 @@ namespace orvyquant {
      * Fill reports are queued at execution time. Input, allocation, and
      * callback exceptions propagate. On failure, delivery stops and pending
      * reports are discarded. Earlier callback effects remain.
+     * Skipped quotes remain visible to the strategy callback. Strict quote
+     * quality failures stop before matching and before that callback.
      */
     template <ReplayEventRange Events, typename Policy, typename Handler>
         requires std::same_as<std::invoke_result_t<Policy&, const ReplayEvent&, const WorkingOrder&,
@@ -418,11 +442,12 @@ namespace orvyquant {
                               std::optional<Fill>> &&
                  std::invocable<Handler&, const ReplayEvent&, const ExecutionReplayContext&>
     [[nodiscard]] Result<void, ExecutionReplayError> replay_with_execution(
-        Events&& events, Policy&& policy, Handler&& strategy, const std::size_t pending_capacity = 0) {
+        Events&& events, Policy&& policy, Handler&& strategy, const std::size_t pending_capacity = 0,
+        const QuoteQualityPolicy quote_quality = {}) {
         detail::ExecutionReplayState state;
         return detail::run_scheduled_replay<ExecutionReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
-                const auto matched = state.match(event, replay, policy);
+                const auto matched = state.match(event, replay, policy, quote_quality);
                 if (matched) {
                     const auto context = state.context(event.available_at());
                     std::invoke(strategy, event, context);
@@ -446,6 +471,7 @@ namespace orvyquant {
      * @param ledger Owner-thread portfolio ledger with all required cash balances opened.
      * @param strategy Called after execution and accounting, with read-only cash and positions.
      * @param pending_capacity Initial capacity reserved for generated replay events.
+     * @param quote_quality Handling for non-positive two-sided quote observations.
      * @return Success or the first replay, execution, order, or ledger failure.
      *
      * Fees effective at execution time commit atomically with trade cash and
@@ -454,6 +480,9 @@ namespace orvyquant {
      * dated before its fill is rejected. A failed fill transaction rolls back
      * its staged order and execution; a later fee failure leaves that fee
      * unapplied while earlier committed fills remain intact.
+     * Quote quality is evaluated before matching, even when no order is
+     * pending for the quote's instrument. Skipped quote events still reach
+     * strategy code; strict failures stop before strategy delivery.
      */
     template <ReplayEventRange Events, typename Policy, typename CashModel,
               typename Model, typename Handler>
@@ -465,11 +494,13 @@ namespace orvyquant {
                  std::invocable<Handler&, const ReplayEvent&, const ExecutionReplayContext&>
     [[nodiscard]] Result<void, AccountingReplayError> replay_with_accounting(
         Events&& events, Policy&& policy, CashModel&& cash_model, Model&& fee_model,
-        PortfolioLedger& ledger, Handler&& strategy, const std::size_t pending_capacity = 0) {
+        PortfolioLedger& ledger, Handler&& strategy, const std::size_t pending_capacity = 0,
+        const QuoteQualityPolicy quote_quality = {}) {
         detail::ExecutionReplayState state{&ledger};
         return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
-                auto matched = state.match_accounted(event, replay, policy, cash_model, fee_model);
+                auto matched = state.match_accounted(event, replay, policy, cash_model, fee_model,
+                                                     quote_quality);
                 if (matched) {
                     matched = state.apply_fee_event(event);
                 }
