@@ -1,6 +1,7 @@
 #ifndef ORVYQUANT_ENGINE_HEADERS_ENGINE_HPP
 #define ORVYQUANT_ENGINE_HEADERS_ENGINE_HPP
 
+#include "orvyquant/concepts/headers/concepts.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 
@@ -53,7 +54,7 @@ namespace orvyquant {
 
     namespace detail {
 
-        template <typename Error, std::ranges::input_range Events, typename Handler, typename ValidateHistorical>
+        template <typename Error, ReplayEventRange Events, typename Handler, typename ValidateHistorical>
         [[nodiscard]] Result<void, Error> run_scheduled_replay(
             Events&& events, Handler&& handle_event, ValidateHistorical&& validate_historical,
             const std::size_t pending_capacity) {
@@ -126,10 +127,8 @@ namespace orvyquant {
      * follow-ups still run. Input, allocation, and handler exceptions
      * propagate. On an error or exception, earlier handler effects remain.
      */
-    template <std::ranges::input_range Events, typename Handler>
-        requires std::same_as<std::ranges::range_value_t<Events>, ReplayEvent> &&
-                 std::convertible_to<std::ranges::range_reference_t<Events>, const ReplayEvent&> &&
-                 std::invocable<Handler&, const ReplayEvent&, const ReplayContext&>
+    template <ReplayEventRange Events, typename Handler>
+        requires std::invocable<Handler&, const ReplayEvent&, const ReplayContext&>
     [[nodiscard]] Result<void, ReplayScheduleError> replay_scheduled(
         Events&& events, Handler&& handle_event, const std::size_t pending_capacity = 0) {
         return detail::run_scheduled_replay<ReplayScheduleError>(std::forward<Events>(events),
@@ -278,10 +277,8 @@ namespace orvyquant {
      * callback exceptions propagate. On failure, delivery stops and pending
      * reports are discarded. Earlier callback effects remain.
      */
-    template <std::ranges::input_range Events, typename Policy, typename Handler>
-        requires std::same_as<std::ranges::range_value_t<Events>, ReplayEvent> &&
-                 std::convertible_to<std::ranges::range_reference_t<Events>, const ReplayEvent&> &&
-                 std::same_as<std::invoke_result_t<Policy&, const ReplayEvent&, const WorkingOrder&,
+    template <ReplayEventRange Events, typename Policy, typename Handler>
+        requires std::same_as<std::invoke_result_t<Policy&, const ReplayEvent&, const WorkingOrder&,
                                                   MarketTimestamp, OrderAcceptanceCutoff, ExecutionId>,
                               std::optional<Fill>> &&
                  std::invocable<Handler&, const ReplayEvent&, const ExecutionReplayContext&>

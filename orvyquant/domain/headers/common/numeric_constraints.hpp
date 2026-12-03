@@ -1,15 +1,15 @@
 #ifndef ORVYQUANT_DOMAIN_NUMERIC_CONSTRAINTS_HPP
 #define ORVYQUANT_DOMAIN_NUMERIC_CONSTRAINTS_HPP
 
-#include <concepts>
+#include "orvyquant/concepts/headers/concepts.hpp"
+
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 
 namespace orvyquant::detail {
 
-    template <typename T>
-    concept NonBooleanInteger = std::integral<T> && !std::same_as<std::remove_cv_t<T>, bool>;
+    using orvyquant::NonBooleanInteger;
 
     template <NonBooleanInteger Integer>
     [[nodiscard]] constexpr bool fits_signed_64(const Integer value) noexcept {
