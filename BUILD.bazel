@@ -102,6 +102,7 @@ cc_library(
         "orvyquant/domain/source/market_data/depth_book.cpp",
         "orvyquant/domain/source/orders/order_submissions.cpp",
         "orvyquant/domain/source/replay/replay_scheduler.cpp",
+        "orvyquant/engine/source/engine.cpp",
     ],
     hdrs = (
         ["orvyquant/engine/headers/engine.hpp"] +
@@ -178,6 +179,12 @@ cc_test(
 cc_test(
     name = "fee_posting_test",
     srcs = ["orvyquant/domain/tests/accounting/fee_posting_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "execution_replay_test",
+    srcs = ["orvyquant/engine/tests/execution_replay_test.cpp"],
     deps = [":engine"],
 )
 
