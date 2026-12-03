@@ -1,6 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_REPLAY_EVENT_HPP
 #define ORVYQUANT_DOMAIN_REPLAY_EVENT_HPP
 
+#include "orvyquant/domain/headers/accounting/fee_posting.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/market_data/bar_event.hpp"
@@ -14,8 +15,9 @@
 
 namespace orvyquant {
 
-    /// Payloads that can be delivered by the initial mixed-event replay.
-    using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate, BarOpenEvent>;
+    /// Payloads that can be delivered by mixed market, execution, and accounting replay.
+    using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate,
+                                       BarOpenEvent, FeePosting>;
 
     /**
      * @brief Owns an event payload and its simulated availability time.
@@ -32,7 +34,8 @@ namespace orvyquant {
          * @param available_at Earliest delivery time in Unix-epoch nanoseconds.
          * @return The event, or `std::nullopt` for a valueless payload or a time
          *         earlier than the payload allows. A completed bar also
-         *         preserves the data source's existing availability bound.
+         *         preserves the data source's existing availability bound,
+         *         and a fee posting is unavailable before its effective time.
          */
         [[nodiscard]] static constexpr std::optional<ReplayEvent> from_payload(
             const ReplayPayload& payload, const MarketTimestamp available_at) noexcept {
@@ -78,6 +81,10 @@ namespace orvyquant {
 
         static constexpr MarketTimestamp earliest_delivery(const OrderUpdate& event) noexcept {
             return event.effective_at();
+        }
+
+        static constexpr MarketTimestamp earliest_delivery(const FeePosting& event) noexcept {
+            return event.posting_time;
         }
 
         ReplayPayload payload_;

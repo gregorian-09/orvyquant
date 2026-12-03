@@ -245,6 +245,22 @@ namespace orvyquant {
                     });
             }
 
+            [[nodiscard]] Result<void, AccountingReplayError> apply_fee_event(
+                const ReplayEvent& event) {
+                using Outcome = Result<void, AccountingReplayError>;
+                const auto* fee = std::get_if<FeePosting>(&event.payload());
+                if (!fee) {
+                    return Outcome::success();
+                }
+                if (event.available_at() != fee->posting_time) {
+                    return Outcome::failure(LedgerError::FeePostingTimeMismatch);
+                }
+                if (const auto applied = ledger_->apply_fee(*fee); !applied) {
+                    return Outcome::failure(applied.error());
+                }
+                return Outcome::success();
+            }
+
         private:
             struct PendingOrder {
                 MarketTimestamp accepted_at;
@@ -326,6 +342,29 @@ namespace orvyquant {
                     .order_after = staged.after(),
                 });
                 const auto fee_postings = proposal.postings();
+                std::vector<FeePosting> execution_fees;
+                for (const auto& fee : fee_postings) {
+                    if (fee.order_id != fill.order_id()) {
+                        return Outcome::failure(LedgerError::FeeOrderMismatch);
+                    }
+                    if (fee.posting_time < now) {
+                        return Outcome::failure(LedgerError::FeePostingTimeMismatch);
+                    }
+                    if (fee.posting_time == now) {
+                        // Deferred-only proposals need no execution-fee buffer.
+                        if (execution_fees.empty()) {
+                            if constexpr (std::ranges::sized_range<decltype(fee_postings)>) {
+                                execution_fees.reserve(std::ranges::size(fee_postings));
+                            }
+                        }
+                        execution_fees.push_back(fee);
+                        continue;
+                    }
+                    const auto deferred = ReplayEvent::from_payload(fee, fee.posting_time).value();
+                    if (const auto queued = replay.schedule(deferred); !queued) {
+                        return Outcome::failure(queued.error());
+                    }
+                }
 
                 const auto report = ReplayEvent::from_payload(fill, now).value();
                 if (const auto queued = replay.schedule(report); !queued) {
@@ -336,7 +375,7 @@ namespace orvyquant {
                     staged.commit();
                 };
                 const auto posted = ledger_->apply_trade_with_fees(
-                    fill, cash_posting, fee_postings, finalize);
+                    fill, cash_posting, std::move(execution_fees), finalize);
                 if (!posted) {
                     return Outcome::failure(posted.error());
                 }
@@ -409,9 +448,12 @@ namespace orvyquant {
      * @param pending_capacity Initial capacity reserved for generated replay events.
      * @return Success or the first replay, execution, order, or ledger failure.
      *
-     * This initial integration accepts only cash and fees effective at execution time.
-     * Future-dated fee postings fail explicitly until scheduled accounting events exist.
-     * On any failed accounting transaction, the staged order and execution record roll back.
+     * Fees effective at execution time commit atomically with trade cash and
+     * position. Future-dated fees are scheduled at their effective times and
+     * applied before strategy code receives each `FeePosting` event. A fee
+     * dated before its fill is rejected. A failed fill transaction rolls back
+     * its staged order and execution; a later fee failure leaves that fee
+     * unapplied while earlier committed fills remain intact.
      */
     template <ReplayEventRange Events, typename Policy, typename CashModel,
               typename Model, typename Handler>
@@ -427,7 +469,10 @@ namespace orvyquant {
         detail::ExecutionReplayState state{&ledger};
         return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
-                const auto matched = state.match_accounted(event, replay, policy, cash_model, fee_model);
+                auto matched = state.match_accounted(event, replay, policy, cash_model, fee_model);
+                if (matched) {
+                    matched = state.apply_fee_event(event);
+                }
                 if (matched) {
                     const auto context = state.context(event.available_at());
                     std::invoke(strategy, event, context);

@@ -40,7 +40,7 @@ namespace orvyquant {
         CashBeforeExecution,   ///< The cash movement predates its execution.
         CashPostingTimeMismatch, ///< Atomic execution accounting requires cash at execution time.
         FeeOrderMismatch,      ///< A fee posting identifies a different order than the fill.
-        FeePostingTimeMismatch, ///< Deferred fees require a scheduled accounting event.
+        FeePostingTimeMismatch, ///< The fee is not posted at its declared effective time.
         CashBalanceMissing,    ///< The ledger has no balance in the posting currency.
     };
 
@@ -76,6 +76,17 @@ namespace orvyquant {
         [[nodiscard]] std::optional<Position> position(InstrumentId instrument_id) const noexcept;
 
         /**
+         * @brief Posts one fee or rebate against its currency balance.
+         * @param fee Fee whose effective time is the current replay time.
+         * @pre The caller posts the fee once, at `fee.posting_time`.
+         * @return Success or the first owner, reentrancy, currency, scale, or range error.
+         *
+         * The cash balance is unchanged if validation fails. Replay applies
+         * delayed fees before delivering their `FeePosting` event to strategy code.
+         */
+        [[nodiscard]] Result<void, TradePostingError> apply_fee(const FeePosting& fee) noexcept;
+
+        /**
          * @brief Records one fill and its cash movement as a single transaction.
          * @param fill The accepted execution to record in the instrument's quantity units.
          * @param posting The signed cash movement attributed to the fill's execution ID.
@@ -99,9 +110,10 @@ namespace orvyquant {
          * @return `Applied`, `AlreadyApplied` for an exact retry, or the failed check.
          * @throws std::bad_alloc If transaction history or staging storage cannot be allocated.
          *
-         * Delayed fees are rejected until the replay engine can schedule their
-         * effective times. Trade cash is applied first, then fees in range
-         * order. Rejection or allocation failure leaves all ledger state unchanged.
+         * This operation accepts only fees due at the fill's execution time.
+         * The replay engine schedules later fees separately. Trade cash is
+         * applied first, then execution-time fees in range order. Rejection or
+         * allocation failure leaves all ledger state unchanged.
          */
         [[nodiscard]] Result<TradePostingStatus, TradePostingError> apply_trade_with_fees(
             const Fill& fill, const CashPosting& posting, std::span<const FeePosting> fees);
@@ -124,11 +136,16 @@ namespace orvyquant {
             const Fill& fill, const CashPosting& posting, FeeRange&& fees,
             Finalize&& finalize) {
             std::vector<FeePosting> retained;
-            if constexpr (std::ranges::sized_range<FeeRange>) {
-                retained.reserve(std::ranges::size(fees));
-            }
-            for (const auto& fee : fees) {
-                retained.push_back(fee);
+            if constexpr (std::same_as<std::remove_cvref_t<FeeRange>, std::vector<FeePosting>> &&
+                          !std::is_lvalue_reference_v<FeeRange>) {
+                retained = std::forward<FeeRange>(fees);
+            } else {
+                if constexpr (std::ranges::sized_range<FeeRange>) {
+                    retained.reserve(std::ranges::size(fees));
+                }
+                for (const auto& fee : fees) {
+                    retained.push_back(fee);
+                }
             }
             using Callback = std::remove_cvref_t<Finalize>;
             return apply_trade_transaction(fill, posting, std::move(retained), true,

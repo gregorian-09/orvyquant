@@ -71,6 +71,27 @@ namespace orvyquant {
         return std::nullopt;
     }
 
+    Result<void, TradePostingError> PortfolioLedger::apply_fee(const FeePosting& fee) noexcept {
+        using Outcome = Result<void, TradePostingError>;
+        if (std::this_thread::get_id() != owner_) {
+            return Outcome::failure(LedgerError::WrongThread);
+        }
+        if (mutation_active_) {
+            return Outcome::failure(LedgerError::MutationInProgress);
+        }
+        const MutationGuard guard{mutation_active_};
+        const auto balance = cash_.find(fee.amount.currency_id());
+        if (balance == cash_.end()) {
+            return Outcome::failure(LedgerError::CashBalanceMissing);
+        }
+        auto updated = balance->second;
+        if (const auto posted = updated.apply_fee(fee); !posted) {
+            return Outcome::failure(posted.error());
+        }
+        balance->second = updated;
+        return Outcome::success();
+    }
+
     Result<TradePostingStatus, TradePostingError> PortfolioLedger::apply_trade(
         const Fill& fill, const CashPosting& posting) {
         return apply_trade_transaction(fill, posting, {}, false);

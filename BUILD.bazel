@@ -198,6 +198,12 @@ cc_test(
 )
 
 cc_test(
+    name = "accounting_replay_test",
+    srcs = ["orvyquant/engine/tests/accounting_replay_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "fill_application_test",
     srcs = ["orvyquant/domain/tests/execution/fill_application_test.cpp"],
     deps = [":engine"],
