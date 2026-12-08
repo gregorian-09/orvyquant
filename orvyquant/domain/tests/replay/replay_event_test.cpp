@@ -32,12 +32,19 @@ namespace {
     using orvyquant::ReplayEvent;
     using orvyquant::ReplayPayload;
     using orvyquant::TopOfBook;
+    using orvyquant::Trade;
+    using orvyquant::TradePrintEvent;
     using namespace std::chrono_literals;
 
     constexpr InstrumentId instrument{42};
     constexpr MarketTimestamp observed{9h + 30min};
     constexpr auto price = Price::from_scaled_units(10'000).value();
     constexpr MarketEvent observation{.timestamp = observed, .price = price, .instrument_id = instrument};
+    constexpr TradePrintEvent print{
+        .trade = Trade{.price = price, .size = Quantity::from_scaled_units(20).value()},
+        .timestamp = observed,
+        .instrument_id = instrument,
+    };
     constexpr BarOpenEvent opening{.starts_at = observed, .price = price, .instrument_id = instrument};
     constexpr QuoteEvent quote{
         .top_of_book = TopOfBook{
@@ -70,6 +77,7 @@ namespace {
     }
 
     static_assert(respects_availability_bound(observation, observation.timestamp, 1ns));
+    static_assert(respects_availability_bound(print, print.timestamp, 1ns));
     static_assert(respects_availability_bound(opening, opening.starts_at, 1ns));
     static_assert(respects_availability_bound(quote, quote.timestamp, 1ns));
     static_assert(respects_availability_bound(bar, bar.available_at(), 1ns));
@@ -105,6 +113,7 @@ namespace {
             ReplayEvent::from_payload(observation, observed).value(),
             ReplayEvent::from_payload(update, update.effective_at()).value(),
             ReplayEvent::from_payload(bar, bar.available_at()).value(),
+            ReplayEvent::from_payload(print, observed + 3ms).value(),
             *fill_event,
         };
         std::size_t delivered = 0;
@@ -115,6 +124,12 @@ namespace {
                 correct = correct && *delivered_fill == fill &&
                           delivered_fill->executed_at() == observed &&
                           event.available_at() == observed + 5ms;
+            }
+            if (const auto* delivered_print = std::get_if<TradePrintEvent>(&event.payload())) {
+                correct = correct && delivered_print->instrument_id == instrument &&
+                          delivered_print->timestamp == observed && event.available_at() == observed + 3ms &&
+                          delivered_print->trade.price.scaled_units() == 10'000 &&
+                          delivered_print->trade.size && delivered_print->trade.size->scaled_units() == 20;
             }
             ++delivered;
         });
@@ -127,6 +142,7 @@ int main() {
     const volatile std::chrono::nanoseconds::rep runtime_step = 1;
     const std::chrono::nanoseconds step{runtime_step};
     if (!respects_availability_bound(observation, observation.timestamp, step) ||
+        !respects_availability_bound(print, print.timestamp, step) ||
         !respects_availability_bound(opening, opening.starts_at, step) ||
         !respects_availability_bound(quote, quote.timestamp, step) ||
         !respects_availability_bound(bar, bar.available_at(), step) ||

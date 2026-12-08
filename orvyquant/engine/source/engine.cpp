@@ -105,7 +105,8 @@ namespace orvyquant {
                     return payload.instrument_id();
                 } else if constexpr (std::same_as<Payload, MarketEvent> ||
                                      std::same_as<Payload, BarOpenEvent> ||
-                                     std::same_as<Payload, QuoteEvent>) {
+                                     std::same_as<Payload, QuoteEvent> ||
+                                     std::same_as<Payload, TradePrintEvent>) {
                     return payload.instrument_id;
                 } else {
                     return std::nullopt;

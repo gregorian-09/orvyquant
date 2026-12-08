@@ -15,9 +15,9 @@
 
 namespace orvyquant {
 
-    /// Payloads delivered by market, quote, execution, and accounting replay.
+    /// Payloads delivered by market, execution, and accounting replay.
     using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate,
-                                       BarOpenEvent, FeePosting, QuoteEvent>;
+                                       BarOpenEvent, FeePosting, QuoteEvent, TradePrintEvent>;
 
     /**
      * @brief Owns an event payload and its simulated availability time.
@@ -35,7 +35,7 @@ namespace orvyquant {
          * @return The event, or `std::nullopt` for a valueless payload or a time
          *         earlier than the payload allows. A completed bar also
          *         preserves the data source's existing availability bound;
-         *         quote observations are unavailable before their source time;
+         *         quotes and trade prints are unavailable before their source time;
          *         and a fee posting is unavailable before its effective time.
          */
         [[nodiscard]] static constexpr std::optional<ReplayEvent> from_payload(
@@ -77,6 +77,10 @@ namespace orvyquant {
         }
 
         static constexpr MarketTimestamp earliest_delivery(const QuoteEvent& event) noexcept {
+            return event.timestamp;
+        }
+
+        static constexpr MarketTimestamp earliest_delivery(const TradePrintEvent& event) noexcept {
             return event.timestamp;
         }
 

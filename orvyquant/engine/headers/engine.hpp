@@ -13,6 +13,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -234,25 +235,33 @@ namespace orvyquant {
         };
 
         template <typename Policy>
-        class QuoteEventPolicyGuard {
+        class ObservationPolicyGuard {
         public:
-            QuoteEventPolicyGuard(Policy& policy, const ReplayEvent& event) noexcept {
+            ObservationPolicyGuard(Policy& policy, const ReplayEvent& event) noexcept {
                 if constexpr (!OrderArrivalExecutionPolicy<Policy> &&
-                              requires(Policy& candidate, const ReplayEvent& row) {
-                                  { candidate.begin_event(row) } noexcept;
-                                  { candidate.end_event() } noexcept;
-                              }) {
-                    if (std::holds_alternative<QuoteEvent>(event.payload())) {
-                        policy.begin_event(event);
-                        policy_ = &policy;
+                              requires { { policy.end_event() } noexcept; }) {
+                    if constexpr (requires(const TradePrintEvent& print, MarketTimestamp now) {
+                                      { policy.begin_trade_print(print, MarketTimestamp{now}) } noexcept;
+                                  }) {
+                        if (const auto* print = std::get_if<TradePrintEvent>(&event.payload())) {
+                            policy.begin_trade_print(*print, event.available_at());
+                            policy_ = &policy;
+                            return;
+                        }
+                    }
+                    if constexpr (requires { { policy.begin_event(event) } noexcept; }) {
+                        if (std::holds_alternative<QuoteEvent>(event.payload())) {
+                            policy.begin_event(event);
+                            policy_ = &policy;
+                        }
                     }
                 }
             }
 
-            QuoteEventPolicyGuard(const QuoteEventPolicyGuard&) = delete;
-            QuoteEventPolicyGuard& operator=(const QuoteEventPolicyGuard&) = delete;
+            ObservationPolicyGuard(const ObservationPolicyGuard&) = delete;
+            ObservationPolicyGuard& operator=(const ObservationPolicyGuard&) = delete;
 
-            ~QuoteEventPolicyGuard() noexcept {
+            ~ObservationPolicyGuard() noexcept {
                 if constexpr (requires(Policy& candidate) {
                                   { candidate.end_event() } noexcept;
                               }) {
@@ -435,7 +444,7 @@ namespace orvyquant {
                 if constexpr (OrderArrivalExecutionPolicy<Policy>) {
                     expire_standing_quotes(event.available_at());
                 }
-                const QuoteEventPolicyGuard<Policy> policy_event_guard{policy, event};
+                const ObservationPolicyGuard<Policy> policy_event_guard{policy, event};
                 if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
                     const auto spread = quote->top_of_book.spread_state();
                     const auto quote_issue = [spread]() -> std::optional<QuoteQualityIssue> {
@@ -492,7 +501,16 @@ namespace orvyquant {
                     return Outcome::success();
                 }
                 const auto cutoff = orders_.acceptance_cutoff();
-                for (auto& [accepted_at, id] : pending->second) {
+                auto& queue = pending->second;
+                auto next = queue.begin();
+                bool retire_filled = false;
+                for (; next != queue.end(); ++next) {
+                    if constexpr (requires { { policy.can_match_more_orders() } noexcept -> std::same_as<bool>; }) {
+                        if (!policy.can_match_more_orders()) {
+                            break;
+                        }
+                    }
+                    auto& [accepted_at, id] = *next;
                     if (last_execution_ == std::numeric_limits<std::uint64_t>::max()) {
                         return Outcome::failure(ExecutionReplayFailure::ExecutionIdsExhausted);
                     }
@@ -511,9 +529,23 @@ namespace orvyquant {
                     ++last_execution_;
                     if (fill->quantity().scaled_units() == order->open_quantity().scaled_units()) {
                         id = OrderId{};
+                        retire_filled = true;
                     }
                 }
-                std::erase_if(pending->second, [](const auto& entry) { return entry.id == OrderId{}; });
+                if (retire_filled) {
+                    // Pack visited survivors against the untouched tail, then drop the dead prefix.
+                    auto keep = next;
+                    while (next != queue.begin()) {
+                        --next;
+                        if (next->id != OrderId{}) {
+                            --keep;
+                            if (keep != next) {
+                                *keep = *next;
+                            }
+                        }
+                    }
+                    queue.erase(queue.begin(), keep);
+                }
                 return Outcome::success();
             }
 
@@ -595,7 +627,7 @@ namespace orvyquant {
             }
 
             OrderSubmissions orders_;
-            std::map<InstrumentId, std::vector<PendingOrder>> pending_;
+            std::map<InstrumentId, std::deque<PendingOrder>> pending_;
             std::optional<std::map<InstrumentId, QuoteEvent>> standing_quotes_;
             std::optional<std::chrono::nanoseconds> standing_quote_age_;
             std::set<std::pair<MarketTimestamp, InstrumentId>> standing_by_observation_;
@@ -615,7 +647,12 @@ namespace orvyquant {
      *               Observation policies are called per working order of the
      *               observed instrument, in acceptance order. They receive the event,
      *               order snapshot, acceptance time, cutoff, and proposed execution ID.
-     *               They may provide `noexcept begin_event()` and `noexcept end_event()` for quotes.
+     *               A policy with `noexcept end_event()` may provide
+     *               `noexcept begin_event()` for quotes or `noexcept begin_trade_print()`
+     *               for a trade print and its availability time.
+     *               An optional `noexcept can_match_more_orders()` returning
+     *               `bool` may stop this observation's scan when no later
+     *               order can fill.
      *               Arrival policies receive the cached quote with remaining size,
      *               order snapshot, arrival time, and proposed execution ID.
      *               A const `noexcept maximum_quote_age()` returning nonnegative
@@ -643,8 +680,8 @@ namespace orvyquant {
      * reports are discarded. Earlier callback effects remain.
      * Skipped quotes remain visible to the strategy callback. Strict quote
      * quality failures stop before matching and before that callback.
-     * The optional event hooks bracket matching for each quote event, before
-     * quality checks and order matching;
+     * The optional event hooks bracket quote or trade print matching and
+     * begin before any quote quality check.
      * `on_fill_applied` runs only after the engine successfully applies a fill.
      */
     template <ReplayEventRange Events, typename Policy, typename Handler>

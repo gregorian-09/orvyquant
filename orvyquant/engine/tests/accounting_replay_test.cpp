@@ -1,5 +1,6 @@
 #include "orvyquant/domain/headers/accounting/flat_per_order_fee_model.hpp"
 #include "orvyquant/domain/headers/execution/fresh_standing_quote.hpp"
+#include "orvyquant/domain/headers/execution/next_trade_print.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
 
 #include <array>
@@ -170,7 +171,9 @@ namespace {
         return !result && is_ledger_error(result.error(), expected);
     }
 
-    bool successful_replay_commits_accounting_before_strategy_observes_it() {
+    template <typename Policy>
+    bool successful_replay_commits_accounting_before_strategy_observes_it(
+        const std::array<ReplayEvent, 2>& input, Policy& policy) {
         constexpr auto fee_amount = Money::from_scaled_units(usd, 100, 2).value();
         constexpr auto deferred_amount = Money::from_scaled_units(usd, 25, 2).value();
         PortfolioLedger ledger;
@@ -186,12 +189,13 @@ namespace {
         const auto cash_model = [](const Fill& fill, const WorkingOrder&, const WorkingOrder&) {
             return trade_cash(fill);
         };
-        const auto replayed = replay_with_accounting(feed, fill_at_market, cash_model, fees, ledger,
+        const auto replayed = replay_with_accounting(input, policy, cash_model, fees, ledger,
             [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
                 if (event.available_at() == accepted_at) {
                     const auto receipt = context.submit(submission, request);
                     submitted = receipt && receipt.value().order_id.has_value();
-                } else if (std::holds_alternative<MarketEvent>(event.payload())) {
+                } else if (std::holds_alternative<MarketEvent>(event.payload()) ||
+                           std::holds_alternative<TradePrintEvent>(event.payload())) {
                     const auto cash = context.cash(usd);
                     const auto position = context.position(stock);
                     saw_committed_state = cash && cash->scaled_units() == 97'900 && position &&
@@ -538,7 +542,18 @@ namespace {
 }  // namespace
 
 int main() {
-    if (!successful_replay_commits_accounting_before_strategy_observes_it() ||
+    constexpr std::array print_feed{
+        observation(accepted_at, price),
+        ReplayEvent::from_payload(TradePrintEvent{
+            .trade = Trade{.price = price, .size = two_shares},
+            .timestamp = accepted_at + 1ns,
+            .instrument_id = stock,
+        }, executed_at).value(),
+    };
+    auto print_policy = NextTradePrintPolicy::create(
+        TradePrintLimitRule::TouchOrBetter, UnknownTradeSizeRule::WaitForKnownSize).value();
+    if (!successful_replay_commits_accounting_before_strategy_observes_it(feed, fill_at_market) ||
+        !successful_replay_commits_accounting_before_strategy_observes_it(print_feed, print_policy) ||
         !rejected_fee_rolls_back_trade_and_does_not_publish_a_fill() ||
         !pre_execution_fee_rejects_the_fill_transaction() ||
         !failed_deferred_fee_keeps_the_prior_execution_and_cash_unchanged() ||
