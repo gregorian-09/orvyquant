@@ -12,8 +12,42 @@ namespace orvyquant {
     /// How to execute when the relevant quote side has no reported size.
     enum class UnknownQuoteSizeRule : std::uint8_t {
         AssumeFullRemainder, ///< Assume enough liquidity for the order's remaining quantity.
-        WaitForKnownSize,    ///< Leave the order working until a known size is reported.
+        WaitForKnownSize,    ///< Withhold execution when displayed size is unknown.
     };
+
+    namespace detail {
+
+        [[nodiscard]] constexpr bool valid_unknown_size_rule(const UnknownQuoteSizeRule rule) noexcept {
+            return rule == UnknownQuoteSizeRule::AssumeFullRemainder ||
+                   rule == UnknownQuoteSizeRule::WaitForKnownSize;
+        }
+
+        [[nodiscard]] inline std::optional<Fill> fill_at_touch(
+            const QuoteSide& side, const std::optional<Quantity>& remaining_size,
+            const WorkingOrder& order, const UnknownQuoteSizeRule unknown_size_rule,
+            const MarketTimestamp now, const ExecutionId execution) noexcept {
+            const auto& request = order.request();
+            const auto limit = request.limit_price();
+            if (limit && (request.side() == OrderSide::Buy
+                              ? side.price.scaled_units() > limit->scaled_units()
+                              : side.price.scaled_units() < limit->scaled_units())) {
+                return std::nullopt;
+            }
+            if (!remaining_size && unknown_size_rule == UnknownQuoteSizeRule::WaitForKnownSize) {
+                return std::nullopt;
+            }
+            auto quantity = order.open_quantity();
+            if (remaining_size && remaining_size->scaled_units() < quantity.scaled_units()) {
+                quantity = *remaining_size;
+            }
+            if (quantity.scaled_units() == 0) {
+                return std::nullopt;
+            }
+            return Fill::from_execution(execution, order.id(), request.instrument_id(), request.side(),
+                                        side.price, quantity, now);
+        }
+
+    }  // namespace detail
 
     /**
      * @brief Fills marketable orders at the next eligible quote's displayed side.
@@ -32,8 +66,7 @@ namespace orvyquant {
          */
         [[nodiscard]] static constexpr std::optional<NextQuoteAtTouchPolicy> create(
             const UnknownQuoteSizeRule unknown_size_rule) noexcept {
-            if (unknown_size_rule != UnknownQuoteSizeRule::AssumeFullRemainder &&
-                unknown_size_rule != UnknownQuoteSizeRule::WaitForKnownSize) {
+            if (!detail::valid_unknown_size_rule(unknown_size_rule)) {
                 return std::nullopt;
             }
             return NextQuoteAtTouchPolicy{unknown_size_rule};
@@ -91,36 +124,10 @@ namespace orvyquant {
             if (!side) {
                 return std::nullopt;
             }
-            const auto price = side->price;
-            const auto limit = order.request().limit_price();
-            if (limit && (order.request().side() == OrderSide::Buy
-                              ? price.scaled_units() > limit->scaled_units()
-                              : price.scaled_units() < limit->scaled_units())) {
-                return std::nullopt;
-            }
-
-            auto quantity = order.open_quantity();
             const auto& remaining_size = order.request().side() == OrderSide::Buy
                 ? ask_remaining_ : bid_remaining_;
-            if (remaining_size) {
-                const auto available = remaining_size->scaled_units();
-                if (available == 0) {
-                    return std::nullopt;
-                }
-                const auto requested = quantity.scaled_units();
-                const auto capped = Quantity::from_scaled_units(available < requested ? available : requested);
-                if (!capped) {
-                    return std::nullopt;
-                }
-                quantity = *capped;
-            } else if (unknown_size_rule_ == UnknownQuoteSizeRule::WaitForKnownSize) {
-                return std::nullopt;
-            }
-            if (quantity.scaled_units() == 0) {
-                return std::nullopt;
-            }
-            return Fill::from_execution(execution, order.id(), quote->instrument_id, order.request().side(),
-                                        price, quantity, event.available_at());
+            return detail::fill_at_touch(*side, remaining_size, order, unknown_size_rule_,
+                                         event.available_at(), execution);
         }
 
         /**

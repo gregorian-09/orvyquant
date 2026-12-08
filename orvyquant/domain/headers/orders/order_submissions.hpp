@@ -234,7 +234,12 @@ namespace orvyquant {
          * testing which orders were eligible to trade against that observation.
          */
         [[nodiscard]] OrderAcceptanceCutoff acceptance_cutoff() const noexcept {
-            return OrderAcceptanceCutoff{OrderId{static_cast<std::uint64_t>(orders_.size())}};
+            return OrderAcceptanceCutoff{last_accepted_id()};
+        }
+
+        /// Returns the latest accepted order ID, or zero before the first acceptance.
+        [[nodiscard]] OrderId last_accepted_id() const noexcept {
+            return OrderId{static_cast<std::uint64_t>(orders_.size())};
         }
 
     private:

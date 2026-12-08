@@ -1,4 +1,5 @@
 #include "orvyquant/domain/headers/accounting/flat_per_order_fee_model.hpp"
+#include "orvyquant/domain/headers/execution/fresh_standing_quote.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
 
 #include <array>
@@ -486,6 +487,54 @@ namespace {
                !strict_ledger.position(stock);
     }
 
+    bool standing_arrival_commits_accounting_before_its_report(const bool reject = false) {
+        struct BudgetPolicy : FreshStandingQuotePolicy {
+            unsigned attempts{};
+            unsigned commits{};
+
+            std::optional<Fill> on_order_arrival(const QuoteEvent& quote, const WorkingOrder& order,
+                                                  const MarketTimestamp now, const ExecutionId execution) {
+                ++attempts;
+                return commits == 0 ? FreshStandingQuotePolicy::on_order_arrival(quote, order, now, execution)
+                                    : std::nullopt;
+            }
+            void on_fill_applied(const Fill&) noexcept { ++commits; }
+        };
+        BudgetPolicy policy{FreshStandingQuotePolicy::create(0ns, UnknownQuoteSizeRule::AssumeFullRemainder).value()};
+        constexpr std::array input{quote_observation(accepted_at, 999, 1'000), observation(executed_at, price)};
+        PortfolioLedger ledger;
+        if (!reject && !ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        ObservedFeeModel fees{Money::from_scaled_units(usd, 100, 2).value()};
+        bool submitted = false;
+        bool reported = false;
+        const auto cash_model = [](const Fill& fill, const WorkingOrder&, const WorkingOrder&) {
+            return trade_cash(fill);
+        };
+        const auto replayed = replay_with_accounting(input, policy, cash_model, fees, ledger,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<QuoteEvent>(event.payload())) {
+                    const auto receipt = context.submit(submission, request);
+                    const auto second = context.submit({2, submission.submitter}, request);
+                    submitted = receipt && receipt.value().order_id && second && second.value().is_new;
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    const auto order = context.order(fill->order_id());
+                    reported = !reported && fill->order_id() == OrderId{1} && order &&
+                               order->status() == OrderStatus::Filled && policy.commits == 1 &&
+                               context.position(stock).has_value() && fees.commits == 1 &&
+                               has_cash(ledger, Money::from_scaled_units(usd, 97'900, 2).value());
+                } else {
+                    submitted = submitted && context.submit({3, submission.submitter}, request).has_value();
+                }
+            });
+        if (reject) {
+            return !replayed && submitted && !reported && policy.attempts == 1 && policy.commits == 0 &&
+                   fees.commits == 0 && !ledger.position(stock);
+        }
+        return replayed && submitted && reported && policy.attempts == 2 && policy.commits == 1;
+    }
+
 }  // namespace
 
 int main() {
@@ -495,7 +544,9 @@ int main() {
         !failed_deferred_fee_keeps_the_prior_execution_and_cash_unchanged() ||
         !overflowing_deferred_fee_keeps_cash_unchanged() ||
         !built_in_flat_fee_waits_for_the_configured_fill_transition() ||
-        !accounting_replay_skips_crossed_quotes_by_default()) {
+        !accounting_replay_skips_crossed_quotes_by_default() ||
+        !standing_arrival_commits_accounting_before_its_report() ||
+        !standing_arrival_commits_accounting_before_its_report(true)) {
         std::fputs("Replay accounting failed atomic commit or rollback checks\n", stderr);
         return 1;
     }

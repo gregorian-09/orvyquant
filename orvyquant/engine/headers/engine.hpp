@@ -9,6 +9,7 @@
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <map>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -207,7 +209,8 @@ namespace orvyquant {
         class QuoteEventPolicyGuard {
         public:
             QuoteEventPolicyGuard(Policy& policy, const ReplayEvent& event) noexcept {
-                if constexpr (requires(Policy& candidate, const ReplayEvent& row) {
+                if constexpr (!OrderArrivalExecutionPolicy<Policy> &&
+                              requires(Policy& candidate, const ReplayEvent& row) {
                                   { candidate.begin_event(row) } noexcept;
                                   { candidate.end_event() } noexcept;
                               }) {
@@ -237,7 +240,18 @@ namespace orvyquant {
 
         class ExecutionReplayState {
         public:
-            explicit ExecutionReplayState(PortfolioLedger* ledger = nullptr) noexcept : ledger_{ledger} {}
+            template <typename Policy>
+            explicit ExecutionReplayState(PortfolioLedger* ledger, Policy& policy) : ledger_{ledger} {
+                if constexpr (OrderArrivalExecutionPolicy<Policy>) {
+                    standing_quotes_.emplace();
+                    if constexpr (requires {
+                        { std::as_const(policy).maximum_quote_age() } noexcept
+                            -> std::same_as<std::chrono::nanoseconds>;
+                    }) {
+                        standing_quote_age_ = std::as_const(policy).maximum_quote_age();
+                    }
+                }
+            }
 
             [[nodiscard]] ExecutionReplayContext context(const MarketTimestamp now) noexcept {
                 return ExecutionReplayContext{*this, now};
@@ -258,29 +272,32 @@ namespace orvyquant {
                 return ledger_ ? ledger_->position(instrument_id) : std::nullopt;
             }
 
-            template <typename Policy>
-            [[nodiscard]] Result<void, ExecutionReplayError> match(
+            template <typename Policy, typename Handler>
+            [[nodiscard]] Result<void, ExecutionReplayError> deliver(
                 const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
-                const QuoteQualityPolicy& quality) {
-                return match_impl<ExecutionReplayError>(event, policy,
+                Handler& strategy, const QuoteQualityPolicy& quality) {
+                using Outcome = Result<void, ExecutionReplayError>;
+                return deliver_impl<ExecutionReplayError>(event, policy, strategy, quality,
                     [this, &event, &replay](const Fill& fill, const WorkingOrder& order,
                                             const ExecutionId execution) {
                         return apply(fill, order, execution, event.available_at(), replay);
-                    }, quality);
+                    }, [] { return Outcome::success(); });
             }
 
-            template <typename Policy, CashPostingModel CashModel, FeeModel Model>
-            [[nodiscard]] Result<void, AccountingReplayError> match_accounted(
+            template <typename Policy, typename Handler, CashPostingModel CashModel, FeeModel Model>
+            [[nodiscard]] Result<void, AccountingReplayError> deliver_accounted(
                 const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
-                CashModel& cash_model, Model& fee_model, const QuoteQualityPolicy& quality) {
-                return match_impl<AccountingReplayError>(event, policy,
+                Handler& strategy, CashModel& cash_model, Model& fee_model,
+                const QuoteQualityPolicy& quality) {
+                return deliver_impl<AccountingReplayError>(event, policy, strategy, quality,
                     [this, &event, &replay, &cash_model, &fee_model](
                         const Fill& fill, const WorkingOrder& order, const ExecutionId execution) {
                         return apply_accounted(fill, order, execution, event.available_at(), replay,
                                                cash_model, fee_model);
-                    }, quality);
+                    }, [this, &event] { return apply_fee_event(event); });
             }
 
+        private:
             [[nodiscard]] Result<void, AccountingReplayError> apply_fee_event(
                 const ReplayEvent& event) {
                 using Outcome = Result<void, AccountingReplayError>;
@@ -297,18 +314,99 @@ namespace orvyquant {
                 return Outcome::success();
             }
 
-        private:
             struct PendingOrder {
                 MarketTimestamp accepted_at;
                 OrderId id{};
             };
 
             [[nodiscard]] static std::optional<InstrumentId> observed_instrument(const ReplayEvent& event);
+            void expire_standing_quotes(MarketTimestamp now);
+            void update_standing_quote(const QuoteEvent& quote, MarketTimestamp now, bool usable);
+
+            template <typename Error, typename Policy, typename Handler, typename Apply, typename BeforeStrategy>
+            [[nodiscard]] Result<void, Error> deliver_impl(
+                const ReplayEvent& event, Policy& policy, Handler& strategy,
+                const QuoteQualityPolicy& quality, Apply&& apply_fill, BeforeStrategy&& before_strategy) {
+                using Outcome = Result<void, Error>;
+                if (const auto matched = match_impl<Error>(event, policy, apply_fill, quality); !matched) {
+                    return matched;
+                }
+                if (const auto prepared = before_strategy(); !prepared) {
+                    return prepared;
+                }
+                const auto call_strategy = [&] {
+                    const auto view = context(event.available_at());
+                    std::invoke(strategy, event, view);
+                };
+                if constexpr (OrderArrivalExecutionPolicy<Policy>) {
+                    const auto previous_order = orders_.last_accepted_id();
+                    call_strategy();
+                    return match_arrivals<Error>(previous_order, event.available_at(), policy, apply_fill);
+                } else {
+                    call_strategy();
+                    return Outcome::success();
+                }
+            }
+
+            template <typename Policy>
+            static void notify_fill_applied(Policy& policy, const Fill& fill) noexcept {
+                if constexpr (requires { { policy.on_fill_applied(fill) } noexcept; }) {
+                    policy.on_fill_applied(fill);
+                }
+            }
+
+            template <typename Error, typename Policy, typename Apply>
+            [[nodiscard]] Result<void, Error> match_arrivals(
+                const OrderId previous_order, const MarketTimestamp now, Policy& policy, Apply& apply_fill) {
+                using Outcome = Result<void, Error>;
+                const auto last_order = static_cast<std::uint64_t>(orders_.last_accepted_id());
+                for (auto id = static_cast<std::uint64_t>(previous_order); id < last_order;) {
+                    const auto order = orders_.find(OrderId{++id});
+                    const auto request = order->request();
+                    const auto quote = standing_quotes_->find(request.instrument_id());
+                    if (quote == standing_quotes_->end()) {
+                        continue;
+                    }
+                    if (last_execution_ == std::numeric_limits<std::uint64_t>::max()) {
+                        return Outcome::failure(ExecutionReplayFailure::ExecutionIdsExhausted);
+                    }
+                    const ExecutionId execution{last_execution_ + 1};
+                    auto& standing = quote->second;
+                    const auto fill = policy.on_order_arrival(std::as_const(standing), *order, MarketTimestamp{now},
+                                                              ExecutionId{execution});
+                    if (!fill) {
+                        continue;
+                    }
+                    auto& side = request.side() == OrderSide::Buy
+                        ? standing.top_of_book.ask : standing.top_of_book.bid;
+                    if (!side) {
+                        return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                    }
+                    std::optional<Quantity> remainder;
+                    if (side->displayed_size) {
+                        remainder = side->displayed_size->checked_subtract(fill->quantity());
+                        if (!remainder) {
+                            return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                        }
+                    }
+                    if (const auto applied = apply_fill(*fill, *order, execution); !applied) {
+                        return applied;
+                    }
+                    side->displayed_size = remainder;
+                    notify_fill_applied(policy, *fill);
+                    ++last_execution_;
+                }
+                return Outcome::success();
+            }
+
             template <typename Error, typename Policy, typename Apply>
             [[nodiscard]] Result<void, Error> match_impl(
                 const ReplayEvent& event, Policy& policy, Apply&& apply_fill,
                 const QuoteQualityPolicy& quality) {
                 using Outcome = Result<void, Error>;
+                if constexpr (OrderArrivalExecutionPolicy<Policy>) {
+                    expire_standing_quotes(event.available_at());
+                }
                 const QuoteEventPolicyGuard<Policy> policy_event_guard{policy, event};
                 if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
                     const auto spread = quote->top_of_book.spread_state();
@@ -321,24 +419,16 @@ namespace orvyquant {
                         }
                         return QuoteQualityIssue::Incomplete;
                     }();
-                    const auto stale = [&] {
-                        if (!quality.maximum_quote_age) {
-                            return false;
-                        }
-                        const auto observed = quote->timestamp.time_since_epoch().count();
-                        const auto available = event.available_at().time_since_epoch().count();
-                        if (available < observed) {
-                            return true;
-                        }
-                        const auto age = static_cast<std::uint64_t>(available) -
-                                         static_cast<std::uint64_t>(observed);
-                        return age > static_cast<std::uint64_t>(quality.maximum_quote_age->count());
-                    }();
+                    const auto stale = quality.maximum_quote_age &&
+                        !quote_age_within(quote->timestamp, event.available_at(), *quality.maximum_quote_age);
                     const auto issue = quote_issue ? quote_issue :
                         (stale ? std::optional{QuoteQualityIssue::Stale} : std::nullopt);
                     if (issue) {
                         switch (quality.invalid_quote_action) {
                             case QuoteQualityAction::SkipForExecution:
+                                if constexpr (OrderArrivalExecutionPolicy<Policy>) {
+                                    update_standing_quote(*quote, event.available_at(), false);
+                                }
                                 return Outcome::success();
                             case QuoteQualityAction::StopReplay:
                                 return Outcome::failure(quote_quality_diagnostic(
@@ -350,7 +440,21 @@ namespace orvyquant {
                                     *quote, event.available_at(), *issue, QuoteQualityAction::StopReplay));
                         }
                     }
+                    if constexpr (OrderArrivalExecutionPolicy<Policy>) {
+                        update_standing_quote(*quote, event.available_at(), true);
+                    }
                 }
+                if constexpr (OrderArrivalExecutionPolicy<Policy>) {
+                    return Outcome::success();
+                } else {
+                    return match_observation<Error>(event, policy, apply_fill);
+                }
+            }
+
+            template <typename Error, typename Policy, typename Apply>
+            [[nodiscard]] Result<void, Error> match_observation(
+                const ReplayEvent& event, Policy& policy, Apply& apply_fill) {
+                using Outcome = Result<void, Error>;
                 const auto instrument = observed_instrument(event);
                 if (!instrument) {
                     return Outcome::success();
@@ -375,11 +479,7 @@ namespace orvyquant {
                                                          ExecutionId{proposed_execution}); !applied) {
                         return applied;
                     }
-                    if constexpr (requires(Policy& candidate, const Fill& applied_fill) {
-                                      { candidate.on_fill_applied(applied_fill) } noexcept;
-                                  }) {
-                        policy.on_fill_applied(*fill);
-                    }
+                    notify_fill_applied(policy, *fill);
                     ++last_execution_;
                     if (fill->quantity().scaled_units() == order->open_quantity().scaled_units()) {
                         id = OrderId{};
@@ -468,6 +568,9 @@ namespace orvyquant {
 
             OrderSubmissions orders_;
             std::map<InstrumentId, std::vector<PendingOrder>> pending_;
+            std::optional<std::map<InstrumentId, QuoteEvent>> standing_quotes_;
+            std::optional<std::chrono::nanoseconds> standing_quote_age_;
+            std::set<std::pair<MarketTimestamp, InstrumentId>> standing_by_observation_;
             std::uint64_t last_execution_{0};
             volatile bool submitting_{false};
             PortfolioLedger* ledger_{};
@@ -480,22 +583,29 @@ namespace orvyquant {
      * @param events Single-pass historical feed ordered by availability time.
      *               Feed-supplied fills are rejected. Supplied order updates
      *               are delivered without changing the registry.
-     * @param policy Called per working order of the observed instrument, in
-     *               acceptance order. Receives the event, a read-only order
-     *               snapshot, and value copies of acceptance time, cutoff, and
-     *               proposed execution ID. Returns an optional fill. Borrowed
-     *               inputs expire on return. Stateful policies may also
-     *               provide `noexcept begin_event` and `noexcept end_event`
-     *               hooks for quote events, plus `noexcept on_fill_applied`
-     *               for liquidity accounting.
-     * @param strategy Called after execution for each successfully handled event,
-     *                 including fill reports. Its event and context are borrowed.
+     * @param policy Proposes fills on observations or through `on_order_arrival()`.
+     *               Observation policies are called per working order of the
+     *               observed instrument, in acceptance order. They receive the event,
+     *               order snapshot, acceptance time, cutoff, and proposed execution ID.
+     *               They may provide `noexcept begin_event()` and `noexcept end_event()` for quotes.
+     *               Arrival policies receive the cached quote with remaining size,
+     *               order snapshot, arrival time, and proposed execution ID.
+     *               A const `noexcept maximum_quote_age()` returning nonnegative
+     *               nanoseconds sets an inclusive cache limit for the run.
+     *               Policies may provide `noexcept on_fill_applied()` to track
+     *               committed liquidity. Inputs are borrowed for the call. If both interfaces are
+     *               provided, replay uses the arrival interface.
+     * @param strategy Called for each successfully handled event, including fill
+     *                 reports. Its event and context are borrowed.
      * @param pending_capacity Initial scheduler reservation.
      * @param quote_quality Handling for non-positive quotes and, when configured, stale observations.
      * @return Success or the first replay or execution error.
      *
-     * The engine matches orders before the strategy sees the observation.
-     * Submissions take effect immediately and may trade on later observations.
+     * Observation matching runs before strategy delivery. Arrival matching runs
+     * after each strategy callback for orders it newly accepted, in ID order.
+     * The latest delivered quote is usable at the same timestamp and skipped
+     * updates clear its instrument's cache. Arrival policies get one attempt
+     * per new order. Known displayed size is consumed only on a committed fill.
      * Fill reports are queued at execution time. Input, allocation, and
      * callback exceptions propagate. On failure, delivery stops and pending
      * reports are discarded. Earlier callback effects remain.
@@ -506,9 +616,7 @@ namespace orvyquant {
      * `on_fill_applied` runs only after the engine successfully applies a fill.
      */
     template <ReplayEventRange Events, typename Policy, typename Handler>
-        requires std::same_as<std::invoke_result_t<Policy&, const ReplayEvent&, const WorkingOrder&,
-                                                  MarketTimestamp, OrderAcceptanceCutoff, ExecutionId>,
-                              std::optional<Fill>> &&
+        requires ReplayExecutionPolicy<Policy> &&
                  std::invocable<Handler&, const ReplayEvent&, const ExecutionReplayContext&>
     [[nodiscard]] Result<void, ExecutionReplayError> replay_with_execution(
         Events&& events, Policy&& policy, Handler&& strategy, const std::size_t pending_capacity = 0,
@@ -517,15 +625,10 @@ namespace orvyquant {
             return Result<void, ExecutionReplayError>::failure(
                 ExecutionReplayFailure::InvalidQuoteQualityPolicy);
         }
-        detail::ExecutionReplayState state;
+        detail::ExecutionReplayState state{nullptr, policy};
         return detail::run_scheduled_replay<ExecutionReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
-                const auto matched = state.match(event, replay, policy, quote_quality);
-                if (matched) {
-                    const auto context = state.context(event.available_at());
-                    std::invoke(strategy, event, context);
-                }
-                return matched;
+                return state.deliver(event, replay, policy, strategy, quote_quality);
             }, [](const ReplayEvent& historical) {
                 using Outcome = Result<void, ExecutionReplayError>;
                 if (std::holds_alternative<Fill>(historical.payload())) {
@@ -538,13 +641,13 @@ namespace orvyquant {
     /**
      * @brief Replays fills and commits order, trade cash, fees, and positions atomically.
      * @param events Historical observations in availability order; historical fills are rejected.
-     * @param policy Execution policy producing each proposed fill. Stateful
-     *               policies may use the event and successful-fill hooks
-     *               documented for `replay_with_execution`.
+     * @param policy Observation or arrival policy as documented for
+     *               `replay_with_execution()`.
      * @param cash_model Caller-supplied instrument-aware trade cash calculation.
      * @param fee_model Fee model whose proposal commits only after ledger success.
      * @param ledger Owner-thread portfolio ledger with all required cash balances opened.
-     * @param strategy Called after execution and accounting, with read-only cash and positions.
+     * @param strategy Called with read-only cash and positions. Arrival fills
+     *                 from this callback are applied after it returns.
      * @param pending_capacity Initial capacity reserved for generated replay events.
      * @param quote_quality Handling for non-positive quotes and, when configured, stale observations.
      * @return Success or the first replay, execution, order, or ledger failure.
@@ -562,9 +665,7 @@ namespace orvyquant {
      */
     template <ReplayEventRange Events, typename Policy, typename CashModel,
               typename Model, typename Handler>
-        requires std::same_as<std::invoke_result_t<Policy&, const ReplayEvent&, const WorkingOrder&,
-                                                  MarketTimestamp, OrderAcceptanceCutoff, ExecutionId>,
-                              std::optional<Fill>> &&
+        requires ReplayExecutionPolicy<Policy> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<Model>> &&
                  std::invocable<Handler&, const ReplayEvent&, const ExecutionReplayContext&>
@@ -576,19 +677,11 @@ namespace orvyquant {
             return Result<void, AccountingReplayError>::failure(
                 ExecutionReplayFailure::InvalidQuoteQualityPolicy);
         }
-        detail::ExecutionReplayState state{&ledger};
+        detail::ExecutionReplayState state{&ledger, policy};
         return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
-                auto matched = state.match_accounted(event, replay, policy, cash_model, fee_model,
-                                                     quote_quality);
-                if (matched) {
-                    matched = state.apply_fee_event(event);
-                }
-                if (matched) {
-                    const auto context = state.context(event.available_at());
-                    std::invoke(strategy, event, context);
-                }
-                return matched;
+                return state.deliver_accounted(event, replay, policy, strategy, cash_model, fee_model,
+                                               quote_quality);
             }, [](const ReplayEvent& historical) {
                 using Outcome = Result<void, AccountingReplayError>;
                 if (std::holds_alternative<Fill>(historical.payload())) {

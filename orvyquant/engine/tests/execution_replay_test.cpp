@@ -1,3 +1,4 @@
+#include "orvyquant/domain/headers/execution/fresh_standing_quote.hpp"
 #include "orvyquant/domain/headers/execution/next_bar_open.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_at_touch.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
@@ -559,6 +560,47 @@ namespace {
                fill_orders[2] == *second_order && fill_sizes[2] == 1;
     }
 
+    bool standing_quote_matches_once_at_arrival() {
+        constexpr auto policy = FreshStandingQuotePolicy::create(
+            2ns, UnknownQuoteSizeRule::AssumeFullRemainder).value();
+        constexpr auto two = Quantity::from_scaled_units(2).value();
+        constexpr auto large = OrderRequest::market(stock, OrderSide::Buy, two).value();
+        constexpr std::array input{
+            close(open_time, 101),                                      // No quote yet.
+            ask_quote(open_time, open_time + 2ns, one),                  // Age at the bound.
+            close(open_time + 2ns, 101),                                 // Displayed size used up.
+            quote(open_time + 2ns, 100, 101),                            // New quote at the same time.
+            quote(open_time + 3ns, 103, 102),                            // Clears the cached quote.
+            close(open_time + 3ns, 101),
+            ask_quote(open_time + 4ns, open_time + 4ns, std::nullopt),
+            close(open_time + 7ns, 101),                                 // Standing quote has aged out.
+        };
+        std::size_t rows = 0;
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(input, policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    ++fills;
+                    const auto order = context.order(fill->order_id());
+                    valid = valid && rows == 2 && fill->order_id() == OrderId{2} &&
+                            fill->price().scaled_units() == 100 && fill->quantity().scaled_units() == 1 &&
+                            fill->executed_at() == open_time + 2ns && order &&
+                            order->status() == OrderStatus::PartiallyFilled;
+                    return;
+                }
+                ++rows;
+                if (rows == 4) {
+                    const auto retry = context.submit({2, OrderSubmitterId{1}}, large);
+                    valid = valid && retry && !retry.value().is_new;
+                } else if (rows != 5 && rows != 7) {
+                    const auto receipt = context.submit({rows, OrderSubmitterId{1}}, large);
+                    valid = valid && receipt && receipt.value().is_new && receipt.value().order_id;
+                }
+            });
+        return replayed && valid && rows == input.size() && fills == 1;
+    }
+
 }  // namespace
 
 int main() {
@@ -574,7 +616,8 @@ int main() {
         !unknown_size_rule_requires_an_explicit_assumption() ||
         !stale_quote_does_not_trigger_execution() ||
         !sell_orders_execute_at_the_bid() ||
-        !displayed_size_is_shared_and_partial_fills_reuse_the_order_id()) {
+        !displayed_size_is_shared_and_partial_fills_reuse_the_order_id() ||
+        !standing_quote_matches_once_at_arrival()) {
         std::fputs("Execution replay broke policy selection, causality, or fill validation\n", stderr);
         return 1;
     }

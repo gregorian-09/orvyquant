@@ -1,14 +1,21 @@
 #ifndef ORVYQUANT_CONCEPTS_HEADERS_CONCEPTS_HPP
 #define ORVYQUANT_CONCEPTS_HEADERS_CONCEPTS_HPP
 
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
+
 #include <concepts>
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <ranges>
 #include <type_traits>
 #include <utility>
 
 namespace orvyquant {
 
+    enum class ExecutionId : std::uint64_t;
+    class OrderAcceptanceCutoff;
+    struct QuoteEvent;
     class ReplayEvent;
     struct CashPosting;
     struct FeeModelEvent;
@@ -27,6 +34,24 @@ namespace orvyquant {
         std::ranges::input_range<Range> &&
         std::same_as<std::ranges::range_value_t<Range>, ReplayEvent> &&
         std::convertible_to<std::ranges::range_reference_t<Range>, const ReplayEvent&>;
+
+    /// Proposes one fill on arrival using the available quote and its remaining size.
+    template <typename Policy>
+    concept OrderArrivalExecutionPolicy = requires(
+        Policy& policy, const QuoteEvent& quote, const WorkingOrder& order,
+        MarketTimestamp now, ExecutionId execution) {
+        { policy.on_order_arrival(quote, order, MarketTimestamp{now}, ExecutionId{execution}) }
+            -> std::same_as<std::optional<Fill>>;
+    };
+
+    /// Accepts a policy that proposes fills on observations or at order arrival.
+    template <typename Policy>
+    concept ReplayExecutionPolicy = OrderArrivalExecutionPolicy<Policy> ||
+        requires(Policy& policy, const ReplayEvent& event, const WorkingOrder& order) {
+            { std::invoke(policy, event, order, std::declval<MarketTimestamp>(),
+                          std::declval<OrderAcceptanceCutoff>(), std::declval<ExecutionId>()) }
+                -> std::same_as<std::optional<Fill>>;
+        };
 
     /**
      * @brief A fee model that prepares postings and commits state after accounting succeeds.

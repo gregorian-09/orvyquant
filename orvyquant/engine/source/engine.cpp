@@ -33,12 +33,17 @@ namespace orvyquant {
             };
             submitting_ = true;
             const SubmissionGuard guard{submitting_};
+            const auto admit = [](const OrderRequest&) { return true; };
+
+            if (standing_quotes_) {
+                return orders_.submit(key, request, admit);
+            }
 
             // Allocate tracking storage before accepting the order in the registry.
             auto& pending = pending_[request.instrument_id()];
             pending.push_back({now, OrderId{}});
             try {
-                const auto receipt = orders_.submit(key, request, [](const OrderRequest&) { return true; });
+                const auto receipt = orders_.submit(key, request, admit);
                 if (receipt && receipt.value().is_new && receipt.value().order_id) {
                     pending.back().id = *receipt.value().order_id;
                 } else {
@@ -47,6 +52,49 @@ namespace orvyquant {
                 return receipt;
             } catch (...) {
                 pending.pop_back();
+                throw;
+            }
+        }
+
+        void ExecutionReplayState::expire_standing_quotes(const MarketTimestamp now) {
+            while (!standing_by_observation_.empty()) {
+                const auto oldest = standing_by_observation_.begin();
+                const auto& [observed, instrument] = *oldest;
+                if (quote_age_within(observed, now, *standing_quote_age_)) {
+                    return;
+                }
+                standing_quotes_->erase(instrument);
+                standing_by_observation_.erase(oldest);
+            }
+        }
+
+        void ExecutionReplayState::update_standing_quote(
+            const QuoteEvent& quote, const MarketTimestamp now, const bool usable) {
+            auto& cache = *standing_quotes_;
+            const auto instrument = quote.instrument_id;
+            const auto previous = cache.find(instrument);
+            if (!usable || (standing_quote_age_ && !quote_age_within(quote.timestamp, now, *standing_quote_age_))) {
+                if (previous != cache.end()) {
+                    standing_by_observation_.erase({previous->second.timestamp, instrument});
+                    cache.erase(previous);
+                }
+                return;
+            }
+            if (standing_quote_age_ && previous != cache.end() && previous->second.timestamp != quote.timestamp) {
+                // Reuse the index node when an instrument receives a new observation.
+                auto entry = standing_by_observation_.extract({previous->second.timestamp, instrument});
+                entry.value().first = quote.timestamp;
+                standing_by_observation_.insert(std::move(entry));
+            }
+            if (!standing_quote_age_ || previous != cache.end()) {
+                cache.insert_or_assign(instrument, quote);
+                return;
+            }
+            const auto entry = cache.emplace(instrument, quote).first;
+            try {
+                standing_by_observation_.emplace(quote.timestamp, instrument);
+            } catch (...) {
+                cache.erase(entry);
                 throw;
             }
         }

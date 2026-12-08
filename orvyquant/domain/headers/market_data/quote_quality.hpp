@@ -10,6 +10,22 @@
 
 namespace orvyquant {
 
+    namespace detail {
+
+        [[nodiscard]] constexpr bool quote_age_within(
+            const MarketTimestamp observed, const MarketTimestamp now,
+            const std::chrono::nanoseconds maximum_age) noexcept {
+            if (now < observed || maximum_age.count() < 0) {
+                return false;
+            }
+            // Ordered timestamps can span more than a signed duration can represent.
+            const auto age = static_cast<std::uint64_t>(now.time_since_epoch().count()) -
+                             static_cast<std::uint64_t>(observed.time_since_epoch().count());
+            return age <= static_cast<std::uint64_t>(maximum_age.count());
+        }
+
+    }  // namespace detail
+
     /// Action to take when a quote fails configured quality checks.
     enum class QuoteQualityAction : std::uint8_t {
         SkipForExecution, ///< Preserve and deliver the quote, but do not match orders against it.
