@@ -327,7 +327,7 @@ namespace orvyquant {
 
         private:
             [[nodiscard]] Result<void, AccountingReplayError> apply_fee_event(
-                const ReplayEvent& event) {
+                const ReplayEvent& event) const {
                 using Outcome = Result<void, AccountingReplayError>;
                 const auto* fee = std::get_if<FeePosting>(&event.payload());
                 if (!fee) {
