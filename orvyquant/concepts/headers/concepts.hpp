@@ -1,7 +1,10 @@
 #ifndef ORVYQUANT_CONCEPTS_HEADERS_CONCEPTS_HPP
 #define ORVYQUANT_CONCEPTS_HEADERS_CONCEPTS_HPP
 
+#include "orvyquant/concepts/headers/numeric_concepts.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
+#include "orvyquant/domain/headers/instruments/tick_size.hpp"
 
 #include <concepts>
 #include <cstdint>
@@ -14,6 +17,7 @@
 namespace orvyquant {
 
     enum class ExecutionId : std::uint64_t;
+    enum class InstrumentId : std::uint32_t;
     class OrderAcceptanceCutoff;
     struct QuoteEvent;
     class ReplayEvent;
@@ -22,10 +26,6 @@ namespace orvyquant {
     struct FeePosting;
     class Fill;
     class WorkingOrder;
-
-    /// Accepts integral types other than `bool`, including qualified integers.
-    template <typename T>
-    concept NonBooleanInteger = std::integral<T> && !std::same_as<std::remove_cv_t<T>, bool>;
 
     /// Accepts single-pass ranges whose values are `ReplayEvent` and whose
     /// elements, including proxies, can be read through a const event reference.
@@ -52,6 +52,26 @@ namespace orvyquant {
                           std::declval<OrderAcceptanceCutoff>(), std::declval<ExecutionId>()) }
                 -> std::same_as<std::optional<Fill>>;
         };
+
+    /// Resolves an instrument's fixed tick size, or returns empty if unavailable.
+    template <typename Lookup>
+    concept MidpointTickLookup = requires(Lookup& lookup, InstrumentId instrument) {
+        { std::invoke(lookup, InstrumentId{instrument}) } noexcept -> std::same_as<std::optional<TickSize>>;
+    };
+
+    /// Estimates a quote's shared midpoint size. Empty permits an uncapped fill.
+    template <typename Model>
+    concept MidpointSizeModel = requires(Model& model, const std::optional<Quantity>& bid,
+                                         const std::optional<Quantity>& ask) {
+        { std::invoke(model, bid, ask) } noexcept -> std::same_as<std::optional<Quantity>>;
+    };
+
+    /// Lets a stateful policy acquire exclusive use for one replay invocation.
+    template <typename Policy>
+    concept ReplayPolicyLifecycle = requires(Policy& policy) {
+        { policy.try_begin_replay() } noexcept -> std::same_as<bool>;
+        { policy.end_replay() } noexcept -> std::same_as<void>;
+    };
 
     /**
      * @brief A fee model that prepares postings and commits state after accounting succeeds.

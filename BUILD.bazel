@@ -107,6 +107,7 @@ cc_library(
     hdrs = (
         [
             "orvyquant/concepts/headers/concepts.hpp",
+            "orvyquant/concepts/headers/numeric_concepts.hpp",
             "orvyquant/engine/headers/engine.hpp",
         ] +
         _ACCOUNTING_HEADERS +

@@ -22,18 +22,14 @@ namespace orvyquant {
                    rule == UnknownQuoteSizeRule::WaitForKnownSize;
         }
 
-        [[nodiscard]] inline std::optional<Fill> fill_at_touch(
-            const QuoteSide& side, const std::optional<Quantity>& remaining_size,
-            const WorkingOrder& order, const UnknownQuoteSizeRule unknown_size_rule,
+        [[nodiscard]] inline std::optional<Fill> fill_at_price(
+            const Price price, const std::optional<Quantity>& remaining_size, const WorkingOrder& order,
             const MarketTimestamp now, const ExecutionId execution) noexcept {
             const auto& request = order.request();
             const auto limit = request.limit_price();
             if (limit && (request.side() == OrderSide::Buy
-                              ? side.price.scaled_units() > limit->scaled_units()
-                              : side.price.scaled_units() < limit->scaled_units())) {
-                return std::nullopt;
-            }
-            if (!remaining_size && unknown_size_rule == UnknownQuoteSizeRule::WaitForKnownSize) {
+                              ? price.scaled_units() > limit->scaled_units()
+                              : price.scaled_units() < limit->scaled_units())) {
                 return std::nullopt;
             }
             auto quantity = order.open_quantity();
@@ -44,7 +40,7 @@ namespace orvyquant {
                 return std::nullopt;
             }
             return Fill::from_execution(execution, order.id(), request.instrument_id(), request.side(),
-                                        side.price, quantity, now);
+                                        price, quantity, now);
         }
 
     }  // namespace detail
@@ -126,8 +122,10 @@ namespace orvyquant {
             }
             const auto& remaining_size = order.request().side() == OrderSide::Buy
                 ? ask_remaining_ : bid_remaining_;
-            return detail::fill_at_touch(*side, remaining_size, order, unknown_size_rule_,
-                                         event.available_at(), execution);
+            if (!remaining_size && unknown_size_rule_ == UnknownQuoteSizeRule::WaitForKnownSize) {
+                return std::nullopt;
+            }
+            return detail::fill_at_price(side->price, remaining_size, order, event.available_at(), execution);
         }
 
         /**

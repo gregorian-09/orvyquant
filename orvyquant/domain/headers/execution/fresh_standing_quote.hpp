@@ -56,10 +56,10 @@ namespace orvyquant {
             }
             const auto& side = order.request().side() == OrderSide::Buy
                 ? quote.top_of_book.ask : quote.top_of_book.bid;
-            if (!side) {
+            if (!side || (!side->displayed_size && unknown_size_rule_ == UnknownQuoteSizeRule::WaitForKnownSize)) {
                 return std::nullopt;
             }
-            return detail::fill_at_touch(*side, side->displayed_size, order, unknown_size_rule_, now, execution);
+            return detail::fill_at_price(side->price, side->displayed_size, order, now, execution);
         }
 
     private:

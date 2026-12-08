@@ -151,6 +151,7 @@ namespace orvyquant {
         ExecutionIdsExhausted,
         HistoricalFill, ///< The input supplied a fill in the engine's execution ID space.
         InvalidQuoteQualityPolicy, ///< The configured maximum quote age is negative.
+        PolicyInUse, ///< The policy could not acquire exclusive use for this run.
     };
 
     using ExecutionReplayError = std::variant<ReplayScheduleError, ApplyFillError,
@@ -204,6 +205,33 @@ namespace orvyquant {
     };
 
     namespace detail {
+
+        template <typename Policy>
+        class ReplayPolicyGuard {
+        public:
+            explicit ReplayPolicyGuard(Policy& policy) noexcept : policy_{policy} {
+                if constexpr (ReplayPolicyLifecycle<Policy>) {
+                    acquired_ = policy_.try_begin_replay();
+                }
+            }
+
+            ReplayPolicyGuard(const ReplayPolicyGuard&) = delete;
+            ReplayPolicyGuard& operator=(const ReplayPolicyGuard&) = delete;
+
+            ~ReplayPolicyGuard() noexcept {
+                if constexpr (ReplayPolicyLifecycle<Policy>) {
+                    if (acquired_) {
+                        policy_.end_replay();
+                    }
+                }
+            }
+
+            [[nodiscard]] bool acquired() const noexcept { return acquired_; }
+
+        private:
+            Policy& policy_;
+            bool acquired_{true};
+        };
 
         template <typename Policy>
         class QuoteEventPolicyGuard {
@@ -595,6 +623,10 @@ namespace orvyquant {
      *               Policies may provide `noexcept on_fill_applied()` to track
      *               committed liquidity. Inputs are borrowed for the call. If both interfaces are
      *               provided, replay uses the arrival interface.
+     *               Policies may provide `noexcept try_begin_replay()` returning
+     *               `bool` and `noexcept end_replay()` returning `void` to guard a
+     *               run. Failed acquisition returns `PolicyInUse` before events
+     *               are read. Replay releases a successful acquisition on exit.
      * @param strategy Called for each successfully handled event, including fill
      *                 reports. Its event and context are borrowed.
      * @param pending_capacity Initial scheduler reservation.
@@ -624,6 +656,10 @@ namespace orvyquant {
         if (quote_quality.maximum_quote_age && quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, ExecutionReplayError>::failure(
                 ExecutionReplayFailure::InvalidQuoteQualityPolicy);
+        }
+        const detail::ReplayPolicyGuard policy_guard{policy};
+        if (!policy_guard.acquired()) {
+            return Result<void, ExecutionReplayError>::failure(ExecutionReplayFailure::PolicyInUse);
         }
         detail::ExecutionReplayState state{nullptr, policy};
         return detail::run_scheduled_replay<ExecutionReplayError>(std::forward<Events>(events),
@@ -676,6 +712,10 @@ namespace orvyquant {
         if (quote_quality.maximum_quote_age && quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
                 ExecutionReplayFailure::InvalidQuoteQualityPolicy);
+        }
+        const detail::ReplayPolicyGuard policy_guard{policy};
+        if (!policy_guard.acquired()) {
+            return Result<void, AccountingReplayError>::failure(ExecutionReplayFailure::PolicyInUse);
         }
         detail::ExecutionReplayState state{&ledger, policy};
         return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),

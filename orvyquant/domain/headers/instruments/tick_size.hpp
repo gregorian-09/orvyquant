@@ -34,6 +34,9 @@ namespace orvyquant {
             return price.scaled_units() % increment_.scaled_units() == 0;
         }
 
+        /// Returns the positive increment in the instrument's scaled price units.
+        [[nodiscard]] constexpr Price increment() const noexcept { return increment_; }
+
     private:
         explicit constexpr TickSize(const Price increment) noexcept : increment_{increment} {}
 

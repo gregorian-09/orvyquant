@@ -1,12 +1,28 @@
+#include "orvyquant/concepts/headers/concepts.hpp"
+
+// Check the public concepts before including any execution or replay headers.
+static_assert(orvyquant::MidpointTickLookup<decltype([](orvyquant::InstrumentId) noexcept {
+    return std::optional<orvyquant::TickSize>{};
+})>);
+static_assert(!orvyquant::MidpointTickLookup<decltype([](orvyquant::InstrumentId) noexcept { return 0; })>);
+static_assert(orvyquant::MidpointSizeModel<decltype([](const auto&, const auto&) noexcept {
+    return std::optional<orvyquant::Quantity>{};
+})>);
+static_assert(!orvyquant::MidpointSizeModel<decltype([](const auto&, const auto&) noexcept { return 0; })>);
+
 #include "orvyquant/domain/headers/execution/fresh_standing_quote.hpp"
 #include "orvyquant/domain/headers/execution/next_bar_open.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_at_touch.hpp"
+#include "orvyquant/domain/headers/execution/next_quote_midpoint.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <limits>
 #include <optional>
 #include <ranges>
 #include <utility>
@@ -23,7 +39,7 @@ namespace {
     constexpr MarketTimestamp open_time{9h + 31min};
     constexpr auto close_time = open_time + 1min;
     constexpr auto one = Quantity::from_scaled_units(1).value();
-    constexpr auto price = [](int units) { return Price::from_scaled_units(units).value(); };
+    constexpr auto price = [](std::int64_t units) { return Price::from_scaled_units(units).value(); };
     constexpr OrderSubmissionId close_signal{.sequence = 1, .submitter = OrderSubmitterId{1}};
     constexpr OrderSubmissionId open_signal{.sequence = 2, .submitter = OrderSubmitterId{1}};
     constexpr auto buy = OrderRequest::market(stock, OrderSide::Buy, one).value();
@@ -41,10 +57,12 @@ namespace {
             BarOpenEvent{.starts_at = open_time, .price = price(102), .instrument_id = instrument}, open_time).value();
     }
 
-    constexpr ReplayEvent quote(const MarketTimestamp timestamp, const int bid, const int ask) {
+    constexpr ReplayEvent quote(const MarketTimestamp timestamp, const std::int64_t bid, const std::int64_t ask,
+                                const std::optional<Quantity> bid_size = std::nullopt,
+                                const std::optional<Quantity> ask_size = std::nullopt) {
         const auto top = TopOfBook{
-            .bid = QuoteSide{.price = price(bid), .displayed_size = std::nullopt},
-            .ask = QuoteSide{.price = price(ask), .displayed_size = std::nullopt},
+            .bid = QuoteSide{.price = price(bid), .displayed_size = bid_size},
+            .ask = QuoteSide{.price = price(ask), .displayed_size = ask_size},
         };
         return ReplayEvent::from_payload(
             QuoteEvent{.top_of_book = top, .timestamp = timestamp, .instrument_id = stock}, timestamp).value();
@@ -601,6 +619,155 @@ namespace {
         return replayed && valid && rows == input.size() && fills == 1;
     }
 
+    constexpr auto quantity = [](const std::uint64_t units) { return Quantity::from_scaled_units(units).value(); };
+    constexpr MidpointSizeRules example_size{
+        BothMidpointSizes::AverageDown, OneMidpointSize::UseKnown, NoMidpointSizes::Wait};
+    constexpr MidpointSizeRules rounded_up_size{
+        BothMidpointSizes::AverageUp, OneMidpointSize::Wait, NoMidpointSizes::AssumeFullRemainder};
+    constexpr MidpointSizeRules minimum_size{
+        BothMidpointSizes::Minimum, OneMidpointSize::Wait, NoMidpointSizes::Wait};
+    constexpr auto maximum_size = quantity(std::numeric_limits<std::uint64_t>::max());
+    static_assert(example_size(quantity(40), quantity(20))->scaled_units() == 30);
+    static_assert(example_size(quantity(40), std::nullopt)->scaled_units() == 40);
+    static_assert(example_size(std::nullopt, std::nullopt)->scaled_units() == 0);
+    static_assert(example_size(Quantity{}, quantity(40))->scaled_units() == 20);
+    static_assert(example_size(std::nullopt, Quantity{})->scaled_units() == 0);
+    static_assert(example_size(maximum_size, quantity(maximum_size.scaled_units() - 1))->scaled_units() ==
+                  maximum_size.scaled_units() - 1);
+    static_assert(rounded_up_size(maximum_size, quantity(maximum_size.scaled_units() - 1))->scaled_units() ==
+                  maximum_size.scaled_units());
+    static_assert(rounded_up_size(quantity(40), std::nullopt)->scaled_units() == 0);
+    static_assert(!rounded_up_size(std::nullopt, std::nullopt));
+    static_assert(minimum_size(quantity(40), quantity(20))->scaled_units() == 20);
+
+    bool midpoint_rounds_to_the_instrument_grid() {
+        struct Case {
+            std::int64_t bid, ask, tick;
+            MidpointPriceRounding rounding;
+            std::optional<std::int64_t> expected;
+        };
+        using Rounding = MidpointPriceRounding;
+        constexpr auto min_price = std::numeric_limits<std::int64_t>::min();
+        constexpr auto max_price = std::numeric_limits<std::int64_t>::max();
+        constexpr Case cases[]{
+            {10'000, 10'001, 1, Rounding::HalfUp, 10'001},
+            {10'000, 10'001, 1, Rounding::HalfEven, 10'000},
+            {10'005, 10'010, 5, Rounding::HalfEven, 10'010},
+            {10'000, 10'005, 5, Rounding::HalfUp, 10'005},
+            {-10'005, -10'000, 5, Rounding::HalfUp, -10'000},
+            {min_price, max_price, 1, Rounding::HalfEven, 0},
+            {max_price - 1, max_price, 1, Rounding::HalfUp, max_price},
+            {10'001, 10'005, 5, Rounding::HalfUp, std::nullopt},
+            {10'000, 10'005, 0, Rounding::HalfUp, std::nullopt},
+        };
+        for (const auto& [bid, ask, tick, rounding, expected] : cases) {
+            const std::array input{close(open_time, 101), quote(open_time + 1ns, bid, ask, one, one)};
+            NextQuoteMidpointPolicy policy{
+                [&](InstrumentId id) noexcept {
+                    return id == stock ? TickSize::from_increment(price(tick)) : std::nullopt;
+                }, rounding, example_size};
+            std::optional<std::int64_t> actual;
+            std::size_t fills = 0;
+            bool submitted = false;
+            const auto replayed = replay_with_execution(input, policy,
+                [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                    if (std::holds_alternative<BarEvent>(event.payload())) {
+                        submitted = context.submit(close_signal, buy).has_value();
+                    } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                        actual = fill->price().scaled_units();
+                        ++fills;
+                    }
+                });
+            if (!replayed || !submitted || actual != expected || fills != expected.has_value()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool midpoint_shares_its_budget_and_replenishes_on_the_next_quote() {
+        constexpr auto first_quote_at = open_time + 2ns;
+        constexpr auto second_quote_at = open_time + 3ns;
+        constexpr auto large_buy = OrderRequest::market(stock, OrderSide::Buy, quantity(35)).value();
+        constexpr auto sell = OrderRequest::market(stock, OrderSide::Sell, quantity(2)).value();
+        constexpr auto below_midpoint = OrderRequest::limit(stock, OrderSide::Buy, one, price(10'000)).value();
+        constexpr OrderSubmissionId limit_signal{.sequence = 3, .submitter = OrderSubmitterId{1}};
+        constexpr std::array input{
+            close(open_time, 101),
+            quote(open_time + 1ns, 10'003, 10'001, quantity(40), quantity(20)), // Crossed.
+            quote(first_quote_at, 10'000, 10'001, quantity(40), quantity(20)),
+            quote(second_quote_at, 10'000, 10'001, quantity(40)),
+        };
+        NextQuoteMidpointPolicy policy{
+            [](InstrumentId) noexcept { return TickSize::from_increment(price(1)); },
+            MidpointPriceRounding::HalfUp, example_size};
+        std::vector<Fill> fills;
+        bool valid = true;
+        const auto replayed = replay_with_execution(input, policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    valid = context.submit(limit_signal, below_midpoint) &&
+                            context.submit(close_signal, large_buy) && context.submit(open_signal, sell);
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    fills.push_back(*fill);
+                    valid = valid && fill->price().scaled_units() == 10'001;
+                }
+            });
+        return replayed && valid && fills.size() == 3 &&
+               fills[0].order_id() == OrderId{2} && fills[0].quantity().scaled_units() == 30 &&
+               fills[0].executed_at() == first_quote_at &&
+               fills[1].order_id() == OrderId{2} && fills[1].quantity().scaled_units() == 5 &&
+               fills[1].executed_at() == second_quote_at &&
+               fills[2].order_id() == OrderId{3} && fills[2].quantity().scaled_units() == 2 &&
+               fills[2].executed_at() == second_quote_at;
+    }
+
+    bool midpoint_rejects_reentry_and_releases_the_policy() {
+        constexpr std::array input{close(open_time, 101), quote(open_time + 1ns, 100, 102, one, one)};
+        constexpr std::array nested_input{quote(open_time, 102, 104)};
+        std::function<void()> attempt_nested;
+        auto lookup = [&](InstrumentId) noexcept {
+            attempt_nested();
+            return TickSize::from_increment(price(1));
+        };
+        auto size = [&](const auto&, const auto&) noexcept -> std::optional<Quantity> {
+            attempt_nested();
+            return quantity(2);
+        };
+        NextQuoteMidpointPolicy<decltype(lookup)&, decltype(size)&> policy{
+            lookup, MidpointPriceRounding::HalfUp, size};
+        std::size_t rejected = 0;
+        std::size_t nested_deliveries = 0;
+        attempt_nested = [&] {
+            const auto nested = replay_with_execution(nested_input, policy,
+                [&](const ReplayEvent&, const ExecutionReplayContext&) { ++nested_deliveries; });
+            const auto* error = nested ? nullptr : std::get_if<ExecutionReplayFailure>(&nested.error());
+            rejected += error && *error == ExecutionReplayFailure::PolicyInUse;
+        };
+
+        struct Stop {};
+        try {
+            static_cast<void>(replay_with_execution(input, policy,
+                [](const ReplayEvent&, const ExecutionReplayContext&) { throw Stop{}; }));
+            return false;
+        } catch (const Stop&) {
+            // The same instance must still accept a later run.
+        }
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(input, policy,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    valid = context.submit(close_signal, buy) && context.submit(open_signal, buy);
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    ++fills;
+                    valid = valid && fill->order_id() == OrderId{fills} &&
+                            fill->quantity().scaled_units() == 1 && fill->price().scaled_units() == 101;
+                }
+            });
+        return replayed && valid && fills == 2 && rejected == 2 && nested_deliveries == 0;
+    }
+
 }  // namespace
 
 int main() {
@@ -617,7 +784,10 @@ int main() {
         !stale_quote_does_not_trigger_execution() ||
         !sell_orders_execute_at_the_bid() ||
         !displayed_size_is_shared_and_partial_fills_reuse_the_order_id() ||
-        !standing_quote_matches_once_at_arrival()) {
+        !standing_quote_matches_once_at_arrival() ||
+        !midpoint_rounds_to_the_instrument_grid() ||
+        !midpoint_shares_its_budget_and_replenishes_on_the_next_quote() ||
+        !midpoint_rejects_reentry_and_releases_the_policy()) {
         std::fputs("Execution replay broke policy selection, causality, or fill validation\n", stderr);
         return 1;
     }

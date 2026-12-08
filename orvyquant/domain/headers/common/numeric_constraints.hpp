@@ -1,7 +1,7 @@
 #ifndef ORVYQUANT_DOMAIN_NUMERIC_CONSTRAINTS_HPP
 #define ORVYQUANT_DOMAIN_NUMERIC_CONSTRAINTS_HPP
 
-#include "orvyquant/concepts/headers/concepts.hpp"
+#include "orvyquant/concepts/headers/numeric_concepts.hpp"
 
 #include <cstdint>
 #include <limits>
