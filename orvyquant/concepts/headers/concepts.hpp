@@ -17,8 +17,12 @@
 
 namespace orvyquant {
 
+    enum class BookSide : std::uint8_t;
     enum class ExecutionId : std::uint64_t;
     enum class InstrumentId : std::uint32_t;
+    struct DepthBookKey;
+    struct DepthLevel;
+    class DepthLevelLiquidity;
     class OrderAcceptanceCutoff;
     struct QuoteEvent;
     class ReplayEvent;
@@ -72,6 +76,13 @@ namespace orvyquant {
     template <typename Policy>
     concept DepthReplenishmentPolicy = requires(const Policy& policy, const DepthReplenishmentInput& input) {
         { std::invoke(policy, input) } -> std::same_as<Quantity>;
+    };
+
+    /// Reads simulated liquidity for an observed level without mutating the replay state.
+    template <typename Lookup>
+    concept DepthSweepLiquidityLookup = requires(Lookup& lookup, const DepthBookKey& book,
+                                                 const BookSide& side, const DepthLevel& level) {
+        { lookup(book, side, level) } -> std::same_as<DepthLevelLiquidity>;
     };
 
     /// Lets a stateful policy acquire exclusive use for one replay invocation.

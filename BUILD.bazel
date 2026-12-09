@@ -185,6 +185,12 @@ cc_test(
 )
 
 cc_test(
+    name = "depth_sweep_test",
+    srcs = ["orvyquant/domain/tests/execution/depth_sweep_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "depth_update_test",
     srcs = ["orvyquant/domain/tests/market_data/depth_update_test.cpp"],
     deps = [":engine"],
