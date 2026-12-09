@@ -81,7 +81,7 @@ namespace orvyquant {
 
             // Allocate tracking storage before accepting the order in the registry.
             auto& pending = pending_[request.instrument_id()];
-            pending.push_back({now, OrderId{}});
+            pending.push_back({.accepted_at = now, .id = OrderId{}});
             try {
                 const auto receipt = orders_.submit(key, request, admit);
                 if (receipt && receipt.value().is_new && receipt.value().order_id) {
