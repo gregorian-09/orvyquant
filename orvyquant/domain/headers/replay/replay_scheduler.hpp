@@ -49,6 +49,8 @@ namespace orvyquant {
          * @brief Copies an event into the pending sequence.
          * @param event Validated event to enqueue. Keep it alive and unchanged
          *              until this call returns, including during allocation callbacks.
+         *              Keep any arrays borrowed by a `DepthFrame` valid and
+         *              unchanged until the queued copy has been delivered.
          * @return Success, or an error for a past event or reentrant mutation.
          * @throws std::bad_alloc If pending storage cannot be allocated.
          * @throws std::length_error If pending storage cannot grow beyond its limit.

@@ -5,6 +5,8 @@
 #include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
 #include "orvyquant/domain/headers/accounting/fee_posting.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
+#include "orvyquant/domain/headers/market_data/depth_book.hpp"
+#include "orvyquant/domain/headers/market_data/depth_frame.hpp"
 #include "orvyquant/domain/headers/market_data/quote_quality.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
@@ -47,6 +49,8 @@ namespace orvyquant {
         /**
          * @brief Schedules a follow-up at its availability time.
          * @param event Event to copy. Keep it alive and unchanged until the call returns.
+         *              Arrays borrowed by a `DepthFrame` must stay valid and unchanged
+         *              through the scheduled delivery.
          * @return Success or the scheduler's rejection. The handler decides how to respond.
          * @throws std::bad_alloc If pending storage cannot be allocated.
          * @throws std::length_error If pending storage cannot grow beyond its limit.
@@ -144,6 +148,86 @@ namespace orvyquant {
                 return Result<void, ReplayScheduleError>::success();
             }, [](const ReplayEvent&) { return Result<void, ReplayScheduleError>::success(); },
             pending_capacity);
+    }
+
+    /// The frame's book has yet to publish a starting snapshot.
+    enum class DepthReplayFailure : std::uint8_t { MissingSnapshot };
+
+    /// Identifies the rejected frame and why its book was left unchanged.
+    struct DepthReplayDiagnostic {
+        MarketTimestamp available_at; ///< Delivery time in Unix epoch nanoseconds.
+        DepthBookKey book;              ///< Instrument and book that rejected this frame.
+        std::variant<DepthSnapshotError, DepthUpdateError, DepthReplayFailure> issue;
+    };
+
+    using DepthReplayError = std::variant<ReplayScheduleError, DepthReplayDiagnostic>;
+
+    namespace detail {
+        class DepthReplayState;
+    }
+
+    /// Read-only access to observed depth for the duration of one replay callback.
+    class DepthBooksView {
+    public:
+        DepthBooksView(const DepthBooksView&) = delete;
+        DepthBooksView& operator=(const DepthBooksView&) = delete;
+
+        /**
+         * @brief Borrows the latest fully delivered levels for a book.
+         * @param key Instrument and book identity.
+         * @return The book's levels, including empty sides, or `std::nullopt`
+         *         until its first snapshot. Any returned spans expire when the callback ends.
+         */
+        [[nodiscard]] std::optional<DepthSnapshotView> find(DepthBookKey key) const;
+
+    private:
+        friend class detail::DepthReplayState;
+
+        explicit DepthBooksView(const std::map<DepthBookKey, DepthBook>& books) noexcept : books_{books} {}
+
+        const std::map<DepthBookKey, DepthBook>& books_;
+    };
+
+    namespace detail {
+        class DepthReplayState {
+        public:
+            [[nodiscard]] Result<void, DepthReplayError> deliver(const ReplayEvent& event);
+            [[nodiscard]] DepthBooksView view() const noexcept { return DepthBooksView{books_}; }
+
+        private:
+            std::map<DepthBookKey, DepthBook> books_;
+        };
+    }
+
+    /**
+     * @brief Reconstructs multiple historical books during scheduled replay.
+     * @param events Single-pass feed in nondecreasing availability order.
+     *               Keep each frame's arrays valid and unchanged through delivery.
+     * @param handle_event Called after each event is delivered, with the event,
+     *                     scheduling context and observed books borrowed for the callback.
+     * @param pending_capacity Initial reservation for pending events.
+     * @return Success, a scheduler error, or a diagnostic for the first rejected frame.
+     *
+     * All changes in a valid frame are visible together before its callback.
+     * Each book starts with a snapshot. Rejected frames stop replay before their callback.
+     * Historical ties retain input order. Queued follow-ups win ties with historical events.
+     * Input, allocation, and handler exceptions propagate with earlier effects preserved.
+     */
+    template <ReplayEventRange Events, typename Handler>
+        requires std::invocable<Handler&, const ReplayEvent&, const ReplayContext&, const DepthBooksView&>
+    [[nodiscard]] Result<void, DepthReplayError> replay_with_depth(
+        Events&& events, Handler&& handle_event, const std::size_t pending_capacity = 0) {
+        using Outcome = Result<void, DepthReplayError>;
+        detail::DepthReplayState state;
+        return detail::run_scheduled_replay<DepthReplayError>(std::forward<Events>(events),
+            [&](const ReplayEvent& event, const ReplayContext& context) -> Outcome {
+                if (const auto delivered = state.deliver(event); !delivered) {
+                    return delivered;
+                }
+                const auto books = state.view();
+                std::invoke(handle_event, event, context, books);
+                return Outcome::success();
+            }, [](const ReplayEvent&) { return Outcome::success(); }, pending_capacity);
     }
 
     /// Engine failures while replaying with a selected execution policy.

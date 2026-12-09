@@ -1,10 +1,14 @@
 #include "orvyquant/domain/headers/market_data/depth_book.hpp"
+#include "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <new>
 #include <span>
+#include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -25,10 +29,13 @@ namespace {
         };
     }
 
-    void update(DepthBook& book, const BookSide side, const std::int64_t price,
-                const std::uint64_t size) {
-        const auto replacement = level(price, size);
-        book.apply({side, replacement.price, replacement.displayed_size});
+    constexpr DepthUpdate change(const BookSide side, const std::int64_t price, const std::uint64_t size) {
+        const auto [level_price, displayed_size] = level(price, size);
+        return {side, level_price, displayed_size};
+    }
+
+    void update(DepthBook& book, const BookSide side, const std::int64_t price, const std::uint64_t size) {
+        book.apply(change(side, price, size));
     }
 
     bool levels_equal(const std::span<const DepthLevel> actual,
@@ -120,6 +127,71 @@ namespace {
                levels_equal(book.view().bids, bids) && levels_equal(book.view().asks, asks);
     }
 
+    bool frame_failure_preserves_both_sides() {
+        DepthBook book;
+        if (!book.replace_snapshot({.bids = bids, .asks = asks})) {
+            return false;
+        }
+
+        constexpr std::array changes{
+            change(BookSide::Bid, 10201, 60), change(BookSide::Ask, 10215, 30),
+            change(BookSide::Ask, 10215, 40),
+        };
+        const auto original = book.view();
+        struct Reentry { DepthBook& book; bool rejected; };
+        Reentry reentry{book, false};
+        const auto try_mutating = [](void* context) {
+            auto& [target, rejected] = *static_cast<Reentry*>(context);
+            constexpr std::array nested{change(BookSide::Bid, 10200, 77)};
+            const auto frame = target.apply_frame(nested);
+            const auto snapshot = target.replace_snapshot({});
+            try {
+                target.apply(nested.front());
+            } catch (const std::logic_error&) {
+                rejected = !frame && frame.error() == orvyquant::DepthUpdateError::MutationInProgress &&
+                           !snapshot && snapshot.error() == DepthSnapshotError::MutationInProgress;
+            }
+        };
+        for (const std::size_t successful_allocations : {0U, 1U, 2U, 3U}) {
+            reentry.rejected = false;
+            orvyquant::test::hook_allocation_after(successful_allocations, try_mutating, &reentry, true);
+            try {
+                static_cast<void>(book.apply_frame(changes));
+                orvyquant::test::clear_allocation_fault();
+                return false;
+            } catch (const std::bad_alloc&) {
+                if (!reentry.rejected || book.view().bids.data() != original.bids.data() ||
+                    book.view().asks.data() != original.asks.data() ||
+                    !levels_equal(book.view().bids, bids) || !levels_equal(book.view().asks, asks)) {
+                    return false;
+                }
+            }
+        }
+
+        const std::array invalid{changes.front(), DepthUpdate{static_cast<BookSide>(255), {}, {}}};
+        const auto rejected = book.apply_frame(invalid);
+        if (rejected || rejected.error() != orvyquant::DepthUpdateError::InvalidSide ||
+            !levels_equal(book.view().bids, bids) || !levels_equal(book.view().asks, asks)) {
+            return false;
+        }
+
+        reentry.rejected = false;
+        orvyquant::test::hook_allocation_after(2, try_mutating, &reentry, false);
+        if (!book.apply_frame(changes) || !reentry.rejected || book.view().bids.size() != 3 ||
+            !levels_equal(book.view().bids.last(2), bids) ||
+            book.view().bids.front().displayed_size.scaled_units() != 60 ||
+            book.view().asks.size() != 3 || book.view().asks.back().displayed_size.scaled_units() != 40) {
+            return false;
+        }
+
+        const std::vector updates(512, change(BookSide::Ask, 10210, 250));
+        const auto* const storage = book.view().asks.data();
+        orvyquant::test::fail_next_allocation();
+        const auto replaced = book.apply_frame(updates);
+        return orvyquant::test::clear_allocation_fault() && replaced && book.view().asks.data() == storage &&
+               book.view().asks.size() == 3 && book.view().asks[1].displayed_size.scaled_units() == 250;
+    }
+
 }  // namespace
 
 int main() {
@@ -133,6 +205,10 @@ int main() {
     }
     if (!rejects_invalid_snapshots_without_mutation()) {
         std::fputs("DepthBook changed while rejecting a malformed snapshot\n", stderr);
+        return 1;
+    }
+    if (!frame_failure_preserves_both_sides()) {
+        std::fputs("DepthBook frame rollback, reentry guard, or storage reuse failed\n", stderr);
         return 1;
     }
     return 0;

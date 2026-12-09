@@ -6,6 +6,7 @@
 #include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/market_data/bar_event.hpp"
 #include "orvyquant/domain/headers/market_data/bar_open_event.hpp"
+#include "orvyquant/domain/headers/market_data/depth_frame.hpp"
 #include "orvyquant/domain/headers/market_data/events.hpp"
 #include "orvyquant/domain/headers/orders/order_update.hpp"
 
@@ -17,7 +18,7 @@ namespace orvyquant {
 
     /// Payloads delivered by market, execution, and accounting replay.
     using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate,
-                                       BarOpenEvent, FeePosting, QuoteEvent, TradePrintEvent>;
+                                       BarOpenEvent, FeePosting, QuoteEvent, TradePrintEvent, DepthFrame>;
 
     /**
      * @brief Owns an event payload and its simulated availability time.
@@ -25,24 +26,31 @@ namespace orvyquant {
      * The payload retains its original observation, execution, or effective
      * time. The replay caller schedules delivery at or after availability
      * and determines the order of events that share a timestamp.
+     * A `DepthFrame` still borrows its level arrays after the payload is copied.
      */
     class ReplayEvent {
     public:
         /**
          * @brief Copies a payload into a replay envelope.
-         * @param payload The observation or report to deliver.
+         * @param payload The observation or report to deliver. For a `DepthFrame`,
+         *                keep the arrays valid and unchanged until delivery.
          * @param available_at Earliest delivery time in Unix-epoch nanoseconds.
-         * @return The event, or `std::nullopt` for a valueless payload or a time
-         *         earlier than the payload allows. A completed bar also
+         * @return The event, or `std::nullopt` if the payload or depth
+         *         observation is valueless or the time is earlier than
+         *         the payload allows. A completed bar also
          *         preserves the data source's existing availability bound;
-         *         quotes and trade prints are unavailable before their source time;
+         *         quotes, trade prints, and depth frames preserve their source time bound;
          *         and a fee posting is unavailable before its effective time.
          */
         [[nodiscard]] static constexpr std::optional<ReplayEvent> from_payload(
             const ReplayPayload& payload, const MarketTimestamp available_at) noexcept {
-            if (payload.valueless_by_exception() ||
-                available_at < std::visit([](const auto& event) { return earliest_delivery(event); },
-                                          payload)) {
+            if (payload.valueless_by_exception() || !std::visit([available_at]<typename Event>(const Event& event) {
+                    if constexpr (std::is_same_v<Event, DepthFrame>) {
+                        return !event.observation.valueless_by_exception() && available_at >= event.timestamp;
+                    } else {
+                        return available_at >= earliest_delivery(event);
+                    }
+                }, payload)) {
                 return std::nullopt;
             }
             return ReplayEvent{payload, available_at};

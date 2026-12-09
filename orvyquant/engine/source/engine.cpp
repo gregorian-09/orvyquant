@@ -2,6 +2,14 @@
 
 namespace orvyquant {
 
+    std::optional<DepthSnapshotView> DepthBooksView::find(const DepthBookKey key) const {
+        const auto book = books_.find(key);
+        if (book == books_.end()) {
+            return std::nullopt;
+        }
+        return book->second.view();
+    }
+
     Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayContext::submit(
         const OrderSubmissionId key, const OrderRequest& request) const {
         return state_.submit(key, request, now_);
@@ -20,6 +28,38 @@ namespace orvyquant {
     }
 
     namespace detail {
+
+        Result<void, DepthReplayError> DepthReplayState::deliver(const ReplayEvent& event) {
+            using Outcome = Result<void, DepthReplayError>;
+            const auto* frame = std::get_if<DepthFrame>(&event.payload());
+            if (!frame) {
+                return Outcome::success();
+            }
+
+            const auto reject = [&](const auto issue) {
+                return Outcome::failure(DepthReplayDiagnostic{event.available_at(), frame->book, issue});
+            };
+            const auto found = books_.find(frame->book);
+            if (const auto* snapshot = std::get_if<DepthSnapshotView>(&frame->observation)) {
+                DepthBook initial;
+                auto& book = found == books_.end() ? initial : found->second;
+                if (const auto applied = book.replace_snapshot(*snapshot); !applied) {
+                    return reject(applied.error());
+                }
+                if (found == books_.end()) {
+                    books_.emplace(frame->book, std::move(initial));
+                }
+            } else {
+                if (found == books_.end()) {
+                    return reject(DepthReplayFailure::MissingSnapshot);
+                }
+                const auto updates = std::get<std::span<const DepthUpdate>>(frame->observation);
+                if (const auto applied = found->second.apply_frame(updates); !applied) {
+                    return reject(applied.error());
+                }
+            }
+            return Outcome::success();
+        }
 
         Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayState::submit(
             const OrderSubmissionId key, const OrderRequest& request, const MarketTimestamp now) {

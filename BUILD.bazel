@@ -164,7 +164,11 @@ cc_test(
 
 cc_test(
     name = "depth_book_test",
-    srcs = ["orvyquant/domain/tests/market_data/depth_book_test.cpp"],
+    srcs = [
+        "orvyquant/domain/tests/market_data/depth_book_test.cpp",
+        "orvyquant/domain/tests/orders/order_submissions_test_allocator.cpp",
+        "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp",
+    ],
     deps = [":engine"],
 )
 
@@ -327,6 +331,12 @@ cc_test(
         "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp",
         "orvyquant/domain/tests/replay/replay_scheduler_test.cpp",
     ],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "depth_replay_test",
+    srcs = ["orvyquant/engine/tests/depth_replay_test.cpp"],
     deps = [":engine"],
 )
 
