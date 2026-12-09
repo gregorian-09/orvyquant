@@ -4,6 +4,7 @@
 #include "orvyquant/concepts/headers/numeric_concepts.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/common/quantity.hpp"
+#include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
 
 #include <concepts>
@@ -64,6 +65,13 @@ namespace orvyquant {
     concept MidpointSizeModel = requires(Model& model, const std::optional<Quantity>& bid,
                                          const std::optional<Quantity>& ask) {
         { std::invoke(model, bid, ask) } noexcept -> std::same_as<std::optional<Quantity>>;
+    };
+
+    /// Computes how much prior consumption to retain after a positive size update.
+    /// A policy returns at most `input.consumed` and leaves run state unchanged.
+    template <typename Policy>
+    concept DepthReplenishmentPolicy = requires(const Policy& policy, const DepthReplenishmentInput& input) {
+        { std::invoke(policy, input) } -> std::same_as<Quantity>;
     };
 
     /// Lets a stateful policy acquire exclusive use for one replay invocation.

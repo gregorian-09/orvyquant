@@ -173,6 +173,12 @@ cc_test(
 )
 
 cc_test(
+    name = "depth_replenishment_test",
+    srcs = ["orvyquant/domain/tests/execution/depth_replenishment_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "depth_snapshot_test",
     srcs = ["orvyquant/domain/tests/market_data/depth_snapshot_test.cpp"],
     deps = [":engine"],
