@@ -17,6 +17,7 @@
 
 namespace orvyquant {
 
+    enum class BookId : std::uint32_t;
     enum class BookSide : std::uint8_t;
     enum class ExecutionId : std::uint64_t;
     enum class InstrumentId : std::uint32_t;
@@ -83,6 +84,12 @@ namespace orvyquant {
     concept DepthSweepLiquidityLookup = requires(Lookup& lookup, const DepthBookKey& book,
                                                  const BookSide& side, const DepthLevel& level) {
         { lookup(book, side, level) } -> std::same_as<DepthLevelLiquidity>;
+    };
+
+    /// Selects one book in the arriving order's instrument, or leaves it unrouted.
+    template <typename Router>
+    concept DepthOrderRouter = requires(Router& route, const WorkingOrder& order) {
+        { std::invoke(route, order) } -> std::same_as<std::optional<BookId>>;
     };
 
     /// Lets a stateful policy acquire exclusive use for one replay invocation.

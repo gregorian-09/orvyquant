@@ -248,6 +248,7 @@ namespace orvyquant {
 
     namespace detail {
         class ExecutionReplayState;
+        class DepthAccountingReplay;
     }
 
     /// Strategy access to the run's clock and registry during one callback.
@@ -361,8 +362,11 @@ namespace orvyquant {
 
         class ExecutionReplayState {
         public:
+            explicit ExecutionReplayState(PortfolioLedger* ledger) noexcept : ledger_{ledger} {}
+
             template <typename Policy>
-            explicit ExecutionReplayState(PortfolioLedger* ledger, Policy& policy) : ledger_{ledger} {
+            explicit ExecutionReplayState(PortfolioLedger* ledger, Policy& policy)
+                : queue_working_orders_{!OrderArrivalExecutionPolicy<Policy>}, ledger_{ledger} {
                 if constexpr (OrderArrivalExecutionPolicy<Policy>) {
                     standing_quotes_.emplace();
                     if constexpr (requires {
@@ -419,6 +423,8 @@ namespace orvyquant {
             }
 
         private:
+            friend class DepthAccountingReplay;
+
             [[nodiscard]] Result<void, AccountingReplayError> apply_fee_event(
                 const ReplayEvent& event) const {
                 using Outcome = Result<void, AccountingReplayError>;
@@ -717,6 +723,7 @@ namespace orvyquant {
             std::set<std::pair<MarketTimestamp, InstrumentId>> standing_by_observation_;
             std::uint64_t last_execution_{0};
             volatile bool submitting_{false};
+            bool queue_working_orders_{false};
             PortfolioLedger* ledger_{};
         };
 

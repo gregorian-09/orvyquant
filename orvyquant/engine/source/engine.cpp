@@ -75,7 +75,7 @@ namespace orvyquant {
             const SubmissionGuard guard{submitting_};
             const auto admit = [](const OrderRequest&) { return true; };
 
-            if (standing_quotes_) {
+            if (!queue_working_orders_) {
                 return orders_.submit(key, request, admit);
             }
 

@@ -108,6 +108,7 @@ cc_library(
         [
             "orvyquant/concepts/headers/concepts.hpp",
             "orvyquant/concepts/headers/numeric_concepts.hpp",
+            "orvyquant/engine/headers/depth_accounting_replay.hpp",
             "orvyquant/engine/headers/engine.hpp",
         ] +
         _ACCOUNTING_HEADERS +
@@ -343,6 +344,12 @@ cc_test(
         "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp",
         "orvyquant/domain/tests/replay/replay_scheduler_test.cpp",
     ],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "depth_accounting_replay_test",
+    srcs = ["orvyquant/engine/tests/depth_accounting_replay_test.cpp"],
     deps = [":engine"],
 )
 
