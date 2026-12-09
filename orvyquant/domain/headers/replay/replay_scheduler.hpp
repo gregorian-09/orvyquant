@@ -84,7 +84,7 @@ namespace orvyquant {
     private:
         struct PendingEvent {
             ReplayEvent event;
-            std::uint64_t sequence;
+            std::uint64_t sequence{};
         };
 
         struct Later {
