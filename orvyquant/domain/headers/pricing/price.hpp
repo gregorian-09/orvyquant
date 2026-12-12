@@ -39,6 +39,8 @@ namespace orvyquant {
             return decimal_places_;
         }
 
+        friend constexpr bool operator==(PriceScale, PriceScale) noexcept = default;
+
     private:
         explicit constexpr PriceScale(const std::uint8_t decimal_places) noexcept
             : decimal_places_{decimal_places} {}
@@ -75,6 +77,8 @@ namespace orvyquant {
         [[nodiscard]] constexpr std::int64_t scaled_units() const noexcept {
             return scaled_units_;
         }
+
+        friend constexpr bool operator==(Price, Price) noexcept = default;
 
     private:
         explicit constexpr Price(const std::int64_t units) noexcept : scaled_units_{units} {}

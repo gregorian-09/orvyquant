@@ -10,6 +10,8 @@
 
 namespace orvyquant {
 
+    inline constexpr std::uint8_t max_quantity_decimal_places = 18;
+
     /**
      * @brief Nonnegative quantity in scaled units.
      *
@@ -48,6 +50,8 @@ namespace orvyquant {
         [[nodiscard]] constexpr std::uint64_t scaled_units() const noexcept {
             return scaled_units_;
         }
+
+        friend constexpr bool operator==(Quantity, Quantity) noexcept = default;
 
         /**
          * @brief Adds two quantities with overflow checking.

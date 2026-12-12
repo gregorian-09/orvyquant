@@ -65,6 +65,8 @@ namespace orvyquant {
             return units;
         }
 
+        friend constexpr bool operator==(StockTerms, StockTerms) noexcept = default;
+
     private:
         constexpr StockTerms(const CurrencyId pricing_currency_id,
                              const std::uint8_t share_decimal_places) noexcept

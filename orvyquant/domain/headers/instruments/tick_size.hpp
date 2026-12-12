@@ -37,6 +37,8 @@ namespace orvyquant {
         /// Returns the positive increment in the instrument's scaled price units.
         [[nodiscard]] constexpr Price increment() const noexcept { return increment_; }
 
+        friend constexpr bool operator==(TickSize, TickSize) noexcept = default;
+
     private:
         explicit constexpr TickSize(const Price increment) noexcept : increment_{increment} {}
 
