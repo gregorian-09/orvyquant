@@ -4,8 +4,13 @@
 #include "orvyquant/concepts/headers/numeric_concepts.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/common/quantity.hpp"
+#include "orvyquant/domain/headers/accounting/lifecycle_posting.hpp"
+#include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
+#include "orvyquant/domain/headers/instruments/calendar.hpp"
+#include "orvyquant/domain/headers/instruments/instrument_lifecycle.hpp"
+#include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 
 #include <concepts>
 #include <cstdint>
@@ -16,6 +21,19 @@
 #include <utility>
 
 namespace orvyquant {
+
+    /// Observable state returned by a user-supplied trading calendar.
+    enum class TradingPhase : std::uint8_t {
+        Closed, PreOpen, OpeningAuction, Continuous, ClosingAuction, PostClose, Halted
+    };
+
+    /// Calendar state at one simulated instant, including its containing session bounds.
+    struct TradingCalendarState {
+        TradingPhase phase{}; ///< Open, closed, auction, or halted state.
+        std::uint64_t session_key{}; ///< Stable user-defined session identity; zero means no session.
+        std::optional<MarketTimestamp> session_open; ///< Scheduled opening instant, if known.
+        std::optional<MarketTimestamp> session_close; ///< Scheduled closing instant, if known.
+    };
 
     enum class BookId : std::uint32_t;
     enum class BookSide : std::uint8_t;
@@ -32,6 +50,21 @@ namespace orvyquant {
     struct FeePosting;
     class Fill;
     class WorkingOrder;
+
+    /// User-supplied model for sessions, breaks, auctions, time zones, and DST transitions.
+    template <typename Calendar>
+    concept TradingCalendarModel = requires(const Calendar& calendar, MarketTimestamp at) {
+        { calendar.state_at(at) } -> std::same_as<TradingCalendarState>;
+        { calendar.next_transition_after(at) } -> std::same_as<std::optional<MarketTimestamp>>;
+    };
+
+    /// User-supplied settlement business-day calendar for one currency, pair, venue, or product.
+    template <typename Calendar>
+    concept SettlementCalendarModel = requires(const Calendar& calendar, SettlementDate date,
+                                                std::int32_t days) {
+        { calendar.is_business_day(date) } -> std::same_as<bool>;
+        { calendar.advance_business_days(date, days) } -> std::same_as<std::optional<SettlementDate>>;
+    };
 
     /// Accepts single-pass ranges whose values are `ReplayEvent` and whose
     /// elements, including proxies, can be read through a const event reference.
@@ -121,6 +154,35 @@ namespace orvyquant {
             { proposal.postings() } -> std::ranges::input_range;
             requires std::same_as<std::ranges::range_value_t<decltype(proposal.postings())>, FeePosting>;
             { mutable_model.commit(std::declval<typename Model::Proposal&&>()) } noexcept -> std::same_as<void>;
+        };
+
+    /**
+     * @brief Stages one instrument-lifecycle event into atomic accounting intents.
+     *
+     * `prepare()` is read-only and must not retain event, terms, or ledger
+     * references. The engine commits `Proposal` only after the ledger reports
+     * a newly applied event; its no-throw `commit()` may not reenter ledger
+     * mutation. For correction or cancellation revisions, custom models can
+     * inspect the superseded event and its committed plan through the ledger
+     * and prepare compensating postings; the original history remains intact.
+     * Custom family adapters use this same posting boundary.
+     * @tparam Model Implementation with a staged `Proposal` type.
+     */
+    template <typename Model>
+    concept InstrumentLifecycleModel =
+        requires {
+            typename Model::Proposal;
+        } &&
+        requires(const Model& model, Model& mutable_model,
+                 const InstrumentLifecycleEvent& event,
+                 const InstrumentTermsRevision& terms,
+                 const PortfolioLedger& ledger,
+                 const typename Model::Proposal& proposal) {
+            { model.prepare(event, terms, ledger) }
+                -> std::same_as<Result<typename Model::Proposal, LifecycleDiagnostic>>;
+            { proposal.postings() } -> std::same_as<const LifecyclePostingPlan&>;
+            { mutable_model.commit(std::declval<typename Model::Proposal&&>()) } noexcept
+                -> std::same_as<void>;
         };
 
     /// Computes the signed trade cash movement for one staged fill. The
