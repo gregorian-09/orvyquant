@@ -283,6 +283,12 @@ cc_test(
 )
 
 cc_test(
+    name = "instrument_lifecycle_edge_test",
+    srcs = ["orvyquant/engine/tests/instrument_lifecycle_edge_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "legacy_include_test",
     srcs = ["orvyquant/domain/tests/legacy_include_test.cpp"],
     deps = [":engine"],
