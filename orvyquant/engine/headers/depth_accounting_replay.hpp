@@ -35,7 +35,8 @@ namespace orvyquant {
 
     /// Failure while applying a depth frame, planning a sweep, or accounting for a fill.
     using DepthAccountingReplayError = std::variant<ReplayScheduleError, ApplyFillError,
-        ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic, DepthReplayDiagnostic, DepthSweepError,
+        ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic, LifecycleReplayError,
+        DepthReplayDiagnostic, DepthSweepError,
         DepthQuoteDiagnostic, DepthReplenishmentDiagnostic>;
 
     namespace detail {

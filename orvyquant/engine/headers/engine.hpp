@@ -10,6 +10,9 @@
 #include "orvyquant/domain/headers/market_data/quote_quality.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
+#include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
+#include "orvyquant/engine/headers/instrument_lifecycle_models.hpp"
+#include "orvyquant/engine/headers/instrument_lifecycle_replay.hpp"
 
 #include <chrono>
 #include <concepts>
@@ -230,6 +233,48 @@ namespace orvyquant {
             }, [](const ReplayEvent&) { return Outcome::success(); }, pending_capacity);
     }
 
+    /**
+     * @brief Replays lifecycle announcements and effective postings on the run scheduler.
+     * @param events Historical market and compact lifecycle events in availability order.
+     * @param event_store Run-owned store containing every referenced lifecycle payload.
+     * @param terms Point-in-time instrument terms catalog.
+     * @param model Selected built-in or user lifecycle model.
+     * @param ledger Portfolio ledger that commits lifecycle postings.
+     * @param orders Working-order registry for lifecycle cancellation effects.
+     * @param observe Called once when a source lifecycle announcement becomes visible.
+     * @param handle_event Called after lifecycle state is applied for this event, if applicable.
+     * @param pending_capacity Initial reservation for effective transitions and other follow-ups.
+     * @return Success or the first scheduler, event, terms, or accounting error.
+     *
+     * An early announcement is observed at its known time and schedules its
+     * effective transition. The transition commits before `handle_event` sees
+     * it. A late-known event applies at its knowledge time without rewriting
+     * earlier replay state. Other event processing remains caller-defined.
+     */
+    template <ReplayEventRange Events, InstrumentLifecycleModel Model,
+              typename Observer, typename Handler>
+        requires std::invocable<Observer&, const InstrumentLifecycleEvent&> &&
+                 std::invocable<Handler&, const ReplayEvent&, const ReplayContext&>
+    [[nodiscard]] Result<void, LifecycleReplayError> replay_with_instrument_lifecycle(
+        Events&& events, InstrumentLifecycleEventStore& event_store,
+        const InstrumentTermsCatalog& terms, Model& model, PortfolioLedger& ledger,
+        OrderSubmissions& orders, Observer&& observe, Handler&& handle_event,
+        const std::size_t pending_capacity = 0) {
+        using Outcome = Result<void, LifecycleReplayError>;
+        return detail::run_scheduled_replay<LifecycleReplayError>(std::forward<Events>(events),
+            [&](const ReplayEvent& event, const ReplayContext& context) -> Outcome {
+                if (const auto* lifecycle = std::get_if<LifecycleReplayEvent>(&event.payload())) {
+                    const auto applied = dispatch_instrument_lifecycle(*lifecycle, event_store,
+                        terms, model, ledger, orders, context, observe);
+                    if (!applied) {
+                        return Outcome::failure(std::move(applied).error());
+                    }
+                }
+                std::invoke(handle_event, event, context);
+                return Outcome::success();
+            }, [](const ReplayEvent&) { return Outcome::success(); }, pending_capacity);
+    }
+
     /// Engine failures while replaying with a selected execution policy.
     enum class ExecutionReplayFailure : std::uint8_t {
         InvalidFill,
@@ -244,7 +289,7 @@ namespace orvyquant {
 
     /// Failure while committing an execution and its cash and fee effects.
     using AccountingReplayError = std::variant<ReplayScheduleError, ApplyFillError,
-        ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic>;
+        ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic, LifecycleReplayError>;
 
     namespace detail {
         class ExecutionReplayState;
@@ -409,17 +454,23 @@ namespace orvyquant {
                     }, [] { return Outcome::success(); });
             }
 
-            template <typename Policy, typename Handler, CashPostingModel CashModel, FeeModel Model>
+            template <typename Policy, typename Handler, CashPostingModel CashModel,
+                      FeeModel Model, typename LifecycleHandler>
             [[nodiscard]] Result<void, AccountingReplayError> deliver_accounted(
                 const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
                 Handler& strategy, CashModel& cash_model, Model& fee_model,
-                const QuoteQualityPolicy& quality) {
+                const QuoteQualityPolicy& quality, LifecycleHandler& lifecycle_handler) {
                 return deliver_impl<AccountingReplayError>(event, policy, strategy, quality,
                     [this, &event, &replay, &cash_model, &fee_model](
                         const Fill& fill, const WorkingOrder& order, const ExecutionId execution) {
                         return apply_accounted(fill, order, execution, event.available_at(), replay,
                                                cash_model, fee_model);
-                    }, [this, &event] { return apply_fee_event(event); });
+                    }, [this, &event, &replay, &lifecycle_handler] {
+                        if (const auto fee = apply_fee_event(event); !fee) {
+                            return fee;
+                        }
+                        return std::invoke(lifecycle_handler, event, replay);
+                    });
             }
 
         private:
@@ -601,10 +652,15 @@ namespace orvyquant {
                         }
                     }
                     auto& [accepted_at, id] = *next;
+                    const auto order = orders_.find(id);
+                    if (!order || is_terminal(order->status())) {
+                        id = OrderId{};
+                        retire_filled = true;
+                        continue;
+                    }
                     if (last_execution_ == std::numeric_limits<std::uint64_t>::max()) {
                         return Outcome::failure(ExecutionReplayFailure::ExecutionIdsExhausted);
                     }
-                    const auto order = orders_.find(id);
                     const auto proposed_execution = last_execution_ + 1;
                     const auto fill = std::invoke(policy, event, *order, MarketTimestamp{accepted_at},
                         OrderAcceptanceCutoff{cutoff}, ExecutionId{proposed_execution});
@@ -848,8 +904,86 @@ namespace orvyquant {
         detail::ExecutionReplayState state{&ledger, policy};
         return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
+                const auto no_lifecycle = [](const ReplayEvent&, const ReplayContext&) {
+                    return Result<void, AccountingReplayError>::success();
+                };
                 return state.deliver_accounted(event, replay, policy, strategy, cash_model, fee_model,
-                                               quote_quality);
+                                               quote_quality, no_lifecycle);
+            }, [](const ReplayEvent& historical) {
+                using Outcome = Result<void, AccountingReplayError>;
+                if (std::holds_alternative<Fill>(historical.payload())) {
+                    return Outcome::failure(ExecutionReplayFailure::HistoricalFill);
+                }
+                return Outcome::success();
+            }, pending_capacity);
+    }
+
+    /**
+     * @brief Replays fills and lifecycle transitions through one scheduler and portfolio ledger.
+     * @param events Historical observations and lifecycle handles in availability order.
+     * @param policy Selected execution policy for the run.
+     * @param cash_model Computes exact cash movement for each fill.
+     * @param fee_model Prepares fill fees and commits them with trade accounting.
+     * @param lifecycle_model Prepares instrument lifecycle posting plans.
+     * @param event_store Run-owned payload store referenced by lifecycle replay events.
+     * @param terms Point-in-time instrument terms catalog.
+     * @param ledger Shared cash, position, trade, and lifecycle accounting state.
+     * @param orders Working-order registry, including lifecycle order cancellations.
+     * @param observe Called when a lifecycle source announcement becomes visible.
+     * @param strategy Called after fill accounting, fee events, and lifecycle transitions.
+     * @param pending_capacity Initial reservation for generated replay events.
+     * @param quote_quality Quote validation and stale-observation policy.
+     * @return Success or the first replay, execution, accounting, or lifecycle failure.
+     *
+     * Lifecycle transitions share the execution replay clock. Early
+     * announcements schedule their effective posting through that clock, and
+     * the posting commits before the strategy callback sees its replay event.
+     * A deliverable FX lifecycle event must reference a previously committed
+     * fill in the same run.
+     */
+    template <ReplayEventRange Events, typename Policy, typename CashModel,
+              typename FeeModelType, InstrumentLifecycleModel LifecycleModel,
+              typename Observer, typename Handler>
+        requires ReplayExecutionPolicy<Policy> &&
+                 CashPostingModel<std::remove_reference_t<CashModel>> &&
+                 FeeModel<std::remove_reference_t<FeeModelType>> &&
+                 std::invocable<Observer&, const InstrumentLifecycleEvent&> &&
+                 std::invocable<Handler&, const ReplayEvent&, const ExecutionReplayContext&>
+    [[nodiscard]] Result<void, AccountingReplayError>
+    replay_with_accounting_and_instrument_lifecycle(
+        Events&& events, Policy&& policy, CashModel&& cash_model,
+        FeeModelType&& fee_model, LifecycleModel& lifecycle_model,
+        InstrumentLifecycleEventStore& event_store, const InstrumentTermsCatalog& terms,
+        PortfolioLedger& ledger, OrderSubmissions& orders, Observer&& observe,
+        Handler&& strategy, const std::size_t pending_capacity = 0,
+        const QuoteQualityPolicy quote_quality = {}) {
+        if (quote_quality.maximum_quote_age && quote_quality.maximum_quote_age->count() < 0) {
+            return Result<void, AccountingReplayError>::failure(
+                ExecutionReplayFailure::InvalidQuoteQualityPolicy);
+        }
+        const detail::ReplayPolicyGuard policy_guard{policy};
+        if (!policy_guard.acquired()) {
+            return Result<void, AccountingReplayError>::failure(ExecutionReplayFailure::PolicyInUse);
+        }
+        detail::ExecutionReplayState state{&ledger, policy};
+        return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),
+            [&](const ReplayEvent& event, const ReplayContext& replay) {
+                const auto apply_lifecycle = [&](const ReplayEvent& delivered,
+                                                 const ReplayContext& context) {
+                    using Outcome = Result<void, AccountingReplayError>;
+                    const auto* lifecycle = std::get_if<LifecycleReplayEvent>(&delivered.payload());
+                    if (!lifecycle) {
+                        return Outcome::success();
+                    }
+                    const auto applied = dispatch_instrument_lifecycle(*lifecycle, event_store,
+                        terms, lifecycle_model, ledger, orders, context, observe);
+                    if (!applied) {
+                        return Outcome::failure(AccountingReplayError{std::move(applied).error()});
+                    }
+                    return Outcome::success();
+                };
+                return state.deliver_accounted(event, replay, policy, strategy, cash_model,
+                    fee_model, quote_quality, apply_lifecycle);
             }, [](const ReplayEvent& historical) {
                 using Outcome = Result<void, AccountingReplayError>;
                 if (std::holds_alternative<Fill>(historical.payload())) {
