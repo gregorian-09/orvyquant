@@ -64,6 +64,8 @@ namespace orvyquant {
             return decimal_places_;
         }
 
+        friend constexpr bool operator==(Money, Money) noexcept = default;
+
         /**
          * @brief Adds amounts at the same currency and scale.
          * @param other Amount from the same run's currency mapping.

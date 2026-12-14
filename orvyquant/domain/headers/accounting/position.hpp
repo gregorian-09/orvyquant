@@ -20,6 +20,7 @@ namespace orvyquant {
         InstrumentMismatch,  ///< The fill belongs to another instrument.
         InvalidOrderSide,    ///< The fill side is neither buy nor sell.
         QuantityOverflow,    ///< The resulting magnitude exceeds the unsigned 64-bit range.
+        InvalidAdjustmentSide, ///< A lifecycle adjustment must have a long or short direction.
     };
 
     /**
@@ -68,6 +69,24 @@ namespace orvyquant {
                     return apply_quantity(PositionSide::Short, fill.quantity());
             }
             return Outcome::failure(PositionError::InvalidOrderSide);
+        }
+
+        /**
+         * @brief Applies a signed lifecycle quantity change without constructing a market fill.
+         * @param direction Direction of the signed change: Long is positive, Short is negative.
+         *                   Flat and invalid enum values are rejected.
+         * @param quantity Nonnegative magnitude in the instrument's configured units.
+         * @return Success or an error that leaves the position unchanged.
+         *
+         * This is for splits, exercise, assignment, settlement, and delivery
+         * postings. The caller validates the quantity scale and business terms.
+         */
+        [[nodiscard]] constexpr Result<void, PositionError> apply_adjustment(
+            const PositionSide direction, const Quantity quantity) noexcept {
+            if (direction != PositionSide::Long && direction != PositionSide::Short) {
+                return Result<void, PositionError>::failure(PositionError::InvalidAdjustmentSide);
+            }
+            return apply_quantity(direction, quantity);
         }
 
     private:

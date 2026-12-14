@@ -5,12 +5,14 @@
 #include "orvyquant/domain/headers/accounting/cash_posting.hpp"
 #include "orvyquant/domain/headers/accounting/fee_posting.hpp"
 #include "orvyquant/domain/headers/accounting/money.hpp"
+#include "orvyquant/domain/headers/accounting/lifecycle_posting.hpp"
 #include "orvyquant/domain/headers/accounting/position.hpp"
 #include "orvyquant/domain/headers/common/currency_id.hpp"
 #include "orvyquant/domain/headers/common/result.hpp"
 #include "orvyquant/domain/headers/execution/execution_id.hpp"
 #include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
+#include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 
 #include <cstdint>
 #include <concepts>
@@ -42,10 +44,12 @@ namespace orvyquant {
         FeeOrderMismatch,      ///< A fee posting identifies a different order than the fill.
         FeePostingTimeMismatch, ///< The fee is not posted at its declared effective time.
         CashBalanceMissing,    ///< The ledger has no balance in the posting currency.
+        ConflictingLifecycleRevision, ///< A lifecycle identity was reused with different event or postings.
     };
 
     /// Reports the failing ledger, cash, or position check.
     using TradePostingError = std::variant<LedgerError, CashBalanceError, PositionError>;
+    using LifecycleTransactionError = std::variant<LifecyclePostingError, CashBalanceError, PositionError>;
 
     /**
      * @brief Owns cash by currency, net holdings by instrument, and posted trades for a portfolio.
@@ -74,6 +78,112 @@ namespace orvyquant {
 
         /// Returns a tracked position snapshot to the owner, or `std::nullopt` otherwise.
         [[nodiscard]] std::optional<Position> position(InstrumentId instrument_id) const noexcept;
+
+        /// Borrows a committed fill by execution ID, or returns empty outside the owner thread.
+        [[nodiscard]] const Fill* execution_fill(ExecutionId id) const & noexcept;
+        const Fill* execution_fill(ExecutionId) const && = delete;
+
+        /// Returns a copy of an unsettled receivable or payable, if one remains open.
+        [[nodiscard]] std::optional<LifecycleReceivableBalance> receivable(
+            const LifecycleEventKey& id) const;
+
+        /// Returns a copy of an unsettled delivery or currency obligation, if still open.
+        [[nodiscard]] std::optional<LifecycleDueObligation> obligation(
+            const LifecycleEventKey& id) const;
+
+        /// Borrows an applied lifecycle event for exact audit or correction preparation.
+        [[nodiscard]] const InstrumentLifecycleEvent* lifecycle_event(
+            const LifecycleEventKey& id) const & noexcept;
+        const InstrumentLifecycleEvent* lifecycle_event(LifecycleEventKey) const && = delete;
+
+        /// Borrows the immutable posting plan committed for a lifecycle revision.
+        [[nodiscard]] const LifecyclePostingPlan* lifecycle_plan(
+            const LifecycleEventKey& id) const & noexcept;
+        const LifecyclePostingPlan* lifecycle_plan(LifecycleEventKey) const && = delete;
+
+        /**
+         * @brief Atomically applies a prepared instrument lifecycle event.
+         * @param event Source-revision record that identifies the transaction.
+         * @param plan Side-effect-free position, cash, receivable, and obligation intents.
+         * @param applied_at Replay time at which the event became actionable.
+         * @return `Applied`, `AlreadyApplied` for an exact retry, or a typed validation error.
+         * @throws std::bad_alloc If staging or audit storage cannot be allocated.
+         *
+         * The ledger validates and stages every posting before changing state.
+         * A failure leaves cash, positions, due balances, and event history unchanged.
+         */
+        [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
+            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
+                                  const LifecyclePostingPlan& plan);
+
+        [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
+            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
+                                  const LifecyclePostingPlan& plan,
+                                  MarketTimestamp applied_at);
+
+        /**
+         * @brief Commits prepared model state inside the lifecycle transaction.
+         * @param event Source revision to apply.
+         * @param plan Side-effect-free ledger postings.
+         * @param applied_at Replay time at which the event became actionable.
+         * @param finalize No-throw callback that commits the model's staged state.
+         * @return `Applied`, `AlreadyApplied`, or the unchanged-state failure.
+         *
+         * `finalize` runs under the ledger mutation guard only after a newly
+         * applied event commits. Exact retries do not commit a second proposal.
+         */
+        template <typename Finalize>
+            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize>&>
+        [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
+            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
+                                  const LifecyclePostingPlan& plan, const MarketTimestamp applied_at,
+                                  Finalize&& finalize) {
+            using Callback = std::remove_cvref_t<Finalize>;
+            return apply_lifecycle_transaction(event, plan, applied_at, nullptr,
+                [](const void* context) noexcept {
+                    std::invoke(*static_cast<const Callback*>(context));
+                }, std::addressof(finalize));
+        }
+
+        /**
+         * @brief Applies lifecycle postings after validating affected asset quantity scales.
+         * @param event Lifecycle source revision being applied.
+         * @param plan Prepared atomic position, cash, receivable, and obligation changes.
+         * @param applied_at Replay time at which the event is actionable.
+         * @param terms Catalog used to validate asset legs against their destination instruments.
+         * @return Applied, AlreadyApplied, or an unchanged-state validation error.
+         */
+        [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
+            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
+                                  const LifecyclePostingPlan& plan, MarketTimestamp applied_at,
+                                  const InstrumentTermsCatalog& terms) {
+            return apply_lifecycle_transaction(event, plan, applied_at, &terms);
+        }
+
+        /**
+         * @brief Applies a lifecycle transaction with point-in-time asset quantity validation.
+         * @param event Lifecycle source revision being applied.
+         * @param plan Prepared atomic posting plan.
+         * @param applied_at Replay time at which the event is actionable.
+         * @param terms Catalog used to validate every asset leg's quantity scale.
+         * @param finalize No-throw callback committed with the ledger mutation.
+         * @return Applied, AlreadyApplied, or a validation error with no state change.
+         *
+         * Asset obligations must use the quantity decimal scale of the affected
+         * instrument's terms visible at this event's effective time.
+         */
+        template <typename Finalize>
+            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize>&>
+        [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
+            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
+                                  const LifecyclePostingPlan& plan, const MarketTimestamp applied_at,
+                                  const InstrumentTermsCatalog& terms, Finalize&& finalize) {
+            using Callback = std::remove_cvref_t<Finalize>;
+            return apply_lifecycle_transaction(event, plan, applied_at, &terms,
+                [](const void* context) noexcept {
+                    std::invoke(*static_cast<const Callback*>(context));
+                }, std::addressof(finalize));
+        }
 
         /**
          * @brief Posts one fee or rebate against its currency balance.
@@ -161,15 +271,31 @@ namespace orvyquant {
             std::vector<FeePosting> fees;
         };
 
+        struct PostedLifecycleEvent {
+            InstrumentLifecycleEvent event;
+            LifecyclePostingPlan plan;
+        };
+
         [[nodiscard]] Result<TradePostingStatus, TradePostingError> apply_trade_transaction(
             const Fill& fill, const CashPosting& posting, std::vector<FeePosting> fees,
             bool require_execution_time,
             void (*finalize)(const void*) noexcept = nullptr, const void* finalize_context = nullptr);
 
+        [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
+            apply_lifecycle_transaction(const InstrumentLifecycleEvent& event,
+                const LifecyclePostingPlan& plan, MarketTimestamp applied_at,
+                const InstrumentTermsCatalog* terms,
+                void (*finalize)(const void*) noexcept = nullptr,
+                const void* finalize_context = nullptr);
+
         const std::thread::id owner_{std::this_thread::get_id()};
         std::map<CurrencyId, CashBalance> cash_;
         std::map<InstrumentId, Position> positions_;
         std::map<ExecutionId, PostedTrade> trades_;
+        std::map<LifecycleEventKey, LifecycleReceivableBalance> receivables_;
+        std::map<LifecycleEventKey, LifecycleDueObligation> obligations_;
+        std::map<LifecycleEventKey, PostedLifecycleEvent> lifecycle_history_;
+        std::map<ExecutionId, LifecycleEventKey> fx_spot_execution_history_;
         bool mutation_active_{false};
     };
 
