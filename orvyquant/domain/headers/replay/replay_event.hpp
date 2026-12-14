@@ -8,6 +8,7 @@
 #include "orvyquant/domain/headers/market_data/bar_open_event.hpp"
 #include "orvyquant/domain/headers/market_data/depth_frame.hpp"
 #include "orvyquant/domain/headers/market_data/events.hpp"
+#include "orvyquant/domain/headers/instruments/instrument_lifecycle.hpp"
 #include "orvyquant/domain/headers/orders/order_update.hpp"
 
 #include <optional>
@@ -18,7 +19,8 @@ namespace orvyquant {
 
     /// Payloads delivered by market, execution, and accounting replay.
     using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate,
-                                       BarOpenEvent, FeePosting, QuoteEvent, TradePrintEvent, DepthFrame>;
+                                       BarOpenEvent, FeePosting, QuoteEvent, TradePrintEvent,
+                                       DepthFrame, LifecycleReplayEvent>;
 
     /**
      * @brief Owns an event payload and its simulated availability time.
@@ -102,6 +104,10 @@ namespace orvyquant {
 
         static constexpr MarketTimestamp earliest_delivery(const FeePosting& event) noexcept {
             return event.posting_time;
+        }
+
+        static constexpr MarketTimestamp earliest_delivery(const LifecycleReplayEvent& event) noexcept {
+            return event.available_at;
         }
 
         ReplayPayload payload_;
