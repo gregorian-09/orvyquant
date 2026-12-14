@@ -27,7 +27,7 @@ namespace orvyquant {
     /// Prepared accounting and order-state effects for one lifecycle revision.
     class InstrumentLifecycleProposal {
     public:
-        InstrumentLifecycleProposal(LifecyclePostingPlan postings,
+        explicit InstrumentLifecycleProposal(LifecyclePostingPlan postings,
                                     const std::optional<InstrumentId> cancel_orders = std::nullopt)
             : postings_{std::move(postings)}, cancel_orders_{cancel_orders} {}
 

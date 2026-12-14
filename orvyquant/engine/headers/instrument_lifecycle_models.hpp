@@ -1,6 +1,0 @@
-#ifndef ORVYQUANT_ENGINE_INSTRUMENT_LIFECYCLE_MODELS_HPP
-#define ORVYQUANT_ENGINE_INSTRUMENT_LIFECYCLE_MODELS_HPP
-
-#include "orvyquant/engine/headers/lifecycle_models/built_in_instrument_lifecycle_model.hpp"
-
-#endif

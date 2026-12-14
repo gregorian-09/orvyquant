@@ -111,7 +111,6 @@ cc_library(
             "orvyquant/engine/headers/depth_accounting_replay.hpp",
             "orvyquant/engine/headers/engine.hpp",
             "orvyquant/engine/headers/instrument_lifecycle_model.hpp",
-            "orvyquant/engine/headers/instrument_lifecycle_models.hpp",
             "orvyquant/engine/headers/instrument_lifecycle_replay.hpp",
             "orvyquant/engine/headers/lifecycle_models/built_in_instrument_lifecycle_model.hpp",
             "orvyquant/engine/headers/lifecycle_models/futures_lifecycle_model.hpp",
