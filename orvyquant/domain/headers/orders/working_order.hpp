@@ -21,6 +21,7 @@ namespace orvyquant {
         UnknownOrder,         ///< No accepted order has the supplied ID.
         ConflictingExecution, ///< A recorded execution ID was reused with different details.
         AdmissionInProgress, ///< Order state may not change during admission or a staged fill.
+        InstrumentClosed, ///< The instrument cutoff makes this execution ineligible.
     };
 
     /**
@@ -58,6 +59,11 @@ namespace orvyquant {
         /// Returns the current lifecycle status.
         [[nodiscard]] constexpr OrderStatus status() const noexcept {
             return status_;
+        }
+
+        /// Returns the generic cause of cancellation or expiry, if terminal for that reason.
+        [[nodiscard]] constexpr OrderClosureReason closure_reason() const noexcept {
+            return closure_reason_;
         }
 
         /// Returns the cumulative executed quantity, including after closure.
@@ -104,24 +110,26 @@ namespace orvyquant {
         }
 
         /// Closes the open quantity on effective cancellation. Returns false if already closed.
-        [[nodiscard]] constexpr bool cancel() noexcept {
-            return close(OrderStatus::Canceled);
+        [[nodiscard]] constexpr bool cancel(
+            const OrderClosureReason reason = OrderClosureReason::UserRequest) noexcept {
+            return close(OrderStatus::Canceled, reason);
         }
 
         /// Closes the open quantity on effective expiry. Returns false if already closed.
         [[nodiscard]] constexpr bool expire() noexcept {
-            return close(OrderStatus::Expired);
+            return close(OrderStatus::Expired, OrderClosureReason::TimeInForce);
         }
 
     private:
         constexpr WorkingOrder(const OrderId id, const OrderRequest& request) noexcept
             : request_{request}, id_{id} {}
 
-        constexpr bool close(const OrderStatus status) noexcept {
+        constexpr bool close(const OrderStatus status, const OrderClosureReason reason) noexcept {
             if (is_terminal(status_)) {
                 return false;
             }
             status_ = status;
+            closure_reason_ = reason;
             return true;
         }
 
@@ -129,6 +137,7 @@ namespace orvyquant {
         OrderId id_;
         Quantity filled_quantity_{};
         OrderStatus status_{OrderStatus::Working};
+        OrderClosureReason closure_reason_{OrderClosureReason::None};
     };
 
     static_assert(sizeof(WorkingOrder) <= 56);

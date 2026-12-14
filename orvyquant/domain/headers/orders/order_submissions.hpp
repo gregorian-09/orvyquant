@@ -115,6 +115,70 @@ namespace orvyquant {
             std::optional<WorkingOrder> after_;
         };
 
+        /**
+         * @brief Stages instrument lifecycle cancellations and rolls back unless committed.
+         *
+         * While active, order mutations are rejected. Its snapshots are
+         * committed without allocation after the associated lifecycle ledger
+         * transaction succeeds.
+         */
+        class PreparedInstrumentCancellation {
+        public:
+            PreparedInstrumentCancellation(const PreparedInstrumentCancellation&) = delete;
+            PreparedInstrumentCancellation& operator=(const PreparedInstrumentCancellation&) = delete;
+
+            PreparedInstrumentCancellation(PreparedInstrumentCancellation&& other) noexcept
+                : owner_{std::exchange(other.owner_, nullptr)}, updates_{std::move(other.updates_)},
+                  staged_cutoff_{std::move(other.staged_cutoff_)} {}
+
+            PreparedInstrumentCancellation& operator=(PreparedInstrumentCancellation&&) = delete;
+
+            ~PreparedInstrumentCancellation() { rollback(); }
+
+            [[nodiscard]] std::size_t size() const noexcept { return updates_.size(); }
+
+            /// Commits every staged cancellation without allocation or failure.
+            void commit() noexcept {
+                if (!owner_) {
+                    return;
+                }
+                for (const auto& [index, order] : updates_) {
+                    owner_->orders_[index] = order;
+                }
+                if (!staged_cutoff_.empty()) {
+                    auto node = staged_cutoff_.extract(staged_cutoff_.begin());
+                    const auto existing = owner_->instrument_cutoffs_.find(node.key());
+                    if (existing == owner_->instrument_cutoffs_.end()) {
+                        owner_->instrument_cutoffs_.insert(std::move(node));
+                    } else if (node.mapped() < existing->second) {
+                        existing->second = node.mapped();
+                    }
+                }
+                owner_->fill_active_ = false;
+                owner_ = nullptr;
+            }
+
+        private:
+            friend class OrderSubmissions;
+
+            PreparedInstrumentCancellation(OrderSubmissions* owner,
+                std::vector<std::pair<std::size_t, WorkingOrder>> updates,
+                std::map<InstrumentId, MarketTimestamp> staged_cutoff) noexcept
+                : owner_{owner}, updates_{std::move(updates)},
+                  staged_cutoff_{std::move(staged_cutoff)} {}
+
+            void rollback() noexcept {
+                if (owner_) {
+                    owner_->fill_active_ = false;
+                    owner_ = nullptr;
+                }
+            }
+
+            OrderSubmissions* owner_{};
+            std::vector<std::pair<std::size_t, WorkingOrder>> updates_;
+            std::map<InstrumentId, MarketTimestamp> staged_cutoff_;
+        };
+
         OrderSubmissions() = default;
         OrderSubmissions(const OrderSubmissions&) = delete;
         OrderSubmissions& operator=(const OrderSubmissions&) = delete;
@@ -125,6 +189,9 @@ namespace orvyquant {
          * @param id The caller-assigned key for this submission and its retries.
          * @param request Instructions to submit.
          * @param check Read-only admission check. True accepts, false rejects.
+         * @param accepted_at Optional simulated acceptance time; instrument cutoffs reject
+         *                    requests at or after their effective time. Omitting the time
+         *                    conservatively rejects new requests after a cutoff.
          * @return A receipt or a submission error. A matching retry reuses the
          *         original decision and order ID and sets `is_new` to false.
          * @throws Any exception from the admission check or registry storage.
@@ -140,7 +207,8 @@ namespace orvyquant {
                 { std::invoke(check, request) } -> std::same_as<bool>;
             }
         [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> submit(
-            const OrderSubmissionId id, const OrderRequest& request, Check&& check) {
+            const OrderSubmissionId id, const OrderRequest& request, Check&& check,
+            const std::optional<MarketTimestamp> accepted_at = std::nullopt) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
             if (fill_active_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
@@ -164,7 +232,10 @@ namespace orvyquant {
             auto& submission = entry->second;
             active_key_ = id;
             try {
-                if (std::invoke(check, std::as_const(submission.request))) {
+                const auto cutoff = instrument_cutoffs_.find(submission.request.instrument_id());
+                const bool before_cutoff = cutoff == instrument_cutoffs_.end() ||
+                    (accepted_at && *accepted_at < cutoff->second);
+                if (before_cutoff && std::invoke(check, std::as_const(submission.request))) {
                     if (std::cmp_greater_equal(orders_.size(), std::numeric_limits<std::uint64_t>::max())) {
                         active_key_.reset();
                         submissions_.erase(entry);
@@ -207,6 +278,53 @@ namespace orvyquant {
          * no state. While a new transaction is active, mutations are rejected.
          */
         [[nodiscard]] Result<PreparedFill, ApplyFillError> prepare_fill(const Fill& fill);
+
+        /**
+         * @brief Stages cancellation of all open orders in an instrument.
+         * @param instrument_id Instrument affected by the lifecycle event.
+         * @param cutoff Optional effective time that permanently closes the instrument to orders.
+         * @param reason Auditable closure reason recorded on canceled orders.
+         * @return A transaction that can commit or roll back the order updates.
+         * @throws std::bad_alloc If snapshots cannot be staged.
+         */
+        [[nodiscard]] Result<PreparedInstrumentCancellation, ApplyFillError>
+            prepare_cancel_instrument(const InstrumentId instrument_id,
+                const std::optional<MarketTimestamp> cutoff = std::nullopt,
+                const OrderClosureReason reason = OrderClosureReason::CorporateAction) {
+            using Outcome = Result<PreparedInstrumentCancellation, ApplyFillError>;
+            if (fill_active_) {
+                return Outcome::failure(ApplyFillError::AdmissionInProgress);
+            }
+            fill_active_ = true;
+            try {
+                std::size_t count = 0;
+                for (const auto& order : orders_) {
+                    if (order.request().instrument_id() == instrument_id && !is_terminal(order.status())) {
+                        ++count;
+                    }
+                }
+                std::vector<std::pair<std::size_t, WorkingOrder>> updates;
+                updates.reserve(count);
+                std::map<InstrumentId, MarketTimestamp> staged_cutoff;
+                if (cutoff) {
+                    staged_cutoff.emplace(instrument_id, *cutoff);
+                }
+                for (std::size_t index = 0; index < orders_.size(); ++index) {
+                    if (orders_[index].request().instrument_id() != instrument_id ||
+                        is_terminal(orders_[index].status())) {
+                        continue;
+                    }
+                    auto canceled = orders_[index];
+                    (void)canceled.cancel(reason);
+                    updates.emplace_back(index, canceled);
+                }
+                return Outcome::success(PreparedInstrumentCancellation{
+                    this, std::move(updates), std::move(staged_cutoff)});
+            } catch (...) {
+                fill_active_ = false;
+                throw;
+            }
+        }
 
         /**
          * @brief Reports the current outcome for a submission.
@@ -268,6 +386,7 @@ namespace orvyquant {
         }
 
         std::map<OrderSubmissionId, Submission> submissions_;
+        std::map<InstrumentId, MarketTimestamp> instrument_cutoffs_;
         std::vector<WorkingOrder> orders_;
         std::unordered_map<ExecutionId, Fill> executions_;
         std::optional<OrderSubmissionId> active_key_;

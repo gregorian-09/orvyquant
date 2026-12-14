@@ -54,6 +54,10 @@ namespace orvyquant {
         }
 
         const auto before = orders_[*index];
+        const auto cutoff = instrument_cutoffs_.find(before.request().instrument_id());
+        if (cutoff != instrument_cutoffs_.end() && fill.executed_at() >= cutoff->second) {
+            return Outcome::failure(ApplyFillError::InstrumentClosed);
+        }
         auto updated = before;
         const auto applied = updated.apply_fill(fill);
         if (!applied) {

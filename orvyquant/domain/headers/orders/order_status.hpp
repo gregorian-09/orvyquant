@@ -17,6 +17,11 @@ namespace orvyquant {
         Expired,            ///< The order's validity ended with quantity remaining.
     };
 
+    /// Generic reason recorded when an accepted order becomes terminal without filling.
+    enum class OrderClosureReason : std::uint8_t {
+        None, UserRequest, CorporateAction, TimeInForce, RiskPolicy, VenuePolicy, InstrumentLifecycle
+    };
+
     /// Returns whether the lifecycle has ended for this order.
     [[nodiscard]] constexpr bool is_terminal(const OrderStatus status) noexcept {
         switch (status) {
@@ -34,7 +39,9 @@ namespace orvyquant {
     }
 
     static_assert(sizeof(OrderStatus) == 1);
+    static_assert(sizeof(OrderClosureReason) == 1);
     static_assert(std::is_trivially_copyable_v<OrderStatus>);
+    static_assert(std::is_trivially_copyable_v<OrderClosureReason>);
 
 }  // namespace orvyquant
 

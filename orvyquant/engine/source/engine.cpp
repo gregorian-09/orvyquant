@@ -76,14 +76,14 @@ namespace orvyquant {
             const auto admit = [](const OrderRequest&) { return true; };
 
             if (!queue_working_orders_) {
-                return orders_.submit(key, request, admit);
+                return orders_.submit(key, request, admit, now);
             }
 
             // Allocate tracking storage before accepting the order in the registry.
             auto& pending = pending_[request.instrument_id()];
             pending.push_back({.accepted_at = now, .id = OrderId{}});
             try {
-                const auto receipt = orders_.submit(key, request, admit);
+                const auto receipt = orders_.submit(key, request, admit, now);
                 if (receipt && receipt.value().is_new && receipt.value().order_id) {
                     pending.back().id = *receipt.value().order_id;
                 } else {

@@ -34,7 +34,8 @@ namespace orvyquant {
             const OrderSubmissionId submission_id, const WorkingOrder& order,
             const MarketTimestamp effective_at) noexcept {
             return OrderUpdate{submission_id, order.id(), effective_at, order.filled_quantity(),
-                               order.open_quantity(), order.request().instrument_id(), order.status()};
+                               order.open_quantity(), order.request().instrument_id(), order.status(),
+                               order.closure_reason()};
         }
 
         /**
@@ -48,7 +49,7 @@ namespace orvyquant {
             const OrderSubmissionId submission_id, const InstrumentId instrument_id,
             const MarketTimestamp effective_at) noexcept {
             return OrderUpdate{submission_id, std::nullopt, effective_at, Quantity{}, Quantity{},
-                               instrument_id, OrderStatus::Rejected};
+                               instrument_id, OrderStatus::Rejected, OrderClosureReason::None};
         }
 
         /// Returns the submitter's key for this order request.
@@ -71,6 +72,11 @@ namespace orvyquant {
             return status_;
         }
 
+        /// Returns the generic closure reason, or `None` for a live or rejected order.
+        [[nodiscard]] constexpr OrderClosureReason closure_reason() const noexcept {
+            return closure_reason_;
+        }
+
         /// Returns the effective simulated time, independently of delivery time.
         [[nodiscard]] constexpr MarketTimestamp effective_at() const noexcept {
             return effective_at_;
@@ -90,10 +96,10 @@ namespace orvyquant {
         constexpr OrderUpdate(const OrderSubmissionId submission_id, const std::optional<OrderId> order_id,
                               const MarketTimestamp effective_at, const Quantity filled_quantity,
                               const Quantity open_quantity, const InstrumentId instrument_id,
-                              const OrderStatus status) noexcept
+                              const OrderStatus status, const OrderClosureReason closure_reason) noexcept
             : submission_id_{submission_id}, order_id_{order_id}, effective_at_{effective_at},
               filled_quantity_{filled_quantity}, open_quantity_{open_quantity},
-              instrument_id_{instrument_id}, status_{status} {}
+              instrument_id_{instrument_id}, status_{status}, closure_reason_{closure_reason} {}
 
         OrderSubmissionId submission_id_;
         std::optional<OrderId> order_id_;
@@ -102,6 +108,7 @@ namespace orvyquant {
         Quantity open_quantity_;
         InstrumentId instrument_id_;
         OrderStatus status_;
+        OrderClosureReason closure_reason_;
     };
 
     static_assert(sizeof(OrderUpdate) <= 64);
