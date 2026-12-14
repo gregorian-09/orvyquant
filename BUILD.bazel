@@ -171,6 +171,12 @@ cc_test(
 )
 
 cc_test(
+    name = "checked_arithmetic_test",
+    srcs = ["orvyquant/domain/tests/common/checked_arithmetic_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "depth_book_test",
     srcs = [
         "orvyquant/domain/tests/market_data/depth_book_test.cpp",
@@ -261,6 +267,18 @@ cc_test(
 cc_test(
     name = "instrument_test",
     srcs = ["orvyquant/domain/tests/instruments/instrument_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "instrument_terms_test",
+    srcs = ["orvyquant/domain/tests/instruments/instrument_terms_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "instrument_lifecycle_scenario_test",
+    srcs = ["orvyquant/engine/tests/instrument_lifecycle_scenario_test.cpp"],
     deps = [":engine"],
 )
 
