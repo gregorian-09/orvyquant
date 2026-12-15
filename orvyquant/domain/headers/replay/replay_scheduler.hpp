@@ -4,6 +4,7 @@
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/common/result.hpp"
 #include "orvyquant/domain/headers/replay/replay_event.hpp"
+#include "orvyquant/domain/headers/replay/replay_feed.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -12,10 +13,17 @@
 
 namespace orvyquant {
 
+    /// An event popped from the scheduler with its historical source, if any.
+    struct ScheduledReplayEvent {
+        ReplayEvent event;
+        std::optional<ReplayFeedPosition> source;
+    };
+
     /// Why a replay event was rejected by the scheduler.
     enum class ReplayScheduleError : std::uint8_t {
         BeforeCurrentTime,  ///< The event would precede the last delivered event.
         MutationInProgress, ///< A scheduler mutation is already active on the run thread.
+        FeedMergeFailed,    ///< An input feed merge stopped; inspect its merge diagnostic.
     };
 
     /**
@@ -60,6 +68,17 @@ namespace orvyquant {
          */
         [[nodiscard]] Result<void, ReplayScheduleError> schedule(const ReplayEvent& event);
 
+        /**
+         * @brief Copies a historical feed event with its source row metadata.
+         * @param event Validated historical event to enqueue.
+         * @param source Feed ID and zero-based row position assigned by the run.
+         * @return Success, or the same time and reentrancy errors as `schedule(event)`.
+         * @throws std::bad_alloc If pending storage cannot be allocated.
+         * @throws std::length_error If pending storage cannot grow beyond its limit.
+         */
+        [[nodiscard]] Result<void, ReplayScheduleError> schedule(
+            const ReplayEvent& event, ReplayFeedPosition source);
+
         /// Returns the next availability time, or `std::nullopt` if empty or mutating.
         [[nodiscard]] std::optional<MarketTimestamp> next_available_at() const noexcept {
             if (mutation_active_ || pending_.empty()) {
@@ -76,21 +95,30 @@ namespace orvyquant {
          */
         [[nodiscard]] std::optional<ReplayEvent> pop_next() noexcept;
 
+        /// Pops the next event and returns its historical source metadata, if present.
+        [[nodiscard]] std::optional<ScheduledReplayEvent> pop_next_with_source() noexcept;
+
         /// Returns the last popped event's availability, or `std::nullopt` before the first pop.
         [[nodiscard]] std::optional<MarketTimestamp> now() const noexcept {
             return now_;
         }
 
     private:
+        [[nodiscard]] Result<void, ReplayScheduleError> schedule_impl(
+            const ReplayEvent& event, std::optional<ReplayFeedPosition> source);
+
         struct PendingEvent {
             ReplayEvent event;
+            std::optional<ReplayFeedPosition> source;
             std::uint64_t sequence{};
         };
 
         struct Later {
             bool operator()(const PendingEvent& left, const PendingEvent& right) const noexcept {
-                const auto& [left_event, left_sequence] = left;
-                const auto& [right_event, right_sequence] = right;
+                const auto& [left_event, left_source, left_sequence] = left;
+                const auto& [right_event, right_source, right_sequence] = right;
+                static_cast<void>(left_source);
+                static_cast<void>(right_source);
                 if (left_event.available_at() == right_event.available_at()) {
                     return left_sequence > right_sequence;
                 }

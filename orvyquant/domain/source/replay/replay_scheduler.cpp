@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace orvyquant {
 
@@ -44,6 +45,16 @@ namespace orvyquant {
     }
 
     Result<void, ReplayScheduleError> ReplayScheduler::schedule(const ReplayEvent& event) {
+        return schedule_impl(event, std::nullopt);
+    }
+
+    Result<void, ReplayScheduleError> ReplayScheduler::schedule(
+        const ReplayEvent& event, const ReplayFeedPosition source) {
+        return schedule_impl(event, source);
+    }
+
+    Result<void, ReplayScheduleError> ReplayScheduler::schedule_impl(
+        const ReplayEvent& event, const std::optional<ReplayFeedPosition> source) {
         static_assert(std::is_nothrow_copy_constructible_v<ReplayEvent>);
         static_assert(std::is_nothrow_move_assignable_v<PendingEvent>);
         static_assert(std::is_nothrow_move_constructible_v<PendingEvent>);
@@ -56,7 +67,7 @@ namespace orvyquant {
             return Outcome::failure(ReplayScheduleError::BeforeCurrentTime);
         }
         const MutationGuard guard{mutation_active_};
-        pending_.emplace_back(event, next_sequence_);
+        pending_.emplace_back(event, source, next_sequence_);
         std::ranges::push_heap(pending_, Later{});
         if (next_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
             compact_sequences();
@@ -67,18 +78,28 @@ namespace orvyquant {
     }
 
     std::optional<ReplayEvent> ReplayScheduler::pop_next() noexcept {
+        auto scheduled = pop_next_with_source();
+        if (!scheduled) {
+            return std::nullopt;
+        }
+        return std::move(scheduled->event);
+    }
+
+    std::optional<ScheduledReplayEvent> ReplayScheduler::pop_next_with_source() noexcept {
         if (mutation_active_ || pending_.empty()) {
             return std::nullopt;
         }
         const MutationGuard guard{mutation_active_};
         std::ranges::pop_heap(pending_, Later{});
-        const auto event = pending_.back().event;
+        const auto& [event, source, sequence] = pending_.back();
+        static_cast<void>(sequence);
+        const ScheduledReplayEvent scheduled{event, source};
         pending_.pop_back();
         if (pending_.empty()) {
             next_sequence_ = 0;
         }
-        now_ = event.available_at();
-        return event;
+        now_ = scheduled.event.available_at();
+        return scheduled;
     }
 
     void ReplayScheduler::compact_sequences() noexcept {

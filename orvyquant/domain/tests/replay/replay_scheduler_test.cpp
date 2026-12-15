@@ -24,6 +24,8 @@ namespace {
     using orvyquant::Price;
     using orvyquant::Quantity;
     using orvyquant::ReplayEvent;
+    using orvyquant::ReplayFeedId;
+    using orvyquant::ReplayFeedPosition;
     using orvyquant::ReplayScheduleError;
     using orvyquant::ReplayScheduler;
     using orvyquant::WorkingOrder;
@@ -111,6 +113,30 @@ namespace {
                pops_observation(scheduler, first, 1) &&
                pops_observation(scheduler, last, 2) &&
                !scheduler.pop_next() && scheduler.now() == last;
+    }
+
+    /**
+     * @brief A scheduled historical event retains its originating feed and row.
+     */
+    bool preserves_historical_source_when_popping() {
+        ReplayScheduler scheduler;
+        const auto event = observation(opened, opened, 100);
+        constexpr ReplayFeedPosition source{ReplayFeedId{3}, 17};
+        if (!scheduler.schedule(event, source)) {
+            return false;
+        }
+        const auto scheduled = scheduler.pop_next_with_source();
+        const auto* market = scheduled ? std::get_if<MarketEvent>(&scheduled->event.payload()) : nullptr;
+        if (!scheduled || !market || market->price.scaled_units() != 100 ||
+            scheduled->event.available_at() != event.available_at() || scheduled->source != source ||
+            scheduler.now() != opened) {
+            return false;
+        }
+        if (!scheduler.schedule(observation(opened + 1ms, opened + 1ms, 101))) {
+            return false;
+        }
+        const auto ordinary = scheduler.pop_next_with_source();
+        return ordinary && !ordinary->source;
     }
 
     bool failed_enqueue_preserves_the_queue_and_clock() {
@@ -245,7 +271,8 @@ namespace {
 int main() {
     if (!delivers_by_availability_across_payload_types() ||
         !retains_fifo_for_ties_and_rejects_past_events() ||
-        !compares_clock_limits_without_arithmetic()) {
+        !compares_clock_limits_without_arithmetic() ||
+        !preserves_historical_source_when_popping()) {
         std::fputs("Replay scheduling broke delivery order or clock semantics\n", stderr);
         return 1;
     }
