@@ -9,12 +9,14 @@
 #include "orvyquant/domain/headers/market_data/depth_frame.hpp"
 #include "orvyquant/domain/headers/market_data/quote_quality.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
+#include "orvyquant/domain/headers/replay/replay_feed_merge.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
 #include "orvyquant/engine/headers/lifecycle_models/built_in_instrument_lifecycle_model.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_replay.hpp"
 
 #include <chrono>
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -45,9 +47,14 @@ namespace orvyquant {
     class ReplayContext {
     public:
         /// Borrows the scheduler for the lifetime of this context.
-        explicit ReplayContext(ReplayScheduler& scheduler) noexcept : scheduler_{scheduler} {}
+        explicit ReplayContext(ReplayScheduler& scheduler,
+                               const ReplayDispatchMetadata& metadata = {}) noexcept
+            : metadata_{metadata}, scheduler_{scheduler} {}
         ReplayContext(const ReplayContext&) = delete;
         ReplayContext& operator=(const ReplayContext&) = delete;
+
+        /// Returns the source row and run-local processing sequence for this callback.
+        [[nodiscard]] const ReplayDispatchMetadata& metadata() const noexcept { return metadata_; }
 
         /**
          * @brief Schedules a follow-up at its availability time.
@@ -63,6 +70,7 @@ namespace orvyquant {
         }
 
     private:
+        ReplayDispatchMetadata metadata_;
         ReplayScheduler& scheduler_;
     };
 
@@ -78,12 +86,50 @@ namespace orvyquant {
                 return Outcome::failure(Error{reserved.error()});
             }
 
-            const ReplayContext context{scheduler};
+            static constexpr std::array single_feed_order{ReplayFeedId{0}};
+            const std::span<const ReplayFeedId> feed_order = [&] {
+                if constexpr (ReplayFeedMergeRange<std::remove_reference_t<Events>>) {
+                    return events.declared_feed_order();
+                } else {
+                    return std::span<const ReplayFeedId>{single_feed_order};
+                }
+            }();
+            std::uint64_t next_processing_sequence = 0;
+            bool processing_sequence_exhausted = false;
+
+            const auto feed_error = [](const ReplayFeedMergeDiagnostic& diagnostic) -> Outcome {
+                if constexpr (std::constructible_from<Error, ReplayFeedMergeDiagnostic>) {
+                    return Outcome::failure(Error{diagnostic});
+                } else {
+                    return Outcome::failure(Error{ReplayScheduleError::FeedMergeFailed});
+                }
+            };
+
+            const auto deliver = [&](const ScheduledReplayEvent& scheduled) -> Outcome {
+                if (processing_sequence_exhausted) {
+                    return feed_error(ReplayFeedMergeDiagnostic{
+                        ReplayFeedMergeIssue::ProcessingSequenceExhausted,
+                        scheduled.event.available_at(), scheduled.source, 0});
+                }
+                const auto sequence = next_processing_sequence;
+                if (next_processing_sequence == std::numeric_limits<std::uint64_t>::max()) {
+                    processing_sequence_exhausted = true;
+                } else {
+                    ++next_processing_sequence;
+                }
+                const ReplayDispatchMetadata metadata{feed_order, scheduled.source, sequence};
+                const ReplayContext context{scheduler, metadata};
+                return std::invoke(handle_event, scheduled.event, context);
+            };
+
             const auto deliver_through = [&](const MarketTimestamp limit) -> Outcome {
                 auto next_time = scheduler.next_available_at();
                 while (next_time && *next_time <= limit) {
-                    const auto next = scheduler.pop_next();
-                    if (const auto delivered = std::invoke(handle_event, *next, context); !delivered) {
+                    const auto next = scheduler.pop_next_with_source();
+                    if (!next) {
+                        break;
+                    }
+                    if (const auto delivered = deliver(*next); !delivered) {
                         return delivered;
                     }
                     next_time = scheduler.next_available_at();
@@ -93,6 +139,8 @@ namespace orvyquant {
 
             auto row = std::ranges::begin(events);
             const auto end = std::ranges::end(events);
+            std::uint64_t historical_row = 0;
+            bool historical_row_exhausted = false;
             for (; row != end; ++row) {
                 // A temporary feed proxy may own the event it exposes.
                 auto&& entry = *row;
@@ -107,16 +155,40 @@ namespace orvyquant {
                 if (const auto delivered = deliver_through(historical_time); !delivered) {
                     return delivered;
                 }
-                if (const auto queued = scheduler.schedule(historical); !queued) {
+                ReplayFeedPosition source{ReplayFeedId{0}, historical_row};
+                if constexpr (requires {
+                                  { entry.source_position() } -> std::same_as<ReplayFeedPosition>;
+                              }) {
+                    source = entry.source_position();
+                } else if (historical_row_exhausted) {
+                    return feed_error(ReplayFeedMergeDiagnostic{
+                        ReplayFeedMergeIssue::RowSequenceExhausted, historical_time, source, 0});
+                }
+                if (const auto queued = scheduler.schedule(historical, source); !queued) {
                     return Outcome::failure(Error{queued.error()});
                 }
                 if (const auto delivered = deliver_through(historical_time); !delivered) {
                     return delivered;
                 }
+                if constexpr (!requires {
+                                  { entry.source_position() } -> std::same_as<ReplayFeedPosition>;
+                              }) {
+                    if (historical_row == std::numeric_limits<std::uint64_t>::max()) {
+                        historical_row_exhausted = true;
+                    } else {
+                        ++historical_row;
+                    }
+                }
             }
 
-            while (const auto next = scheduler.pop_next()) {
-                if (const auto delivered = std::invoke(handle_event, *next, context); !delivered) {
+            if constexpr (ReplayFeedMergeRange<std::remove_reference_t<Events>>) {
+                if (const auto& error = events.merge_error(); error) {
+                    return feed_error(*error);
+                }
+            }
+
+            while (const auto next = scheduler.pop_next_with_source()) {
+                if (const auto delivered = deliver(*next); !delivered) {
                     return delivered;
                 }
             }
@@ -126,17 +198,19 @@ namespace orvyquant {
     }  // namespace detail
 
     /**
-     * @brief Delivers one historical feed and generated events in availability order.
-     * @param events Single-pass range of `ReplayEvent` values in nondecreasing
-     *               availability order. Keep the input valid and unchanged during the run.
+     * @brief Delivers one feed or a merged feed set with generated events in availability order.
+     * @param events Single-pass feed in nondecreasing availability order, or a lazy
+     *               `merge_replay_feeds()` result. Keep each feed valid and unchanged during replay.
      * @param handle_event Called with the delivered event and a scheduling context.
      *                     Both references are borrowed for that callback only.
      * @param pending_capacity Initial reservation for pending events.
-     * @return Success after the input and queue are exhausted, or
-     *         `BeforeCurrentTime` at the first out-of-order historical event.
+     * @return Success after the input and queue are exhausted, or a scheduler error.
+     *         A failed merge returns `FeedMergeFailed`; inspect `events.merge_error()` for details.
      *
-     * Already-queued follow-ups win ties with historical events. Historical
-     * ties retain source order. Follow-ups created for the current time are
+     * Already-queued follow-ups win ties with historical events. Merged feeds
+     * use their selected tie policy and retain each feed's row order.
+     * `ReplayContext::metadata()` exposes declared feed order, source row, and
+     * run-local processing sequence. Follow-ups created for the current time are
      * delivered before advancing the input. After the input ends, queued
      * follow-ups still run. Input, allocation, and handler exceptions
      * propagate. On an error or exception, earlier handler effects remain.
@@ -163,7 +237,8 @@ namespace orvyquant {
         std::variant<DepthSnapshotError, DepthUpdateError, DepthReplayFailure> issue;
     };
 
-    using DepthReplayError = std::variant<ReplayScheduleError, DepthReplayDiagnostic>;
+    using DepthReplayError = std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic,
+        DepthReplayDiagnostic>;
 
     namespace detail {
         class DepthReplayState;
@@ -204,8 +279,9 @@ namespace orvyquant {
 
     /**
      * @brief Reconstructs multiple historical books during scheduled replay.
-     * @param events Single-pass feed in nondecreasing availability order.
-     *               Keep each frame's arrays valid and unchanged through delivery.
+     * @param events Single-pass feed in nondecreasing availability order, or a
+     *               `merge_replay_feeds()` result. Keep each frame's arrays
+     *               valid and unchanged through delivery.
      * @param handle_event Called after each event is delivered, with the event,
      *                     scheduling context and observed books borrowed for the callback.
      * @param pending_capacity Initial reservation for pending events.
@@ -235,7 +311,8 @@ namespace orvyquant {
 
     /**
      * @brief Replays lifecycle announcements and effective postings on the run scheduler.
-     * @param events Historical market and compact lifecycle events in availability order.
+     * @param events Historical market and compact lifecycle events in availability order,
+     *               or a `merge_replay_feeds()` result.
      * @param event_store Run-owned store containing every referenced lifecycle payload.
      * @param terms Point-in-time instrument terms catalog.
      * @param model Selected built-in or user lifecycle model.
@@ -284,11 +361,11 @@ namespace orvyquant {
         PolicyInUse, ///< The policy could not acquire exclusive use for this run.
     };
 
-    using ExecutionReplayError = std::variant<ReplayScheduleError, ApplyFillError,
+    using ExecutionReplayError = std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
         ExecutionReplayFailure, QuoteQualityDiagnostic>;
 
     /// Failure while committing an execution and its cash and fee effects.
-    using AccountingReplayError = std::variant<ReplayScheduleError, ApplyFillError,
+    using AccountingReplayError = std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
         ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic, LifecycleReplayError>;
 
     namespace detail {
@@ -787,7 +864,8 @@ namespace orvyquant {
 
     /**
      * @brief Replays observations with a caller-selected execution policy.
-     * @param events Single-pass historical feed ordered by availability time.
+     * @param events Single-pass feed ordered by availability time, or a
+     *               `merge_replay_feeds()` result.
      *               Feed-supplied fills are rejected. Supplied order updates
      *               are delivered without changing the registry.
      * @param policy Proposes fills on observations or through `on_order_arrival()`.
@@ -860,7 +938,8 @@ namespace orvyquant {
 
     /**
      * @brief Replays fills and commits order, trade cash, fees, and positions atomically.
-     * @param events Historical observations in availability order; historical fills are rejected.
+     * @param events Historical observations in availability order, or a
+     *               `merge_replay_feeds()` result; historical fills are rejected.
      * @param policy Observation or arrival policy as documented for
      *               `replay_with_execution()`.
      * @param cash_model Caller-supplied instrument-aware trade cash calculation.
@@ -920,7 +999,8 @@ namespace orvyquant {
 
     /**
      * @brief Replays fills and lifecycle transitions through one scheduler and portfolio ledger.
-     * @param events Historical observations and lifecycle handles in availability order.
+     * @param events Historical observations and lifecycle handles in availability order,
+     *               or a `merge_replay_feeds()` result.
      * @param policy Selected execution policy for the run.
      * @param cash_model Computes exact cash movement for each fill.
      * @param fee_model Prepares fill fees and commits them with trade accounting.

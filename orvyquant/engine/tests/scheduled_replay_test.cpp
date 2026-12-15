@@ -335,6 +335,93 @@ namespace {
         return result && delivered == std::vector{opened, opened + 1ms};
     }
 
+    /**
+     * @brief Equal-time feed heads follow declared priority and retain row provenance.
+     */
+    bool merges_feeds_by_availability_and_declared_priority() {
+        const std::array first{observation(opened, 100), observation(opened + 1ms, 101)};
+        const std::array second{observation(opened, 200), observation(opened + 1ms, 201)};
+        auto merged = merge_replay_feeds(first, second);
+        static_assert(ReplayEventRange<decltype(merged)>);
+        static_assert(std::ranges::input_range<decltype(merged)>);
+        static_assert(!std::ranges::forward_range<decltype(merged)>);
+
+        std::vector<int> prices;
+        std::vector<ReplayFeedPosition> sources;
+        std::vector<std::uint64_t> sequences;
+        bool valid = true;
+        const auto result = replay_scheduled(merged, [&](const ReplayEvent& event, const ReplayContext& context) {
+            const auto& metadata = context.metadata();
+            valid = valid && metadata.declared_feed_order.size() == 2 &&
+                    metadata.declared_feed_order[0] == ReplayFeedId{0} &&
+                    metadata.declared_feed_order[1] == ReplayFeedId{1} && metadata.source.has_value();
+            prices.push_back(static_cast<int>(std::get<MarketEvent>(event.payload()).price.scaled_units()));
+            sources.push_back(*metadata.source);
+            sequences.push_back(metadata.processing_sequence);
+        });
+        return valid && result && prices == std::vector{100, 200, 101, 201} &&
+               sources == std::vector{ReplayFeedPosition{ReplayFeedId{0}, 0},
+                                      ReplayFeedPosition{ReplayFeedId{1}, 0},
+                                      ReplayFeedPosition{ReplayFeedId{0}, 1},
+                                      ReplayFeedPosition{ReplayFeedId{1}, 1}} &&
+               sequences == std::vector<std::uint64_t>{0, 1, 2, 3} && !merged.merge_error();
+    }
+
+    /**
+     * @brief Strict and custom policies reject unresolved ties or select a tied feed.
+     */
+    bool handles_ambiguous_and_custom_feed_ordering() {
+        const std::array first{observation(opened, 100)};
+        const std::array second{observation(opened, 200)};
+        auto strict = merge_replay_feeds(RejectAmbiguousReplayFeedOrder{}, first, second);
+        std::size_t strict_callbacks = 0;
+        const auto rejected = replay_scheduled(strict, [&](const ReplayEvent&, const ReplayContext&) {
+            ++strict_callbacks;
+        });
+        if (rejected || rejected.error() != ReplayScheduleError::FeedMergeFailed || strict_callbacks != 0 ||
+            !strict.merge_error() || strict.merge_error()->issue != ReplayFeedMergeIssue::AmbiguousTie ||
+            strict.merge_error()->competing_feeds != 2) {
+            return false;
+        }
+
+        const auto prefer_last = [](const std::span<const ReplayFeedHead> heads) noexcept
+            -> std::optional<ReplayFeedId> {
+            return heads.empty() ? std::nullopt : std::optional{heads.back().position.feed};
+        };
+        auto custom = merge_replay_feeds(prefer_last, first, second);
+        std::vector<int> prices;
+        const auto selected = replay_scheduled(custom, [&](const ReplayEvent& event, const ReplayContext&) {
+            prices.push_back(static_cast<int>(std::get<MarketEvent>(event.payload()).price.scaled_units()));
+        });
+        if (!selected || prices != std::vector{200, 100}) {
+            return false;
+        }
+
+        const auto invalid_choice = [](std::span<const ReplayFeedHead>) noexcept
+            -> std::optional<ReplayFeedId> { return ReplayFeedId{77}; };
+        auto invalid = merge_replay_feeds(invalid_choice, first, second);
+        const auto invalid_result = replay_scheduled(invalid, [](const ReplayEvent&, const ReplayContext&) {});
+        return !invalid_result && invalid_result.error() == ReplayScheduleError::FeedMergeFailed &&
+               invalid.merge_error() &&
+               invalid.merge_error()->issue == ReplayFeedMergeIssue::InvalidPolicyChoice;
+    }
+
+    /**
+     * @brief A feed regression stops before the regressing row reaches callbacks.
+     */
+    bool rejects_a_feed_availability_regression() {
+        const std::array feed{observation(opened + 1ms, 101), observation(opened, 100)};
+        auto merged = merge_replay_feeds(feed);
+        std::vector<int> prices;
+        const auto result = replay_scheduled(merged, [&](const ReplayEvent& event, const ReplayContext&) {
+            prices.push_back(static_cast<int>(std::get<MarketEvent>(event.payload()).price.scaled_units()));
+        });
+        return !result && result.error() == ReplayScheduleError::FeedMergeFailed &&
+               prices == std::vector{101} && merged.merge_error() &&
+               merged.merge_error()->issue == ReplayFeedMergeIssue::AvailabilityRegression &&
+               merged.merge_error()->source == ReplayFeedPosition{ReplayFeedId{0}, 1};
+    }
+
 }  // namespace
 
 int main() {
@@ -350,6 +437,11 @@ int main() {
     }
     if (!keeps_temporary_proxy_alive() || !traverses_feed_through_adl()) {
         std::fputs("Scheduled replay broke proxy lifetime or ADL traversal\n", stderr);
+        return 1;
+    }
+    if (!merges_feeds_by_availability_and_declared_priority() ||
+        !handles_ambiguous_and_custom_feed_ordering() || !rejects_a_feed_availability_regression()) {
+        std::fputs("Scheduled replay broke multi-feed ordering or metadata\n", stderr);
         return 1;
     }
 }

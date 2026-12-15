@@ -34,7 +34,7 @@ namespace orvyquant {
     };
 
     /// Failure while applying a depth frame, planning a sweep, or accounting for a fill.
-    using DepthAccountingReplayError = std::variant<ReplayScheduleError, ApplyFillError,
+    using DepthAccountingReplayError = std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
         ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic, LifecycleReplayError,
         DepthReplayDiagnostic, DepthSweepError,
         DepthQuoteDiagnostic, DepthReplenishmentDiagnostic>;
@@ -292,8 +292,9 @@ namespace orvyquant {
 
     /**
      * @brief Sweeps the visible L2 book on order arrival and accounts for each fill independently.
-     * @param events Historical feed in nondecreasing availability order. Each book starts
-     *               with a valid snapshot and depth arrays stay valid through delivery.
+     * @param events Historical feed in nondecreasing availability order, or a
+     *               `merge_replay_feeds()` result. Each book starts with a valid
+     *               snapshot and depth arrays stay valid through delivery.
      * @param route Selects a book ID for each new order in that order's instrument.
      * @param replenish Policy for updates to already tracked levels.
      * @param cash_model Computes instrument-specific trade cash for each proposed fill.

@@ -65,7 +65,7 @@ namespace orvyquant {
     using LifecycleApplyError = std::variant<LifecycleDiagnostic, LifecycleTransactionError,
         ApplyFillError>;
     using LifecycleReplayError = std::variant<LifecycleEventStoreError, InstrumentTermsError,
-        LifecycleApplyError, ReplayScheduleError>;
+        LifecycleApplyError, ReplayScheduleError, ReplayFeedMergeDiagnostic>;
 
     /**
      * @brief Applies a prepared model proposal to the portfolio and order registry atomically.
