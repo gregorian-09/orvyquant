@@ -171,6 +171,74 @@ namespace {
         return !result && is_ledger_error(result.error(), expected);
     }
 
+    /**
+     * @brief Advances strategy-visible state once per delivered fill report.
+     *
+     * One observation commits two fills before their reports are dispatched.
+     * Its first report must expose only the first fill, while the second report
+     * and the market callback must expose both fills.
+     */
+    bool strategy_visibility_advances_one_fill_report_at_a_time() {
+        constexpr auto one_share = Quantity::from_scaled_units(1).value();
+        constexpr auto one_share_order = OrderRequest::market(stock, OrderSide::Buy, one_share).value();
+        constexpr OrderSubmissionId first_key{.sequence = 11, .submitter = OrderSubmitterId{1}};
+        constexpr OrderSubmissionId second_key{.sequence = 12, .submitter = OrderSubmitterId{1}};
+        constexpr std::array input{observation(accepted_at, price), observation(executed_at, price)};
+        constexpr auto no_usd_fee = Money::from_scaled_units(usd, 0, 2).value();
+        constexpr auto jpy_fee = Money::from_scaled_units(jpy, 100, 0).value();
+        constexpr auto opening_jpy = Money::from_scaled_units(jpy, 1'000, 0).value();
+
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash) || !ledger.open_cash_balance(opening_jpy)) {
+            return false;
+        }
+        ObservedFeeModel fees{no_usd_fee, jpy_fee, executed_at};
+        bool valid = true;
+        std::size_t reports = 0;
+        const auto cash_model = [](const Fill& fill, const WorkingOrder&, const WorkingOrder&) {
+            return trade_cash_per_share(fill);
+        };
+        const auto replayed = replay_with_accounting(input, fill_one_share_at_market, cash_model, fees, ledger,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                if (event.available_at() == accepted_at) {
+                    valid = context.submit(first_key, one_share_order).has_value() &&
+                            context.submit(second_key, one_share_order).has_value();
+                    return;
+                }
+                if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    ++reports;
+                    const auto first = context.order(OrderId{1});
+                    const auto second = context.order(OrderId{2});
+                    const auto cash = context.cash(usd);
+                    const auto jpy_cash = context.cash(jpy);
+                    const auto position = context.position(stock);
+                    const auto first_report = fill->order_id() == OrderId{1};
+                    valid = valid && first && first->status() == OrderStatus::Filled &&
+                        second && second->status() == (first_report ? OrderStatus::Working : OrderStatus::Filled) &&
+                        cash && cash->scaled_units() == (first_report ? 99'000 : 98'000) &&
+                        jpy_cash && jpy_cash->scaled_units() == (first_report ? 900 : 800) &&
+                        position && position->side() == PositionSide::Long &&
+                        position->quantity().scaled_units() == (first_report ? 1 : 2);
+                    return;
+                }
+                if (event.available_at() == executed_at) {
+                    const auto cash = context.cash(usd);
+                    const auto jpy_cash = context.cash(jpy);
+                    const auto position = context.position(stock);
+                    valid = valid && cash && cash->scaled_units() == 98'000 && position &&
+                            jpy_cash && jpy_cash->scaled_units() == 800 &&
+                            position->quantity().scaled_units() == 2;
+                }
+            });
+
+        constexpr auto expected_cash = Money::from_scaled_units(usd, 98'000, 2).value();
+        constexpr auto expected_jpy_cash = Money::from_scaled_units(jpy, 800, 0).value();
+        const auto final_position = ledger.position(stock);
+        return replayed && valid && reports == 2 && fees.commits == 2 &&
+               has_cash(ledger, expected_cash) && has_cash(ledger, expected_jpy_cash) && final_position &&
+               final_position->quantity().scaled_units() == 2;
+    }
+
     template <typename Policy>
     bool successful_replay_commits_accounting_before_strategy_observes_it(
         const std::array<ReplayEvent, 2>& input, Policy& policy) {
@@ -524,9 +592,11 @@ namespace {
                     submitted = receipt && receipt.value().order_id && second && second.value().is_new;
                 } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
                     const auto order = context.order(fill->order_id());
+                    const auto cash = context.cash(usd);
                     reported = !reported && fill->order_id() == OrderId{1} && order &&
                                order->status() == OrderStatus::Filled && policy.commits == 1 &&
                                context.position(stock).has_value() && fees.commits == 1 &&
+                               cash && cash->scaled_units() == 97'900 &&
                                has_cash(ledger, Money::from_scaled_units(usd, 97'900, 2).value());
                 } else {
                     submitted = submitted && context.submit({3, submission.submitter}, request).has_value();
@@ -552,7 +622,8 @@ int main() {
     };
     auto print_policy = NextTradePrintPolicy::create(
         TradePrintLimitRule::TouchOrBetter, UnknownTradeSizeRule::WaitForKnownSize).value();
-    if (!successful_replay_commits_accounting_before_strategy_observes_it(feed, fill_at_market) ||
+    if (!strategy_visibility_advances_one_fill_report_at_a_time() ||
+        !successful_replay_commits_accounting_before_strategy_observes_it(feed, fill_at_market) ||
         !successful_replay_commits_accounting_before_strategy_observes_it(print_feed, print_policy) ||
         !rejected_fee_rolls_back_trade_and_does_not_publish_a_fill() ||
         !pre_execution_fee_rejects_the_fill_transaction() ||
