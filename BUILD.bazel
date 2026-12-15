@@ -381,6 +381,12 @@ cc_test(
 )
 
 cc_test(
+    name = "replay_feed_merge_test",
+    srcs = ["orvyquant/domain/tests/replay/replay_feed_merge_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "replay_scheduler_test",
     srcs = [
         "orvyquant/domain/tests/orders/order_submissions_test_allocator.cpp",
