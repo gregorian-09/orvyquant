@@ -157,7 +157,10 @@ bool futures_settlement_uses_supplied_variation_and_guards_delivery_cutoff() {
         return revision(std::move(common_terms), FuturesInstrumentTerms{
             .contract_month = {2026, 3}, .multiplier = cash(usd, 5'000),
             .settlement_currency = usd, .settlement_calendar = settlement_calendar,
-            .settlement_type = type, .settlement_model = InstrumentModelId{1}});
+            .settlement_type = type, .settlement_model = InstrumentModelId{1},
+            .first_position_at = std::nullopt, .first_notice_at = std::nullopt,
+            .last_trade_at = std::nullopt, .delivery_from = std::nullopt,
+            .delivery_until = std::nullopt, .official_settlement_source = {}});
     };
     const auto terms = futures_terms(future, FuturesSettlementType::Cash);
     const auto daily_one = event("daily-settlement-1", future, at(10),

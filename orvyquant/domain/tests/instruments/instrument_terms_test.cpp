@@ -115,6 +115,12 @@ namespace {
             .settlement_calendar = CalendarId{2},
             .settlement_type = FuturesSettlementType::Cash,
             .settlement_model = InstrumentModelId{1},
+            .first_position_at = std::nullopt,
+            .first_notice_at = std::nullopt,
+            .last_trade_at = std::nullopt,
+            .delivery_from = std::nullopt,
+            .delivery_until = std::nullopt,
+            .official_settlement_source = {},
         };
         const auto z = catalog.insert(std::move(zero_version));
         const auto s = catalog.insert(std::move(invalid_scale));
