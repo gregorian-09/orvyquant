@@ -142,7 +142,7 @@ namespace {
                 }
             }, 1);
         const auto expected = expect_fill
-            ? std::vector{Delivery::Signal, Delivery::OtherOpening, Delivery::Opening, Delivery::Fill, Delivery::Close}
+            ? std::vector{Delivery::Signal, Delivery::OtherOpening, Delivery::Fill, Delivery::Opening, Delivery::Close}
             : std::vector{Delivery::Signal, Delivery::OtherOpening, Delivery::Opening, Delivery::Close};
         return valid && replayed && deliveries == expected;
     }
@@ -519,6 +519,13 @@ namespace {
         return replayed && valid && order_id && fills == 1;
     }
 
+    /**
+     * @brief Keeps later same-quote fills out of the strategy view until their reports arrive.
+     *
+     * Two accepted orders share one displayed-size budget. Their fills are
+     * committed before report delivery, so each report must advance only its
+     * own order snapshot.
+     */
     bool displayed_size_is_shared_and_partial_fills_reuse_the_order_id() {
         constexpr auto first_quote_at = open_time + 1ns;
         constexpr auto second_quote_at = open_time + 2ns;
@@ -566,6 +573,11 @@ namespace {
                 } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
                     valid = valid && fill_count < fill_orders.size() &&
                             fill->execution_id() == ExecutionId{fill_count + 1};
+                    const auto first_state = first_order ? context.order(*first_order) : std::nullopt;
+                    const auto second_state = second_order ? context.order(*second_order) : std::nullopt;
+                    valid = valid && first_state && first_state->status() == OrderStatus::Filled && second_state &&
+                        second_state->status() == (fill_count == 0 ? OrderStatus::Working :
+                            (fill_count == 1 ? OrderStatus::PartiallyFilled : OrderStatus::Filled));
                     if (fill_count < fill_orders.size()) {
                         fill_orders[fill_count] = fill->order_id();
                         fill_sizes[fill_count] = fill->quantity().scaled_units();
@@ -888,7 +900,7 @@ namespace {
                     submitted = context.submit(close_signal, buy).has_value();
                 } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
                     ++fills;
-                    valid = valid && prints == 2 && fill->price().scaled_units() == 10'005 &&
+                    valid = valid && prints == 1 && fill->price().scaled_units() == 10'005 &&
                             fill->executed_at() == open_time;
                 }
             });

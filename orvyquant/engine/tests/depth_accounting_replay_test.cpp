@@ -92,6 +92,12 @@ namespace {
                balance->scaled_units() == cash;
     }
 
+    /**
+     * @brief Delivers depth fill reports in sequence without exposing later fills early.
+     *
+     * The first order sweeps two price levels during one callback. Its first
+     * report must show only the quantity from that level.
+     */
     template <typename Replenishment>
     bool sweeps_visible_books_with_accounting(const Replenishment replenish, const bool resets) {
         constexpr std::array delta{DepthUpdate{BookSide::Ask, price(10'205), quantity(60)}};
@@ -133,6 +139,14 @@ namespace {
                                fill->instrument_id() == (order == OrderId{4}
                                    ? other_instrument.instrument_id : primary.instrument_id) &&
                                fill->executed_at() == at && event.available_at() == at;
+                    std::uint64_t reported_quantity = 0;
+                    for (std::size_t index = 0; index < count; ++index) {
+                        if (expected[index].order == order) {
+                            reported_quantity += expected[index].size;
+                        }
+                    }
+                    const auto visible = context.order(order);
+                    correct &= visible && visible->filled_quantity().scaled_units() == reported_quantity;
                 } else if (std::holds_alternative<MarketEvent>(event.payload()) &&
                            event.available_at() == MarketTimestamp{12ms}) {
                     correct &= context.submit(submission(1), buy(150)).has_value();

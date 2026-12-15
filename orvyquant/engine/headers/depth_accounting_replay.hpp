@@ -215,11 +215,9 @@ namespace orvyquant {
         public:
             explicit DepthAccountingReplay(PortfolioLedger& ledger) noexcept : execution_{&ledger} {}
 
-            template <DepthOrderRouter Router, DepthReplenishmentPolicy Replenishment,
-                      CashPostingModel CashModel, FeeModel Model, typename Handler>
-            [[nodiscard]] DepthAccountingOutcome deliver(const ReplayEvent& event, const ReplayContext& replay,
-                Router& route, const Replenishment& replenish, CashModel& cash_model, Model& fees,
-                Handler& strategy, const QuoteQualityPolicy& quality) {
+            template <DepthReplenishmentPolicy Replenishment>
+            [[nodiscard]] DepthAccountingOutcome prepare(const ReplayEvent& event,
+                                                          const Replenishment& replenish) {
                 if (const auto* frame = std::get_if<DepthFrame>(&event.payload())) {
                     if (const auto delivered = history_.deliver(event); !delivered) {
                         return depth_replay_failure(delivered.error());
@@ -232,10 +230,19 @@ namespace orvyquant {
                 if (const auto fee = execution_.apply_fee_event(event); !fee) {
                     return depth_replay_failure(fee.error());
                 }
+                return DepthAccountingOutcome::success();
+            }
 
+            template <DepthOrderRouter Router, CashPostingModel CashModel, FeeModel Model, typename Handler>
+            [[nodiscard]] DepthAccountingOutcome notify(const ReplayEvent& event, const ReplayContext& replay,
+                Router& route, CashModel& cash_model, Model& fees, Handler& strategy,
+                const QuoteQualityPolicy& quality) {
                 const auto previously_accepted = execution_.orders_.last_accepted_id();
                 const auto now = event.available_at();
-                const auto view = execution_.context(now);
+                if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    execution_.publish_fill_report(*fill);
+                }
+                const auto view = execution_.context(now, replay.metadata());
                 std::invoke(strategy, event, view);
                 const auto last = static_cast<std::uint64_t>(execution_.orders_.last_accepted_id());
                 for (auto id = static_cast<std::uint64_t>(previously_accepted); id < last;) {
@@ -308,7 +315,9 @@ namespace orvyquant {
      *
      * After strategy returns, each newly accepted order gets one attempt in acceptance order.
      * Unrouted orders, missing books, and unfilled remainders stay working. A later failure
-     * leaves prior committed fills intact. Errors stop replay before further callbacks.
+     * leaves prior committed fills intact. Same-time fill reports precede the next historical
+     * event, and strategy snapshots advance as each report is delivered. Errors stop replay
+     * before further callbacks.
      */
     template <ReplayEventRange Events, DepthOrderRouter Router, DepthReplenishmentPolicy Replenishment,
               typename CashModel, typename Model, typename Handler>
@@ -325,8 +334,10 @@ namespace orvyquant {
         }
         detail::DepthAccountingReplay state{ledger};
         return detail::run_scheduled_replay<DepthAccountingReplayError>(std::forward<Events>(events),
-            [&](const ReplayEvent& event, const ReplayContext& replay) {
-                return state.deliver(event, replay, route, replenish, cash_model, fee_model, strategy, quote_quality);
+            [&](const ReplayEvent& event, const ReplayContext&) {
+                return state.prepare(event, replenish);
+            }, [&](const ReplayEvent& event, const ReplayContext& replay) {
+                return state.notify(event, replay, route, cash_model, fee_model, strategy, quote_quality);
             }, [](const ReplayEvent& historical) -> Outcome {
                 if (std::holds_alternative<Fill>(historical.payload())) {
                     return Outcome::failure(ExecutionReplayFailure::HistoricalFill);

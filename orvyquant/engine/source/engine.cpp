@@ -176,9 +176,17 @@ namespace orvyquant {
             if (const auto queued = replay.schedule(report); !queued) {
                 return Outcome::failure(queued.error());
             }
-            if (const auto applied = orders_.apply_fill(fill); !applied) {
-                return Outcome::failure(applied.error());
+            auto prepared = orders_.prepare_fill(fill);
+            if (!prepared) {
+                return Outcome::failure(prepared.error());
             }
+            auto& staged = prepared.value();
+            if (staged.application() == FillApplication::AlreadyApplied) {
+                return Outcome::success();
+            }
+            auto visibility = stage_visibility(fill, staged.before(), staged.after());
+            staged.commit();
+            visibility.commit();
             return Outcome::success();
         }
 

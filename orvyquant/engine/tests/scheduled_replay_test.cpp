@@ -336,7 +336,7 @@ namespace {
     }
 
     /**
-     * @brief Equal-time feed heads follow declared priority and retain row provenance.
+     * @brief Equal-time feed heads follow the declared priority while each feed retains row order.
      */
     bool merges_feeds_by_availability_and_declared_priority() {
         const std::array first{observation(opened, 100), observation(opened + 1ms, 101)};
@@ -355,7 +355,8 @@ namespace {
             valid = valid && metadata.declared_feed_order.size() == 2 &&
                     metadata.declared_feed_order[0] == ReplayFeedId{0} &&
                     metadata.declared_feed_order[1] == ReplayFeedId{1} && metadata.source.has_value();
-            prices.push_back(static_cast<int>(std::get<MarketEvent>(event.payload()).price.scaled_units()));
+            const auto& market = std::get<MarketEvent>(event.payload());
+            prices.push_back(static_cast<int>(market.price.scaled_units()));
             sources.push_back(*metadata.source);
             sequences.push_back(metadata.processing_sequence);
         });
@@ -368,7 +369,7 @@ namespace {
     }
 
     /**
-     * @brief Strict and custom policies reject unresolved ties or select a tied feed.
+     * @brief Strict and custom policies report unresolved ties or choose only a tied feed.
      */
     bool handles_ambiguous_and_custom_feed_ordering() {
         const std::array first{observation(opened, 100)};
@@ -407,7 +408,7 @@ namespace {
     }
 
     /**
-     * @brief A feed regression stops before the regressing row reaches callbacks.
+     * @brief A feed regression stops before the regressing row reaches replay callbacks.
      */
     bool rejects_a_feed_availability_regression() {
         const std::array feed{observation(opened + 1ms, 101), observation(opened, 100)};
@@ -422,13 +423,65 @@ namespace {
                merged.merge_error()->source == ReplayFeedPosition{ReplayFeedId{0}, 1};
     }
 
+    /**
+     * @brief A zero-latency fill report reaches strategy before the tied market callback.
+     */
+    bool delivers_fill_report_before_the_matching_market_callback() {
+        const std::array first{observation(opened, 100)};
+        const std::array second{observation(opened, 101)};
+        auto merged = merge_replay_feeds(first, second);
+        constexpr OrderSubmissionId key{.sequence = 1, .submitter = OrderSubmitterId{1}};
+        constexpr auto request = OrderRequest::market(
+            instrument, OrderSide::Buy, Quantity::from_scaled_units(1).value()).value();
+        OrderSubmissions orders;
+        std::vector<char> callbacks;
+        bool valid = true;
+        const auto fill_at_observation = [](const ReplayEvent& event, const WorkingOrder& order,
+                                             MarketTimestamp, OrderAcceptanceCutoff, ExecutionId execution) {
+            const auto* market = std::get_if<MarketEvent>(&event.payload());
+            if (!market) {
+                return std::optional<Fill>{};
+            }
+            return Fill::from_execution(execution, order.id(), market->instrument_id, order.request().side(),
+                                        market->price, order.open_quantity(), event.available_at());
+        };
+
+        const auto result = replay_with_execution(merged, fill_at_observation,
+            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                const auto& metadata = context.metadata();
+                if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    callbacks.push_back('F');
+                    const auto order = context.order(fill->order_id());
+                    valid = valid && !metadata.source && order && order->status() == OrderStatus::Filled;
+                    return;
+                }
+                const auto source = metadata.source;
+                const auto price = std::get<MarketEvent>(event.payload()).price.scaled_units();
+                if (price == 100) {
+                    callbacks.push_back('A');
+                    valid = valid && source == ReplayFeedPosition{ReplayFeedId{0}, 0} &&
+                            context.submit(key, request).has_value();
+                } else {
+                    callbacks.push_back('B');
+                    valid = valid && source == ReplayFeedPosition{ReplayFeedId{1}, 0};
+                }
+            });
+        return result && valid && callbacks == std::vector{'A', 'F', 'B'};
+    }
+
 }  // namespace
 
 int main() {
-    if (!interleaves_followups_and_preserves_ties() ||
-        !fills_at_adjacent_open(true) || !fills_at_adjacent_open(false) ||
-        !delivers_same_time_followup_before_reading_the_next_row()) {
-        std::fputs("Scheduled replay broke event or input ordering\n", stderr);
+    if (!interleaves_followups_and_preserves_ties()) {
+        std::fputs("Scheduled replay broke generated-event ordering\n", stderr);
+        return 1;
+    }
+    if (!fills_at_adjacent_open(true) || !fills_at_adjacent_open(false)) {
+        std::fputs("Scheduled replay broke adjacent-bar opening order\n", stderr);
+        return 1;
+    }
+    if (!delivers_same_time_followup_before_reading_the_next_row()) {
+        std::fputs("Scheduled replay read ahead before a same-time follow-up\n", stderr);
         return 1;
     }
     if (!stops_at_the_first_regression() || !empty_feed_is_a_noop()) {
@@ -442,6 +495,10 @@ int main() {
     if (!merges_feeds_by_availability_and_declared_priority() ||
         !handles_ambiguous_and_custom_feed_ordering() || !rejects_a_feed_availability_regression()) {
         std::fputs("Scheduled replay broke multi-feed ordering or metadata\n", stderr);
+        return 1;
+    }
+    if (!delivers_fill_report_before_the_matching_market_callback()) {
+        std::fputs("Execution replay delivered a same-time fill after its market callback\n", stderr);
         return 1;
     }
 }

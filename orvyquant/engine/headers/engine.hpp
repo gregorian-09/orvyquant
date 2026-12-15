@@ -12,11 +12,10 @@
 #include "orvyquant/domain/headers/replay/replay_feed_merge.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
-#include "orvyquant/engine/headers/lifecycle_models/built_in_instrument_lifecycle_model.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_replay.hpp"
 
-#include <chrono>
 #include <array>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +26,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -53,7 +53,10 @@ namespace orvyquant {
         ReplayContext(const ReplayContext&) = delete;
         ReplayContext& operator=(const ReplayContext&) = delete;
 
-        /// Returns the source row and run-local processing sequence for this callback.
+        /**
+         * @brief Returns the feed order, source row, and run-local sequence metadata.
+         * @return A borrowed view valid for the current replay call.
+         */
         [[nodiscard]] const ReplayDispatchMetadata& metadata() const noexcept { return metadata_; }
 
         /**
@@ -76,10 +79,12 @@ namespace orvyquant {
 
     namespace detail {
 
-        template <typename Error, ReplayEventRange Events, typename Handler, typename ValidateHistorical>
+        template <typename Error, ReplayEventRange Events, typename Prepare, typename Notify,
+                  typename ValidateHistorical>
         [[nodiscard]] Result<void, Error> run_scheduled_replay(
-            Events&& events, Handler&& handle_event, ValidateHistorical&& validate_historical,
-            const std::size_t pending_capacity) {
+            Events&& events, Prepare&& prepare_event, Notify&& notify_event,
+            ValidateHistorical&& validate_historical, const std::size_t pending_capacity,
+            const bool defer_observation_callbacks = true) {
             using Outcome = Result<void, Error>;
             ReplayScheduler scheduler;
             if (const auto reserved = scheduler.reserve_pending(pending_capacity); !reserved) {
@@ -94,6 +99,13 @@ namespace orvyquant {
                     return std::span<const ReplayFeedId>{single_feed_order};
                 }
             }();
+
+            struct DeferredCallback {
+                ScheduledReplayEvent scheduled;
+                ReplayDispatchMetadata metadata;
+            };
+            std::vector<DeferredCallback> deferred_callbacks;
+            deferred_callbacks.reserve(pending_capacity);
             std::uint64_t next_processing_sequence = 0;
             bool processing_sequence_exhausted = false;
 
@@ -105,11 +117,10 @@ namespace orvyquant {
                 }
             };
 
-            const auto deliver = [&](const ScheduledReplayEvent& scheduled) -> Outcome {
+            const auto make_metadata = [&](const std::optional<ReplayFeedPosition>& source)
+                -> std::optional<ReplayDispatchMetadata> {
                 if (processing_sequence_exhausted) {
-                    return feed_error(ReplayFeedMergeDiagnostic{
-                        ReplayFeedMergeIssue::ProcessingSequenceExhausted,
-                        scheduled.event.available_at(), scheduled.source, 0});
+                    return std::nullopt;
                 }
                 const auto sequence = next_processing_sequence;
                 if (next_processing_sequence == std::numeric_limits<std::uint64_t>::max()) {
@@ -117,9 +128,70 @@ namespace orvyquant {
                 } else {
                     ++next_processing_sequence;
                 }
-                const ReplayDispatchMetadata metadata{feed_order, scheduled.source, sequence};
-                const ReplayContext context{scheduler, metadata};
-                return std::invoke(handle_event, scheduled.event, context);
+                return ReplayDispatchMetadata{feed_order, source, sequence};
+            };
+
+            const auto deliver_chain = [&](const ScheduledReplayEvent& first) -> Outcome {
+                deferred_callbacks.clear();
+                std::size_t next_callback = 0;
+                const auto callback_limit = first.event.available_at();
+                const auto is_observation = [](const ReplayEvent& event) noexcept {
+                    const auto& payload = event.payload();
+                    return std::holds_alternative<MarketEvent>(payload) ||
+                           std::holds_alternative<BarEvent>(payload) ||
+                           std::holds_alternative<BarOpenEvent>(payload) ||
+                           std::holds_alternative<QuoteEvent>(payload) ||
+                           std::holds_alternative<TradePrintEvent>(payload) ||
+                           std::holds_alternative<DepthFrame>(payload);
+                };
+
+                const auto prepare_one = [&](const ScheduledReplayEvent& scheduled) -> Outcome {
+                    const auto metadata = make_metadata(scheduled.source);
+                    if (!metadata) {
+                        return feed_error(ReplayFeedMergeDiagnostic{
+                            ReplayFeedMergeIssue::ProcessingSequenceExhausted,
+                            scheduled.event.available_at(), scheduled.source, 0});
+                    }
+                    const ReplayContext context{scheduler, *metadata};
+                    const bool defer_callback = defer_observation_callbacks && is_observation(scheduled.event);
+                    if (defer_callback) {
+                        // Allocate notification storage before preparation can commit state.
+                        deferred_callbacks.push_back(DeferredCallback{scheduled, *metadata});
+                    }
+                    if (const auto prepared = std::invoke(prepare_event, scheduled.event, context); !prepared) {
+                        return prepared;
+                    }
+                    if (defer_callback) {
+                        return Outcome::success();
+                    }
+                    return std::invoke(notify_event, scheduled.event, context);
+                };
+
+                if (const auto prepared = prepare_one(first); !prepared) {
+                    return prepared;
+                }
+
+                while (true) {
+                    const auto next_time = scheduler.next_available_at();
+                    if (next_time && *next_time <= callback_limit) {
+                        if (const auto next = scheduler.pop_next_with_source()) {
+                            if (const auto prepared = prepare_one(*next); !prepared) {
+                                return prepared;
+                            }
+                            continue;
+                        }
+                    }
+
+                    if (next_callback == deferred_callbacks.size()) {
+                        break;
+                    }
+                    const auto frame = deferred_callbacks[next_callback++];
+                    const ReplayContext context{scheduler, frame.metadata};
+                    if (const auto notified = std::invoke(notify_event, frame.scheduled.event, context); !notified) {
+                        return notified;
+                    }
+                }
+                return Outcome::success();
             };
 
             const auto deliver_through = [&](const MarketTimestamp limit) -> Outcome {
@@ -129,7 +201,7 @@ namespace orvyquant {
                     if (!next) {
                         break;
                     }
-                    if (const auto delivered = deliver(*next); !delivered) {
+                    if (const auto delivered = deliver_chain(*next); !delivered) {
                         return delivered;
                     }
                     next_time = scheduler.next_available_at();
@@ -171,8 +243,8 @@ namespace orvyquant {
                     return delivered;
                 }
                 if constexpr (!requires {
-                                  { entry.source_position() } -> std::same_as<ReplayFeedPosition>;
-                              }) {
+                                   { entry.source_position() } -> std::same_as<ReplayFeedPosition>;
+                               }) {
                     if (historical_row == std::numeric_limits<std::uint64_t>::max()) {
                         historical_row_exhausted = true;
                     } else {
@@ -188,11 +260,21 @@ namespace orvyquant {
             }
 
             while (const auto next = scheduler.pop_next_with_source()) {
-                if (const auto delivered = deliver(*next); !delivered) {
+                if (const auto delivered = deliver_chain(*next); !delivered) {
                     return delivered;
                 }
             }
             return Outcome::success();
+        }
+
+        template <typename Error, ReplayEventRange Events, typename Handler, typename ValidateHistorical>
+        [[nodiscard]] Result<void, Error> run_scheduled_replay(
+            Events&& events, Handler&& handle_event, ValidateHistorical&& validate_historical,
+            const std::size_t pending_capacity) {
+            return run_scheduled_replay<Error>(std::forward<Events>(events),
+                [](const ReplayEvent&, const ReplayContext&) { return Result<void, Error>::success(); },
+                std::forward<Handler>(handle_event), std::forward<ValidateHistorical>(validate_historical),
+                pending_capacity, false);
         }
 
     }  // namespace detail
@@ -213,7 +295,9 @@ namespace orvyquant {
      * run-local processing sequence. Follow-ups created for the current time are
      * delivered before advancing the input. After the input ends, queued
      * follow-ups still run. Input, allocation, and handler exceptions
-     * propagate. On an error or exception, earlier handler effects remain.
+     * propagate. Callbacks run serially on the owner thread. A same-time report
+     * produced while processing an observation is delivered before that
+     * observation's strategy callback. On failure, earlier handler effects remain.
      */
     template <ReplayEventRange Events, typename Handler>
         requires std::invocable<Handler&, const ReplayEvent&, const ReplayContext&>
@@ -237,8 +321,7 @@ namespace orvyquant {
         std::variant<DepthSnapshotError, DepthUpdateError, DepthReplayFailure> issue;
     };
 
-    using DepthReplayError = std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic,
-        DepthReplayDiagnostic>;
+    using DepthReplayError = std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic, DepthReplayDiagnostic>;
 
     namespace detail {
         class DepthReplayState;
@@ -373,7 +456,15 @@ namespace orvyquant {
         class DepthAccountingReplay;
     }
 
-    /// Strategy access to the run's clock and registry during one callback.
+    /**
+     * @brief Strategy access to committed, report-visible state during one callback.
+     *
+     * Callbacks are serialized. Same-time reports produced while preparing a
+     * market observation are delivered before its strategy callback, so the
+     * snapshots exposed here do not include an unreported fill. Current replay
+     * APIs use event availability for report delivery; positive report latency
+     * is a separate run-profile extension.
+     */
     class ExecutionReplayContext {
     public:
         ExecutionReplayContext(const ExecutionReplayContext&) = delete;
@@ -381,6 +472,9 @@ namespace orvyquant {
 
         /// Returns the current event's delivery time in Unix-epoch nanoseconds.
         [[nodiscard]] MarketTimestamp now() const noexcept { return now_; }
+
+        /// Returns immutable feed-order and run-local dispatch metadata for this callback.
+        [[nodiscard]] const ReplayDispatchMetadata& metadata() const noexcept { return metadata_; }
 
         /**
          * @brief Submits an order at the current time.
@@ -405,10 +499,12 @@ namespace orvyquant {
     private:
         friend class detail::ExecutionReplayState;
 
-        ExecutionReplayContext(detail::ExecutionReplayState& state, const MarketTimestamp now) noexcept
-            : now_{now}, state_{state} {}
+        ExecutionReplayContext(detail::ExecutionReplayState& state, const MarketTimestamp now,
+                               const ReplayDispatchMetadata& metadata) noexcept
+            : now_{now}, metadata_{metadata}, state_{state} {}
 
         MarketTimestamp now_;
+        ReplayDispatchMetadata metadata_;
         detail::ExecutionReplayState& state_;
     };
 
@@ -500,53 +596,86 @@ namespace orvyquant {
                 }
             }
 
-            [[nodiscard]] ExecutionReplayContext context(const MarketTimestamp now) noexcept {
-                return ExecutionReplayContext{*this, now};
+            [[nodiscard]] ExecutionReplayContext context(
+                const MarketTimestamp now, const ReplayDispatchMetadata& metadata) noexcept {
+                return ExecutionReplayContext{*this, now, metadata};
             }
 
             [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> submit(
                 OrderSubmissionId key, const OrderRequest& request, MarketTimestamp now);
 
             [[nodiscard]] std::optional<WorkingOrder> order(const OrderId id) const noexcept {
+                if (const auto visible = visible_orders_.find(id); visible != visible_orders_.end()) {
+                    return visible->second.state;
+                }
                 return orders_.find(id);
             }
 
             [[nodiscard]] std::optional<Money> cash(const CurrencyId currency_id) const noexcept {
+                if (const auto visible = visible_cash_.find(currency_id); visible != visible_cash_.end()) {
+                    return visible->second.state;
+                }
                 return ledger_ ? ledger_->cash(currency_id) : std::nullopt;
             }
 
             [[nodiscard]] std::optional<Position> position(const InstrumentId instrument_id) const noexcept {
+                if (const auto visible = visible_positions_.find(instrument_id);
+                    visible != visible_positions_.end()) {
+                    return visible->second.state;
+                }
                 return ledger_ ? ledger_->position(instrument_id) : std::nullopt;
             }
 
-            template <typename Policy, typename Handler>
-            [[nodiscard]] Result<void, ExecutionReplayError> deliver(
+            template <typename Policy>
+            [[nodiscard]] Result<void, ExecutionReplayError> prepare_execution(
                 const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
-                Handler& strategy, const QuoteQualityPolicy& quality) {
+                const QuoteQualityPolicy& quality) {
                 using Outcome = Result<void, ExecutionReplayError>;
-                return deliver_impl<ExecutionReplayError>(event, policy, strategy, quality,
+                return prepare_impl<ExecutionReplayError>(event, policy, quality,
                     [this, &event, &replay](const Fill& fill, const WorkingOrder& order,
                                             const ExecutionId execution) {
                         return apply(fill, order, execution, event.available_at(), replay);
                     }, [] { return Outcome::success(); });
             }
 
-            template <typename Policy, typename Handler, CashPostingModel CashModel,
-                      FeeModel Model, typename LifecycleHandler>
-            [[nodiscard]] Result<void, AccountingReplayError> deliver_accounted(
-                const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
-                Handler& strategy, CashModel& cash_model, Model& fee_model,
-                const QuoteQualityPolicy& quality, LifecycleHandler& lifecycle_handler) {
-                return deliver_impl<AccountingReplayError>(event, policy, strategy, quality,
+            template <typename Policy, CashPostingModel CashModel, FeeModel Model, typename BeforeStrategy>
+            [[nodiscard]] Result<void, AccountingReplayError> prepare_accounted(
+                const ReplayEvent& event, Policy& policy, const QuoteQualityPolicy& quality,
+                const ReplayContext& replay, CashModel& cash_model, Model& fee_model,
+                BeforeStrategy&& before_strategy) {
+                return prepare_impl<AccountingReplayError>(event, policy, quality,
                     [this, &event, &replay, &cash_model, &fee_model](
                         const Fill& fill, const WorkingOrder& order, const ExecutionId execution) {
                         return apply_accounted(fill, order, execution, event.available_at(), replay,
                                                cash_model, fee_model);
-                    }, [this, &event, &replay, &lifecycle_handler] {
+                    }, [this, &event, &replay, &before_strategy] {
                         if (const auto fee = apply_fee_event(event); !fee) {
                             return fee;
                         }
-                        return std::invoke(lifecycle_handler, event, replay);
+                        return std::invoke(before_strategy, event, replay);
+                    });
+            }
+
+            template <typename Policy, typename Handler>
+            [[nodiscard]] Result<void, ExecutionReplayError> notify_execution(
+                const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
+                Handler& strategy) {
+                return notify_impl<ExecutionReplayError>(event, replay, policy, strategy,
+                    [this, &event, &replay](const Fill& fill, const WorkingOrder& order,
+                                            const ExecutionId execution) {
+                        return apply(fill, order, execution, event.available_at(), replay);
+                    });
+            }
+
+            template <typename Policy, typename Handler, CashPostingModel CashModel, FeeModel Model>
+            [[nodiscard]] Result<void, AccountingReplayError> notify_accounted(
+                const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
+                Handler& strategy, CashModel& cash_model, Model& fee_model) {
+                return notify_impl<AccountingReplayError>(event, replay, policy, strategy,
+                    [this, &event, &replay, &cash_model, &fee_model](
+                        const Fill& fill, const WorkingOrder& order, const ExecutionId execution) {
+                        return apply_accounted(fill, order, execution, event.available_at(), replay,
+                                               cash_model, fee_model);
                     });
             }
 
@@ -554,7 +683,7 @@ namespace orvyquant {
             friend class DepthAccountingReplay;
 
             [[nodiscard]] Result<void, AccountingReplayError> apply_fee_event(
-                const ReplayEvent& event) const {
+                const ReplayEvent& event) {
                 using Outcome = Result<void, AccountingReplayError>;
                 const auto* fee = std::get_if<FeePosting>(&event.payload());
                 if (!fee) {
@@ -566,6 +695,24 @@ namespace orvyquant {
                 if (const auto applied = ledger_->apply_fee(*fee); !applied) {
                     return Outcome::failure(applied.error());
                 }
+                if (auto visible = visible_cash_.find(fee->amount.currency_id());
+                    visible != visible_cash_.end()) {
+                    CashBalance projected{visible->second.state};
+                    if (projected.apply_fee(*fee)) {
+                        visible->second.state = projected.amount();
+                    }
+                }
+                for (auto& [execution, pending] : pending_visibility_) {
+                    static_cast<void>(execution);
+                    const auto target = std::ranges::find(pending.cash_after, fee->amount.currency_id(),
+                        [](const auto& entry) { return entry.first; });
+                    if (target != pending.cash_after.end()) {
+                        CashBalance projected{target->second};
+                        if (projected.apply_fee(*fee)) {
+                            target->second = projected.amount();
+                        }
+                    }
+                }
                 return Outcome::success();
             }
 
@@ -574,23 +721,189 @@ namespace orvyquant {
                 OrderId id{};
             };
 
+            template <typename State>
+            struct VisibleSnapshot {
+                State state;
+                std::size_t pending_reports{};
+            };
+
+            struct PendingVisibility {
+                Fill fill;
+                WorkingOrder order_after;
+                std::vector<std::pair<CurrencyId, Money>> cash_after;
+                std::optional<Position> position_after;
+            };
+
+            class VisibilityStage {
+            public:
+                VisibilityStage(ExecutionReplayState& owner, const Fill& fill,
+                    const WorkingOrder& order_before, const WorkingOrder& order_after,
+                    std::vector<std::pair<CurrencyId, Money>> cash_after = {},
+                    const std::optional<Position>& position_after = std::nullopt)
+                    : owner_{&owner}, execution_{fill.execution_id()}, order_{fill.order_id()} {
+                    owner.visible_orders_.try_emplace(order_, VisibleSnapshot<WorkingOrder>{order_before, 0});
+                    for (const CurrencyId currency : cash_after | std::views::keys) {
+                        if (const auto before = owner.ledger_->cash(currency)) {
+                            owner.visible_cash_.try_emplace(currency, VisibleSnapshot<Money>{*before, 0});
+                        }
+                    }
+                    if (position_after) {
+                        const auto instrument = fill.instrument_id();
+                        const auto before = owner.ledger_->position(instrument);
+                        owner.visible_positions_.try_emplace(
+                            instrument, VisibleSnapshot<std::optional<Position>>{before, 0});
+                    }
+                    const auto [entry, inserted] = owner.pending_visibility_.emplace(
+                        execution_, PendingVisibility{
+                            fill, order_after, std::move(cash_after), position_after});
+                    static_cast<void>(entry);
+                    if (!inserted) {
+                        throw std::logic_error("Execution visibility ID was already staged");
+                    }
+                }
+
+                VisibilityStage(const VisibilityStage&) = delete;
+                VisibilityStage& operator=(const VisibilityStage&) = delete;
+
+                /// Publishes the already allocated visibility record after state commit.
+                void commit() noexcept {
+                    if (!owner_) {
+                        return;
+                    }
+                    ++owner_->visible_orders_.find(order_)->second.pending_reports;
+                    const auto pending = owner_->pending_visibility_.find(execution_);
+                    for (const CurrencyId currency : pending->second.cash_after | std::views::keys) {
+                        if (const auto found = owner_->visible_cash_.find(currency);
+                            found != owner_->visible_cash_.end()) {
+                            ++found->second.pending_reports;
+                        }
+                    }
+                    if (pending->second.position_after) {
+                        const auto instrument = pending->second.fill.instrument_id();
+                        if (const auto found = owner_->visible_positions_.find(instrument);
+                            found != owner_->visible_positions_.end()) {
+                            ++found->second.pending_reports;
+                        }
+                    }
+                    owner_ = nullptr;
+                }
+
+            private:
+                ExecutionReplayState* owner_{};
+                ExecutionId execution_{};
+                OrderId order_{};
+            };
+
+            [[nodiscard]] VisibilityStage stage_visibility(const Fill& fill,
+                const WorkingOrder& before, const WorkingOrder& after,
+                std::vector<std::pair<CurrencyId, Money>> cash_after = {},
+                const std::optional<Position>& position_after = std::nullopt) {
+                return VisibilityStage{
+                    *this, fill, before, after, std::move(cash_after), position_after};
+            }
+
+            void publish_fill_report(const Fill& fill) noexcept {
+                const auto pending = pending_visibility_.find(fill.execution_id());
+                if (pending == pending_visibility_.end() || pending->second.fill != fill) {
+                    return;
+                }
+                if (auto visible = visible_orders_.find(fill.order_id()); visible != visible_orders_.end()) {
+                    visible->second.state = pending->second.order_after;
+                    if (--visible->second.pending_reports == 0) {
+                        visible_orders_.erase(visible);
+                    }
+                }
+                for (const auto& [currency, after] : pending->second.cash_after) {
+                    if (auto visible = visible_cash_.find(currency); visible != visible_cash_.end()) {
+                        visible->second.state = after;
+                        if (--visible->second.pending_reports == 0) {
+                            visible_cash_.erase(visible);
+                        }
+                    }
+                }
+                if (pending->second.position_after) {
+                    const auto instrument = pending->second.fill.instrument_id();
+                    if (auto visible = visible_positions_.find(instrument);
+                        visible != visible_positions_.end()) {
+                        visible->second.state = pending->second.position_after;
+                        if (--visible->second.pending_reports == 0) {
+                            visible_positions_.erase(visible);
+                        }
+                    }
+                }
+                pending_visibility_.erase(pending);
+            }
+
+            [[nodiscard]] std::optional<std::vector<std::pair<CurrencyId, Money>>> cash_after_execution(
+                const CashPosting& posting, const std::span<const FeePosting> fees) const {
+                std::vector<std::pair<CurrencyId, CashBalance>> balances;
+                if (fees.size() < balances.max_size()) {
+                    balances.reserve(fees.size() + 1);
+                }
+                const auto find_or_open = [&](const CurrencyId currency) -> CashBalance* {
+                    const auto found = std::ranges::find(balances, currency, [](const auto& entry) {
+                        return entry.first;
+                    });
+                    if (found != balances.end()) {
+                        return &found->second;
+                    }
+                    const auto before = ledger_->cash(currency);
+                    if (!before) {
+                        return nullptr;
+                    }
+                    balances.emplace_back(currency, CashBalance{*before});
+                    return &balances.back().second;
+                };
+                auto* trade_balance = find_or_open(posting.amount.currency_id());
+                if (!trade_balance || !trade_balance->apply_posting(posting)) {
+                    return std::nullopt;
+                }
+                for (const auto& fee : fees) {
+                    auto* balance = find_or_open(fee.amount.currency_id());
+                    if (!balance || !balance->apply_fee(fee)) {
+                        return std::nullopt;
+                    }
+                }
+                std::vector<std::pair<CurrencyId, Money>> result;
+                result.reserve(balances.size());
+                for (const auto& [currency, balance] : balances) {
+                    result.emplace_back(currency, balance.amount());
+                }
+                return result;
+            }
+
+            [[nodiscard]] std::optional<Position> position_after_execution(const Fill& fill) const noexcept {
+                auto projected = ledger_->position(fill.instrument_id()).value_or(Position{fill.instrument_id()});
+                if (!projected.apply_fill(fill)) {
+                    return std::nullopt;
+                }
+                return projected;
+            }
+
             [[nodiscard]] static std::optional<InstrumentId> observed_instrument(const ReplayEvent& event);
             void expire_standing_quotes(MarketTimestamp now);
             void update_standing_quote(const QuoteEvent& quote, MarketTimestamp now, bool usable);
 
-            template <typename Error, typename Policy, typename Handler, typename Apply, typename BeforeStrategy>
-            [[nodiscard]] Result<void, Error> deliver_impl(
-                const ReplayEvent& event, Policy& policy, Handler& strategy,
-                const QuoteQualityPolicy& quality, Apply&& apply_fill, BeforeStrategy&& before_strategy) {
-                using Outcome = Result<void, Error>;
+            template <typename Error, typename Policy, typename Apply, typename BeforeStrategy>
+            [[nodiscard]] Result<void, Error> prepare_impl(
+                const ReplayEvent& event, Policy& policy, const QuoteQualityPolicy& quality,
+                Apply&& apply_fill, BeforeStrategy&& before_strategy) {
                 if (const auto matched = match_impl<Error>(event, policy, apply_fill, quality); !matched) {
                     return matched;
                 }
-                if (const auto prepared = before_strategy(); !prepared) {
-                    return prepared;
+                return std::invoke(before_strategy);
+            }
+
+            template <typename Error, typename Policy, typename Handler, typename Apply>
+            [[nodiscard]] Result<void, Error> notify_impl(
+                const ReplayEvent& event, const ReplayContext& replay, Policy& policy,
+                Handler& strategy, Apply&& apply_fill) {
+                using Outcome = Result<void, Error>;
+                if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    publish_fill_report(*fill);
                 }
                 const auto call_strategy = [&] {
-                    const auto view = context(event.available_at());
+                    const auto view = context(event.available_at(), replay.metadata());
                     std::invoke(strategy, event, view);
                 };
                 if constexpr (OrderArrivalExecutionPolicy<Policy>) {
@@ -837,9 +1150,17 @@ namespace orvyquant {
                 if (const auto queued = replay.schedule(report); !queued) {
                     return Outcome::failure(queued.error());
                 }
+                const auto cash_after = cash_after_execution(
+                    cash_posting, std::span<const FeePosting>{execution_fees});
+                auto position_after = position_after_execution(fill);
+                auto visibility = stage_visibility(
+                    fill, staged.before(), staged.after(),
+                    cash_after ? std::move(*cash_after) : std::vector<std::pair<CurrencyId, Money>>{},
+                    position_after);
                 const auto finalize = [&]() noexcept {
                     fee_model.commit(std::move(proposal));
                     staged.commit();
+                    visibility.commit();
                 };
                 const auto posted = ledger_->apply_trade_with_fees(
                     fill, cash_posting, std::move(execution_fees), finalize);
@@ -854,6 +1175,10 @@ namespace orvyquant {
             std::optional<std::map<InstrumentId, QuoteEvent>> standing_quotes_;
             std::optional<std::chrono::nanoseconds> standing_quote_age_;
             std::set<std::pair<MarketTimestamp, InstrumentId>> standing_by_observation_;
+            std::map<OrderId, VisibleSnapshot<WorkingOrder>> visible_orders_;
+            std::map<CurrencyId, VisibleSnapshot<Money>> visible_cash_;
+            std::map<InstrumentId, VisibleSnapshot<std::optional<Position>>> visible_positions_;
+            std::map<ExecutionId, PendingVisibility> pending_visibility_;
             std::uint64_t last_execution_{0};
             volatile bool submitting_{false};
             bool queue_working_orders_{false};
@@ -864,7 +1189,7 @@ namespace orvyquant {
 
     /**
      * @brief Replays observations with a caller-selected execution policy.
-     * @param events Single-pass feed ordered by availability time, or a
+     * @param events Single-pass feed ordered by availability time, or a lazy
      *               `merge_replay_feeds()` result.
      *               Feed-supplied fills are rejected. Supplied order updates
      *               are delivered without changing the registry.
@@ -895,7 +1220,10 @@ namespace orvyquant {
      * @param quote_quality Handling for non-positive quotes and, when configured, stale observations.
      * @return Success or the first replay or execution error.
      *
-     * Observation matching runs before strategy delivery. Arrival matching runs
+     * Observation matching and its accounting commit run before strategy
+     * delivery. Same-time fill reports are delivered before that observation's
+     * callback, so read-only context snapshots do not expose unreported fills.
+     * Arrival matching runs
      * after each strategy callback for orders it newly accepted, in ID order.
      * The latest delivered quote is usable at the same timestamp and skipped
      * updates clear its instrument's cache. Arrival policies get one attempt
@@ -926,7 +1254,9 @@ namespace orvyquant {
         detail::ExecutionReplayState state{nullptr, policy};
         return detail::run_scheduled_replay<ExecutionReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
-                return state.deliver(event, replay, policy, strategy, quote_quality);
+                return state.prepare_execution(event, replay, policy, quote_quality);
+            }, [&](const ReplayEvent& event, const ReplayContext& replay) {
+                return state.notify_execution(event, replay, policy, strategy);
             }, [](const ReplayEvent& historical) {
                 using Outcome = Result<void, ExecutionReplayError>;
                 if (std::holds_alternative<Fill>(historical.payload())) {
@@ -983,11 +1313,12 @@ namespace orvyquant {
         detail::ExecutionReplayState state{&ledger, policy};
         return detail::run_scheduled_replay<AccountingReplayError>(std::forward<Events>(events),
             [&](const ReplayEvent& event, const ReplayContext& replay) {
-                const auto no_lifecycle = [](const ReplayEvent&, const ReplayContext&) {
-                    return Result<void, AccountingReplayError>::success();
-                };
-                return state.deliver_accounted(event, replay, policy, strategy, cash_model, fee_model,
-                                               quote_quality, no_lifecycle);
+                return state.prepare_accounted(event, policy, quote_quality, replay,
+                    cash_model, fee_model, [](const ReplayEvent&, const ReplayContext&) {
+                        return Result<void, AccountingReplayError>::success();
+                    });
+            }, [&](const ReplayEvent& event, const ReplayContext& replay) {
+                return state.notify_accounted(event, replay, policy, strategy, cash_model, fee_model);
             }, [](const ReplayEvent& historical) {
                 using Outcome = Result<void, AccountingReplayError>;
                 if (std::holds_alternative<Fill>(historical.payload())) {
@@ -1062,8 +1393,10 @@ namespace orvyquant {
                     }
                     return Outcome::success();
                 };
-                return state.deliver_accounted(event, replay, policy, strategy, cash_model,
-                    fee_model, quote_quality, apply_lifecycle);
+                return state.prepare_accounted(event, policy, quote_quality, replay,
+                    cash_model, fee_model, apply_lifecycle);
+            }, [&](const ReplayEvent& event, const ReplayContext& replay) {
+                return state.notify_accounted(event, replay, policy, strategy, cash_model, fee_model);
             }, [](const ReplayEvent& historical) {
                 using Outcome = Result<void, AccountingReplayError>;
                 if (std::holds_alternative<Fill>(historical.payload())) {
