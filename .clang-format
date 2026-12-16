@@ -1,0 +1,11 @@
+BasedOnStyle: LLVM
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ContinuationIndentWidth: 8
+ColumnLimit: 0
+NamespaceIndentation: All
+AccessModifierOffset: -4
+PointerAlignment: Right
+DerivePointerAlignment: false
+SortIncludes: false
