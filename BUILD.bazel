@@ -467,6 +467,9 @@ cc_test(
 
 cc_test(
     name = "working_order_test",
-    srcs = ["orvyquant/domain/tests/orders/working_order_test.cpp"],
+    srcs = [
+        "orvyquant/domain/tests/orders/working_order_test.cpp",
+        "orvyquant/domain/tests/test_support.hpp",
+    ],
     deps = [":engine"],
 )
