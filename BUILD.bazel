@@ -457,6 +457,15 @@ cc_test(
 )
 
 cc_test(
+    name = "trailing_stop_offset_test",
+    srcs = [
+        "orvyquant/domain/tests/orders/trailing_stop_offset_test.cpp",
+        "orvyquant/domain/tests/test_support.hpp",
+    ],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "working_order_test",
     srcs = ["orvyquant/domain/tests/orders/working_order_test.cpp"],
     deps = [":engine"],
