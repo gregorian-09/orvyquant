@@ -31,11 +31,11 @@ namespace orvyquant {
          * @return An update with the order ID, current status, and quantities.
          */
         [[nodiscard]] static constexpr OrderUpdate from_order(
-            const OrderSubmissionId submission_id, const WorkingOrder& order,
-            const MarketTimestamp effective_at) noexcept {
+                const OrderSubmissionId submission_id, const WorkingOrder &order,
+                const MarketTimestamp effective_at) noexcept {
             return OrderUpdate{submission_id, order.id(), effective_at, order.filled_quantity(),
                                order.open_quantity(), order.request().instrument_id(), order.status(),
-                               order.closure_reason()};
+                               order.closure_reason(), order.is_triggered()};
         }
 
         /**
@@ -46,10 +46,10 @@ namespace orvyquant {
          * @return A rejected update with zero filled and open quantity.
          */
         [[nodiscard]] static constexpr OrderUpdate rejected(
-            const OrderSubmissionId submission_id, const InstrumentId instrument_id,
-            const MarketTimestamp effective_at) noexcept {
+                const OrderSubmissionId submission_id, const InstrumentId instrument_id,
+                const MarketTimestamp effective_at) noexcept {
             return OrderUpdate{submission_id, std::nullopt, effective_at, Quantity{}, Quantity{},
-                               instrument_id, OrderStatus::Rejected, OrderClosureReason::None};
+                               instrument_id, OrderStatus::Rejected, OrderClosureReason::None, false};
         }
 
         /// Returns the submitter's key for this order request.
@@ -77,6 +77,9 @@ namespace orvyquant {
             return closure_reason_;
         }
 
+        /// Returns whether a stop order has triggered, including after a partial fill.
+        [[nodiscard]] constexpr bool is_triggered() const noexcept { return triggered_; }
+
         /// Returns the effective simulated time, independently of delivery time.
         [[nodiscard]] constexpr MarketTimestamp effective_at() const noexcept {
             return effective_at_;
@@ -94,12 +97,14 @@ namespace orvyquant {
 
     private:
         constexpr OrderUpdate(const OrderSubmissionId submission_id, const std::optional<OrderId> order_id,
-                              const MarketTimestamp effective_at, const Quantity filled_quantity,
+                              const MarketTimestamp effective_at, const Quantity filled_quantity, // NOLINT(bugprone-easily-swappable-parameters): filled and open quantity are ordered snapshots from the same transition.
                               const Quantity open_quantity, const InstrumentId instrument_id,
-                              const OrderStatus status, const OrderClosureReason closure_reason) noexcept
+                              const OrderStatus status, const OrderClosureReason closure_reason,
+                              const bool triggered) noexcept
             : submission_id_{submission_id}, order_id_{order_id}, effective_at_{effective_at},
               filled_quantity_{filled_quantity}, open_quantity_{open_quantity},
-              instrument_id_{instrument_id}, status_{status}, closure_reason_{closure_reason} {}
+              instrument_id_{instrument_id}, status_{status}, closure_reason_{closure_reason},
+              triggered_{triggered} {}
 
         OrderSubmissionId submission_id_;
         std::optional<OrderId> order_id_;
@@ -109,11 +114,12 @@ namespace orvyquant {
         InstrumentId instrument_id_;
         OrderStatus status_;
         OrderClosureReason closure_reason_;
+        bool triggered_;
     };
 
     static_assert(sizeof(OrderUpdate) <= 64);
     static_assert(std::is_trivially_copyable_v<OrderUpdate>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif
