@@ -9,6 +9,7 @@
 #include "orvyquant/domain/headers/market_data/depth_frame.hpp"
 #include "orvyquant/domain/headers/market_data/quote_quality.hpp"
 #include "orvyquant/domain/headers/orders/order_cancellation.hpp"
+#include "orvyquant/domain/headers/orders/order_replacement.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/replay/replay_feed_merge.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
@@ -502,6 +503,25 @@ namespace orvyquant {
          */
         [[nodiscard]] Result<OrderCancelReceipt, OrderCancelError>
         cancel(OrderCancelRequestId request_id, OrderId order_id) const;
+
+
+        /**
+         * @brief Cancels an order, then submits a request for the desired chain total.
+         * @param cancel_id Idempotency key for the old-order cancellation.
+         * @param submission_id Idempotency key for the replacement order.
+         * @param old_order_id Accepted order being replaced.
+         * @param requested_total Replacement request whose quantity is the desired
+         * chain total.
+         * @return Both lifecycle receipts; the replacement is empty when prior fills
+         * meet the target.
+         * @throws std::bad_alloc If cancellation or submission records cannot be stored.
+         *
+         * Cancellation takes effect before replacement validation and submission.
+         * If replacement submission fails, the old order remains canceled.
+         */
+        [[nodiscard]] Result<OrderReplaceReceipt, OrderReplaceError>
+        replace(OrderCancelRequestId cancel_id, OrderSubmissionId submission_id,
+                OrderId old_order_id, const OrderRequest &requested_total) const;
 
         /// Returns the current snapshot of an accepted order, if present.
         [[nodiscard]] std::optional<WorkingOrder> order(OrderId id) const noexcept;

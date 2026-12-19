@@ -20,6 +20,56 @@ namespace orvyquant {
         return state_.cancel(request_id, order_id, now_, replay_);
     }
 
+
+    Result<OrderReplaceReceipt, OrderReplaceError> ExecutionReplayContext::replace(
+            const OrderCancelRequestId cancel_id, const OrderSubmissionId submission_id,
+            const OrderId old_order_id, const OrderRequest &requested_total) const {
+        using Outcome = Result<OrderReplaceReceipt, OrderReplaceError>;
+        const auto previous = state_.order(old_order_id);
+        if (!previous) {
+            return Outcome::failure(OrderCancelError::UnknownOrder);
+        }
+        const auto old_request = previous->request();
+        if (requested_total.instrument_id() != old_request.instrument_id()) {
+            return Outcome::failure(OrderReplaceFailure::InstrumentMismatch);
+        }
+        if (requested_total.side() != old_request.side()) {
+            return Outcome::failure(OrderReplaceFailure::SideMismatch);
+        }
+
+        const auto canceled = cancel(cancel_id, old_order_id);
+        if (!canceled) {
+            return Outcome::failure(canceled.error());
+        }
+        if (canceled.value().result == OrderCancelResult::TooLateToCancel) {
+            return Outcome::failure(OrderReplaceFailure::TooLateToCancel);
+        }
+
+        const auto filled = previous->filled_quantity();
+        std::optional<OrderSubmissionReceipt> replacement;
+        if (requested_total.quantity().scaled_units() > filled.scaled_units()) {
+            const auto residual = requested_total.quantity().checked_subtract(filled);
+            if (!residual) {
+                return Outcome::failure(OrderReplaceFailure::InvalidQuantity);
+            }
+            const auto adjusted = requested_total.with_quantity(*residual);
+            if (!adjusted) {
+                return Outcome::failure(OrderReplaceFailure::InvalidQuantity);
+            }
+            const auto submitted = submit(submission_id, *adjusted);
+            if (!submitted) {
+                return Outcome::failure(submitted.error());
+            }
+            replacement = submitted.value();
+        }
+        return Outcome::success(OrderReplaceReceipt{
+                .cancellation = canceled.value(),
+                .replacement = replacement,
+                .filled_before_replace = filled,
+                .replaced_order = old_order_id,
+        });
+    }
+
     std::optional<WorkingOrder> ExecutionReplayContext::order(const OrderId id) const noexcept {
         return state_.order(id);
     }
