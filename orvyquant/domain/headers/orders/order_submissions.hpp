@@ -17,7 +17,10 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
+#include <set>
+#include <span>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -27,27 +30,44 @@ namespace orvyquant {
 
     /// The original acceptance decision and whether this call recorded it.
     struct OrderSubmissionReceipt {
-        std::optional<OrderId> order_id;  ///< Empty when the admission check rejected the request.
-        bool is_new;                      ///< True on the call that records the outcome.
+        std::optional<OrderId> order_id; ///< Empty when the admission check rejected the request.
+        bool is_new;                     ///< True on the call that records the outcome.
     };
 
     static_assert(sizeof(OrderSubmissionReceipt) <= 24);
     static_assert(std::is_trivially_copyable_v<OrderSubmissionReceipt>);
 
     enum class OrderSubmissionError : std::uint8_t {
-        ConflictingRequest,       ///< The key already identifies different order instructions.
-        InProgress,               ///< Admission is running and this key has no completed outcome.
-        OrderIdsExhausted,         ///< No further accepted order IDs can be issued.
-        UnresolvedTimeInForce,     ///< No explicit validity instruction was selected.
-        InvalidExpiry,             ///< The expiry is missing or not later than acceptance.
-        MissingSessionCalendar,    ///< A DAY order has no resolved session close.
-        OutsideActiveSession,      ///< A DAY order does not expire after acceptance.
+        ConflictingRequest,            ///< The key already identifies different order instructions.
+        InProgress,                    ///< Admission is running and this key has no completed outcome.
+        OrderIdsExhausted,             ///< No further accepted order IDs can be issued.
+        UnsupportedOrderType,          ///< The selected execution profile cannot implement this request type.
+        MissingTriggerCapability,      ///< Declared input lacks the selected stop trigger source.
+        UnresolvedTimeInForce,         ///< No explicit or configured validity instruction was selected.
+        InvalidExpiry,                 ///< The explicit expiry is not later than effective acceptance.
+        MissingSessionCalendar,        ///< DAY validity has no resolved session close.
+        OutsideActiveSession,          ///< DAY order working time is outside its configured session.
+        UnsupportedTimeInForce,        ///< The selected execution profile cannot enforce this instruction.
+        ReduceOnlyRequiresAccounting,  ///< No portfolio position is available to enforce reduce-only.
+        ReduceOnlyPositionUnavailable, ///< The instrument has no open position to reduce.
+        ReduceOnlyWrongSide,           ///< The request direction would add to, rather than reduce, exposure.
+        ReduceOnlyExceedsAvailable,    ///< Existing reduce-only reservations leave insufficient exposure.
+        UnknownOrderGroup,             ///< No OCO definition has the requested group ID.
+        InvalidOrderGroupMember,       ///< Member instrument, side, or exit mode disagrees with its group.
+        OrderGroupCapacityReached,     ///< The OCO group has no remaining cumulative fill capacity.
+        PriceOffTick,                  ///< An order price violates the active instrument tick rule.
+        QuantityOffIncrement,          ///< Order quantity violates the active instrument increment.
+        MissingInstrumentTerms,        ///< Configured validation has no active point-in-time terms.
+        InvalidEffectiveRequest,       ///< A custom validator changed non-adjustable order identity.
+        OrderValidationRejected,       ///< A custom request-validation policy rejected the request.
+        InstrumentClosed,              ///< The instrument's configured lifecycle cutoff has passed.
+        LifecycleFeePostingFailed,     ///< Lifecycle fee accounting rejected this admission.
     };
 
     /// Indicates whether an execution changed the registered order.
     enum class FillApplication : std::uint8_t {
-        Applied,         ///< This call applied the execution.
-        AlreadyApplied,  ///< The same execution had already been applied.
+        Applied,        ///< This call applied the execution.
+        AlreadyApplied, ///< The same execution had already been applied.
     };
 
     /**
@@ -69,26 +89,78 @@ namespace orvyquant {
          */
         class PreparedFill {
         public:
-            PreparedFill(const PreparedFill&) = delete;
-            PreparedFill& operator=(const PreparedFill&) = delete;
+            PreparedFill(const PreparedFill &) = delete;
+            PreparedFill &operator=(const PreparedFill &) = delete;
 
-            PreparedFill(PreparedFill&& other) noexcept
+            PreparedFill(PreparedFill &&other) noexcept
                 : owner_{std::exchange(other.owner_, nullptr)}, order_index_{other.order_index_},
                   execution_id_{other.execution_id_}, application_{other.application_},
-                  before_{other.before_}, after_{other.after_} {}
+                  before_{other.before_}, after_{other.after_},
+                  additional_updates_{std::move(other.additional_updates_)},
+                  closure_reports_{std::move(other.closure_reports_)} {}
 
-            PreparedFill& operator=(PreparedFill&&) = delete;
+            PreparedFill &operator=(PreparedFill &&) = delete;
 
             ~PreparedFill() { rollback(); }
 
             [[nodiscard]] FillApplication application() const noexcept { return application_; }
-            [[nodiscard]] const WorkingOrder& before() const noexcept { return *before_; }
-            [[nodiscard]] const WorkingOrder& after() const noexcept { return *after_; }
+            [[nodiscard]] const WorkingOrder &before() const noexcept { return before_; }
+            [[nodiscard]] const WorkingOrder &after() const noexcept { return after_; }
+            [[nodiscard]] std::span<const OrderUpdate> closure_reports() const noexcept {
+                return closure_reports_;
+            }
+
+            /**
+             * @brief Finds the staged post-transition state for an order report.
+             * @param id Order whose report snapshot is needed.
+             * @return Borrowed staged state, or null if this fill did not update that order.
+             */
+            [[nodiscard]] const WorkingOrder *after_order(const OrderId id) const noexcept {
+                if (owner_ == nullptr) {
+                    return nullptr;
+                }
+                if (after_.id() == id) {
+                    return std::addressof(after_);
+                }
+                for (const auto &[index, after] : additional_updates_) {
+                    if (owner_->orders_[index].id() == id) {
+                        return std::addressof(after);
+                    }
+                }
+                return nullptr;
+            }
+
+            /**
+             * @brief Visits staged companion-order transitions while their old states remain intact.
+             * @param handler Receives the submission ID and borrowed before/after order snapshots.
+             *
+             * The visitor runs only while this fill transaction is active. The
+             * registry rejects concurrent order mutation until `commit()` or
+             * rollback-on-destruction.
+             */
+            template <typename Handler>
+                requires std::invocable<Handler &, const OrderSubmissionId &,
+                                        const WorkingOrder &, const WorkingOrder &>
+            // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward): this visitor may run repeatedly and is intentionally invoked as an lvalue.
+            void for_each_additional_transition(Handler &&handler) const {
+                if (!owner_) {
+                    return;
+                }
+                for (const auto &[index, after] : additional_updates_) {
+                    std::invoke(handler, owner_->order_submission_ids_[index],
+                                owner_->orders_[index], after);
+                }
+            }
 
             /// Commits the order snapshot. This operation cannot fail.
             void commit() noexcept {
-                if (owner_) {
-                    owner_->orders_[order_index_] = *after_;
+                if (owner_ != nullptr) {
+                    owner_->retire_reduce_only_order(after_);
+                    owner_->orders_[order_index_] = after_;
+                    for (const auto &[index, updated] : additional_updates_) {
+                        owner_->retire_reduce_only_order(updated);
+                        owner_->orders_[index] = updated;
+                    }
                     owner_->fill_active_ = false;
                     owner_ = nullptr;
                 }
@@ -97,26 +169,32 @@ namespace orvyquant {
         private:
             friend class OrderSubmissions;
 
-            PreparedFill(OrderSubmissions* owner, const std::size_t order_index,
+            PreparedFill(OrderSubmissions *owner, const std::size_t order_index,
                          const ExecutionId execution_id, const FillApplication application,
-                         const WorkingOrder& before, const WorkingOrder& after) noexcept
+                         const WorkingOrder &before, const WorkingOrder &after, // NOLINT(bugprone-easily-swappable-parameters): before/after snapshots are ordered transition states.
+                         std::vector<std::pair<std::size_t, WorkingOrder>> additional_updates = {},
+                         std::vector<OrderUpdate> closure_reports = {}) noexcept
                 : owner_{owner}, order_index_{order_index}, execution_id_{execution_id},
-                  application_{application}, before_{before}, after_{after} {}
+                  application_{application}, before_{before}, after_{after},
+                  additional_updates_{std::move(additional_updates)},
+                  closure_reports_{std::move(closure_reports)} {}
 
             void rollback() noexcept {
-                if (owner_) {
+                if (owner_ != nullptr) {
                     owner_->executions_.erase(execution_id_);
                     owner_->fill_active_ = false;
                     owner_ = nullptr;
                 }
             }
 
-            OrderSubmissions* owner_{};
+            OrderSubmissions *owner_{};
             std::size_t order_index_{};
             ExecutionId execution_id_{};
             FillApplication application_{FillApplication::AlreadyApplied};
-            std::optional<WorkingOrder> before_;
-            std::optional<WorkingOrder> after_;
+            WorkingOrder before_;
+            WorkingOrder after_;
+            std::vector<std::pair<std::size_t, WorkingOrder>> additional_updates_;
+            std::vector<OrderUpdate> closure_reports_;
         };
 
         /**
@@ -128,14 +206,14 @@ namespace orvyquant {
          */
         class PreparedInstrumentCancellation {
         public:
-            PreparedInstrumentCancellation(const PreparedInstrumentCancellation&) = delete;
-            PreparedInstrumentCancellation& operator=(const PreparedInstrumentCancellation&) = delete;
+            PreparedInstrumentCancellation(const PreparedInstrumentCancellation &) = delete;
+            PreparedInstrumentCancellation &operator=(const PreparedInstrumentCancellation &) = delete;
 
-            PreparedInstrumentCancellation(PreparedInstrumentCancellation&& other) noexcept
+            PreparedInstrumentCancellation(PreparedInstrumentCancellation &&other) noexcept
                 : owner_{std::exchange(other.owner_, nullptr)}, updates_{std::move(other.updates_)},
                   staged_cutoff_{std::move(other.staged_cutoff_)} {}
 
-            PreparedInstrumentCancellation& operator=(PreparedInstrumentCancellation&&) = delete;
+            PreparedInstrumentCancellation &operator=(PreparedInstrumentCancellation &&) = delete;
 
             ~PreparedInstrumentCancellation() { rollback(); }
 
@@ -143,10 +221,11 @@ namespace orvyquant {
 
             /// Commits every staged cancellation without allocation or failure.
             void commit() noexcept {
-                if (!owner_) {
+                if (owner_ == nullptr) {
                     return;
                 }
-                for (const auto& [index, order] : updates_) {
+                for (const auto &[index, order] : updates_) {
+                    owner_->retire_reduce_only_order(order);
                     owner_->orders_[index] = order;
                 }
                 if (!staged_cutoff_.empty()) {
@@ -165,20 +244,20 @@ namespace orvyquant {
         private:
             friend class OrderSubmissions;
 
-            PreparedInstrumentCancellation(OrderSubmissions* owner,
-                std::vector<std::pair<std::size_t, WorkingOrder>> updates,
-                std::map<InstrumentId, MarketTimestamp> staged_cutoff) noexcept
+            PreparedInstrumentCancellation(OrderSubmissions *owner,
+                                           std::vector<std::pair<std::size_t, WorkingOrder>> updates,
+                                           std::map<InstrumentId, MarketTimestamp> staged_cutoff) noexcept
                 : owner_{owner}, updates_{std::move(updates)},
                   staged_cutoff_{std::move(staged_cutoff)} {}
 
             void rollback() noexcept {
-                if (owner_) {
+                if (owner_ != nullptr) {
                     owner_->fill_active_ = false;
                     owner_ = nullptr;
                 }
             }
 
-            OrderSubmissions* owner_{};
+            OrderSubmissions *owner_{};
             std::vector<std::pair<std::size_t, WorkingOrder>> updates_;
             std::map<InstrumentId, MarketTimestamp> staged_cutoff_;
         };
@@ -206,6 +285,7 @@ namespace orvyquant {
 
             void commit() noexcept {
                 if (owner_ != nullptr) {
+                    owner_->retire_reduce_only_order(after_);
                     owner_->orders_[index_] = after_;
                     owner_->fill_active_ = false;
                     owner_ = nullptr;
@@ -233,8 +313,11 @@ namespace orvyquant {
         };
 
         OrderSubmissions() = default;
-        OrderSubmissions(const OrderSubmissions&) = delete;
-        OrderSubmissions& operator=(const OrderSubmissions&) = delete;
+        OrderSubmissions(const OrderSubmissions &) = delete;
+        OrderSubmissions &operator=(const OrderSubmissions &) = delete;
+        OrderSubmissions(OrderSubmissions &&) = delete;
+        OrderSubmissions &operator=(OrderSubmissions &&) = delete;
+        ~OrderSubmissions() = default;
 
         /**
          * @brief Checks a new request and records its outcome once.
@@ -245,6 +328,7 @@ namespace orvyquant {
          * @param accepted_at Optional simulated acceptance time; instrument cutoffs reject
          *                    requests at or after their effective time. Omitting the time
          *                    conservatively rejects new requests after a cutoff.
+         * @param resolved_expiry Session close resolved for an accepted DAY order.
          * @return A receipt or a submission error. A matching retry reuses the
          *         original decision and order ID and sets `is_new` to false.
          * @throws Any exception from the admission check or registry storage.
@@ -254,23 +338,28 @@ namespace orvyquant {
          * During an admission check, completed receipts remain readable.
          * Fresh submissions and matching retries of the active key return
          * `OrderSubmissionError::InProgress`. A rejection uses no `OrderId`.
+         * @param original_request Original caller request when `request` is an
+         *                         explicitly adjusted effective request.
          */
         template <typename Check>
             requires requires(Check &check, const OrderRequest &request) {
                 { std::invoke(check, request) } -> std::same_as<bool>;
             }
         [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> submit(
-                const OrderSubmissionId id, const OrderRequest &request, Check &&check,
+                const OrderSubmissionId id, const OrderRequest &request, Check &&check, // NOLINT(cppcoreguidelines-missing-std-forward): admission callables are intentionally invoked as lvalues.
                 const std::optional<MarketTimestamp> accepted_at = std::nullopt,
-                const std::optional<MarketTimestamp> resolved_expiry = std::nullopt) {
+                const std::optional<MarketTimestamp> resolved_expiry = std::nullopt,
+                const bool contingent = false,
+                const OrderRequest *original_request = nullptr) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            const auto &source_request = original_request ? *original_request : request;
             if (fill_active_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
             const auto position = submissions_.lower_bound(id);
             if (position != submissions_.end() && position->first == id) {
                 const auto &submission = position->second;
-                if (!same_request(submission.original_request, request)) {
+                if (!same_request(submission.original_request, source_request)) {
                     return Outcome::failure(OrderSubmissionError::ConflictingRequest);
                 }
                 if (active_key_ == id) {
@@ -286,31 +375,25 @@ namespace orvyquant {
             }
 
             if (request.time_in_force() == TimeInForce::Unresolved) {
-                return reject(id, request, OrderSubmissionError::UnresolvedTimeInForce);
+                return reject(id, source_request, OrderSubmissionError::UnresolvedTimeInForce);
             }
-            if (request.time_in_force() == TimeInForce::GoodTillDate) {
-                const auto expiry = request.expires_at();
-                if (!expiry || (accepted_at && *expiry <= *accepted_at)) {
-                    return reject(id, request, OrderSubmissionError::InvalidExpiry);
-                }
+            if (request.time_in_force() == TimeInForce::GoodTillDate &&
+                accepted_at && request.expires_at() <= accepted_at) {
+                return reject(id, source_request, OrderSubmissionError::InvalidExpiry);
             }
-            if (request.time_in_force() == TimeInForce::Day) {
-                if (!resolved_expiry) {
-                    return reject(id, request, OrderSubmissionError::MissingSessionCalendar);
-                }
-                if (accepted_at && *resolved_expiry <= *accepted_at) {
-                    return reject(id, request, OrderSubmissionError::OutsideActiveSession);
-                }
-            } else if (resolved_expiry) {
-                return reject(id, request, OrderSubmissionError::InvalidExpiry);
+            if (request.time_in_force() == TimeInForce::Day && !resolved_expiry) {
+                return reject(id, source_request, OrderSubmissionError::MissingSessionCalendar);
+            }
+            if (request.time_in_force() == TimeInForce::Day && accepted_at &&
+                resolved_expiry.value_or(MarketTimestamp{}) <= *accepted_at) {
+                return reject(id, source_request, OrderSubmissionError::OutsideActiveSession);
+            }
+            if (request.time_in_force() != TimeInForce::Day && resolved_expiry) {
+                return reject(id, source_request, OrderSubmissionError::InvalidExpiry);
             }
 
-            const auto entry = submissions_.emplace_hint(
-                    position, id,
-                    Submission{.request = request,
-                               .original_request = request,
-                               .order_id = std::nullopt,
-                               .rejection_error = std::nullopt});
+            const auto entry = submissions_.emplace_hint(position, id,
+                                                         Submission{.request = request, .original_request = source_request, .order_id = std::nullopt, .rejection_error = std::nullopt});
             auto &submission = entry->second;
             active_key_ = id;
             try {
@@ -324,20 +407,24 @@ namespace orvyquant {
                         return Outcome::failure(OrderSubmissionError::OrderIdsExhausted);
                     }
                     const auto next_id = OrderId{static_cast<std::uint64_t>(orders_.size()) + 1};
-                    if (orders_.size() == orders_.max_size() ||
-                        order_submission_ids_.size() == order_submission_ids_.max_size()) {
-                        active_key_.reset();
-                        submissions_.erase(entry);
-                        return Outcome::failure(OrderSubmissionError::OrderIdsExhausted);
-                    }
-                    orders_.reserve(orders_.size() + 1);
-                    order_submission_ids_.reserve(order_submission_ids_.size() + 1);
-                    const auto accepted_request = resolved_expiry
-                                                          ? submission.request.with_resolved_day_expiry(
-                                                                    *resolved_expiry)
-                                                          : submission.request;
-                    orders_.push_back(WorkingOrder::from_accepted(next_id, accepted_request));
                     order_submission_ids_.push_back(id);
+                    try {
+                        const auto accepted_request = resolved_expiry
+                                                              ? submission.request.with_resolved_day_expiry(*resolved_expiry)
+                                                              : submission.request;
+                        const auto accepted_order =
+                                WorkingOrder::from_accepted(next_id, accepted_request, contingent);
+                        orders_.push_back(accepted_order);
+                        try {
+                            index_reduce_only_order(accepted_order);
+                        } catch (...) {
+                            orders_.pop_back();
+                            throw;
+                        }
+                    } catch (...) {
+                        order_submission_ids_.pop_back();
+                        throw;
+                    }
                     submission.order_id = next_id;
                 }
                 active_key_.reset();
@@ -350,23 +437,22 @@ namespace orvyquant {
         }
 
         /**
-         * @brief Records a deterministic pre-admission rejection for exact retries.
+         * @brief Records a deterministic pre-admission rejection for retry-safe reporting.
          * @param id Caller-assigned submission key.
          * @param request Instructions associated with the key.
-         * @param reason Stable preflight diagnostic to retain for this key.
-         * @return The rejection error or an idempotency conflict.
-         * @throws std::bad_alloc If the rejection record cannot be allocated.
+         * @param reason Stable preflight diagnostic to return on exact retries.
+         * @return The recorded error, or a key conflict/in-progress result.
+         * @throws std::bad_alloc If the rejection record cannot be stored.
          */
         [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> reject(
-                const OrderSubmissionId id, const OrderRequest &request,
-                const OrderSubmissionError reason) {
+                const OrderSubmissionId id, const OrderRequest &request, const OrderSubmissionError reason) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
             if (fill_active_ || active_key_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
             const auto position = submissions_.lower_bound(id);
             if (position != submissions_.end() && position->first == id) {
-                const auto &submission = position->second;
+                auto &submission = position->second;
                 if (!same_request(submission.original_request, request)) {
                     return Outcome::failure(OrderSubmissionError::ConflictingRequest);
                 }
@@ -375,13 +461,67 @@ namespace orvyquant {
                 }
                 return Outcome::success({submission.order_id, false});
             }
-            submissions_.emplace_hint(
-                    position, id,
-                    Submission{.request = request,
-                               .original_request = request,
-                               .order_id = std::nullopt,
-                               .rejection_error = reason});
+            auto entry = submissions_.emplace_hint(position, id,
+                                                   Submission{.request = request, .original_request = request, .order_id = std::nullopt, .rejection_error = std::nullopt});
+            entry->second.rejection_error = reason;
             return Outcome::failure(reason);
+        }
+
+        /**
+         * @brief Replays a completed decision without rerunning admission policies.
+         * @param id Caller-assigned submission key.
+         * @param original_request Request supplied on the original call.
+         * @return Empty for a new key, or the stable prior receipt/error.
+         *         Different instructions under a known key return a conflict.
+         */
+        [[nodiscard]] std::optional<Result<OrderSubmissionReceipt, OrderSubmissionError>>
+        retry_decision(const OrderSubmissionId id, const OrderRequest &original_request) const {
+            using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            const auto position = submissions_.find(id);
+            if (position == submissions_.end()) {
+                return std::nullopt;
+            }
+            const auto &submission = position->second;
+            if (!same_request(submission.original_request, original_request)) {
+                return Outcome::failure(OrderSubmissionError::ConflictingRequest);
+            }
+            if (active_key_ == id || fill_active_) {
+                return Outcome::failure(OrderSubmissionError::InProgress);
+            }
+            if (submission.rejection_error) {
+                return Outcome::failure(*submission.rejection_error);
+            }
+            return Outcome::success({submission.order_id, false});
+        }
+
+        /**
+         * @brief Rolls back the latest admission made by a larger engine transaction.
+         * @param id Submission key reserved by that transaction.
+         * @return True when a latest accepted order or its uncommitted rejection was removed.
+         *
+         * This operation is restricted to the most recently assigned order so
+         * rollback never renumbers an order that another transition observed.
+         */
+        [[nodiscard]] bool rollback_latest_submission(const OrderSubmissionId id) noexcept {
+            if (fill_active_ || active_key_) {
+                return false;
+            }
+            const auto found = submissions_.find(id);
+            if (found == submissions_.end()) {
+                return false;
+            }
+            if (found->second.order_id) {
+                const auto ordinal = static_cast<std::uint64_t>(*found->second.order_id);
+                if (ordinal != orders_.size() || order_submission_ids_.empty() ||
+                    order_submission_ids_.back() != id) {
+                    return false;
+                }
+                unindex_reduce_only_order(orders_.back());
+                orders_.pop_back();
+                order_submission_ids_.pop_back();
+            }
+            submissions_.erase(found);
+            return true;
         }
 
         /**
@@ -395,7 +535,7 @@ namespace orvyquant {
          * A conflicting ID or failed application leaves the order and execution history
          * unchanged. Publish downstream effects only for `Applied`.
          */
-        [[nodiscard]] Result<FillApplication, ApplyFillError> apply_fill(const Fill& fill);
+        [[nodiscard]] Result<FillApplication, ApplyFillError> apply_fill(const Fill &fill);
 
         /**
          * @brief Reserves a fill and stages the resulting order state.
@@ -407,7 +547,15 @@ namespace orvyquant {
          * retry returns an inactive `AlreadyApplied` transaction and changes
          * no state. While a new transaction is active, mutations are rejected.
          */
-        [[nodiscard]] Result<PreparedFill, ApplyFillError> prepare_fill(const Fill& fill);
+        [[nodiscard]] Result<PreparedFill, ApplyFillError> prepare_fill(
+                const Fill &fill, bool cancel_remainder = false,
+                OrderClosureReason remainder_reason = OrderClosureReason::TimeInForce,
+                std::span<const OrderId> cancel_orders = {},
+                OrderClosureReason sibling_reason = OrderClosureReason::RiskPolicy,
+                std::span<const OrderId> activate_orders = {},
+                std::optional<OrderId> additional_cancel_order = std::nullopt,
+                std::span<const OrderId> resize_orders = {},
+                std::optional<Quantity> resized_open_quantity = std::nullopt);
 
         /**
          * @brief Stages cancellation of all open orders in an instrument.
@@ -418,17 +566,17 @@ namespace orvyquant {
          * @throws std::bad_alloc If snapshots cannot be staged.
          */
         [[nodiscard]] Result<PreparedInstrumentCancellation, ApplyFillError>
-            prepare_cancel_instrument(const InstrumentId instrument_id,
-                const std::optional<MarketTimestamp> cutoff = std::nullopt,
-                const OrderClosureReason reason = OrderClosureReason::CorporateAction) {
+        prepare_cancel_instrument(const InstrumentId instrument_id,
+                                  const std::optional<MarketTimestamp> cutoff = std::nullopt,
+                                  const OrderClosureReason reason = OrderClosureReason::CorporateAction) {
             using Outcome = Result<PreparedInstrumentCancellation, ApplyFillError>;
-            if (fill_active_) {
+            if (active_key_ || fill_active_) {
                 return Outcome::failure(ApplyFillError::AdmissionInProgress);
             }
             fill_active_ = true;
             try {
                 std::size_t count = 0;
-                for (const auto& order : orders_) {
+                for (const auto &order : orders_) {
                     if (order.request().instrument_id() == instrument_id && !is_terminal(order.status())) {
                         ++count;
                     }
@@ -449,7 +597,7 @@ namespace orvyquant {
                     updates.emplace_back(index, canceled);
                 }
                 return Outcome::success(PreparedInstrumentCancellation{
-                    this, std::move(updates), std::move(staged_cutoff)});
+                        this, std::move(updates), std::move(staged_cutoff)});
             } catch (...) {
                 fill_active_ = false;
                 throw;
@@ -486,6 +634,32 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Stages one stop activation so its fee, report, and order state can commit together.
+         * @param id Accepted stop order to activate.
+         * @param evidence Trigger observation and exact effective time.
+         * @return A rollback-on-destruction transition or an order-state error.
+         */
+        [[nodiscard]] Result<PreparedOrderClosure, ApplyFillError> prepare_stop_activation(
+                const OrderId id, const StopTriggerEvidence evidence) noexcept {
+            using Outcome = Result<PreparedOrderClosure, ApplyFillError>;
+            if (active_key_ || fill_active_) {
+                return Outcome::failure(ApplyFillError::AdmissionInProgress);
+            }
+            const auto index = order_index(id);
+            if (!index) {
+                return Outcome::failure(ApplyFillError::UnknownOrder);
+            }
+            auto after = orders_[*index];
+            if (const auto activated = after.activate_stop(evidence); !activated) {
+                return Outcome::failure(activated.error());
+            }
+            const auto update = OrderUpdate::from_order(
+                    order_submission_ids_[*index], after, evidence.triggered_at);
+            fill_active_ = true;
+            return Outcome::success(PreparedOrderClosure{this, *index, after, update});
+        }
+
+        /**
          * @brief Reports the current outcome for a submission.
          * @param id Original submission key.
          * @param effective_at Effective time supplied by the simulation in Unix-epoch nanoseconds.
@@ -493,7 +667,20 @@ namespace orvyquant {
          *         still-pending submission returns `std::nullopt`.
          */
         [[nodiscard]] std::optional<OrderUpdate> order_update(
-            OrderSubmissionId id, MarketTimestamp effective_at) const noexcept;
+                OrderSubmissionId id, MarketTimestamp effective_at) const noexcept;
+
+        /// Returns the submission key associated with an accepted order.
+        [[nodiscard]] std::optional<OrderSubmissionId> submission_id(const OrderId id) const noexcept {
+            const auto index = order_index(id);
+            return index ? std::optional{order_submission_ids_[*index]} : std::nullopt;
+        }
+
+        /// Returns the accepted order for an exact submission key, if it has one.
+        [[nodiscard]] std::optional<OrderId> accepted_order(
+                const OrderSubmissionId id) const noexcept {
+            const auto found = submissions_.find(id);
+            return found == submissions_.end() ? std::nullopt : found->second.order_id;
+        }
 
         /// Returns a snapshot of an accepted order, or an empty value for an unknown ID.
         [[nodiscard]] std::optional<WorkingOrder> find(const OrderId id) const noexcept {
@@ -501,6 +688,107 @@ namespace orvyquant {
                 return orders_[*index];
             }
             return std::nullopt;
+        }
+
+        /**
+         * @brief Visits live reduce-only orders in acceptance order for one instrument and side.
+         * @param instrument_id Instrument whose closing orders are requested.
+         * @param side Closing direction to match.
+         * @param before_order_id Optional exclusive order-ID cutoff for a prior-reservation query.
+         * @param visitor Read-only handler invoked once for each matching live order.
+         *
+         * Orders are removed from this index when a fill, cancellation, expiry,
+         * or lifecycle transition closes them. The visitor must not mutate this
+         * registry while it is running.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const WorkingOrder &>
+        void visit_live_reduce_only_orders(const InstrumentId instrument_id,
+                                           const OrderSide side,
+                                           const std::optional<OrderId> before_order_id,
+                                           Visitor visitor) const {
+            const auto found = reduce_only_orders_.find({instrument_id, side});
+            if (found == reduce_only_orders_.end()) {
+                return;
+            }
+            const auto &ids = found->second;
+            const auto end = before_order_id ? ids.lower_bound(*before_order_id) : ids.end();
+            for (auto current = ids.begin(); current != end; ++current) {
+                const auto index = order_index(*current);
+                if (index) {
+                    std::invoke(visitor, orders_[*index]);
+                }
+            }
+        }
+
+        /**
+         * @brief Returns original caller instructions retained for an accepted order.
+         * @param id Accepted order identifier.
+         * @return The unadjusted request, or empty when the ID is unknown.
+         */
+        [[nodiscard]] std::optional<OrderRequest> original_request(const OrderId id) const noexcept {
+            const auto index = order_index(id);
+            if (!index) {
+                return std::nullopt;
+            }
+            const auto submission = submissions_.find(order_submission_ids_[*index]);
+            return submission == submissions_.end()
+                           ? std::nullopt
+                           : std::optional{submission->second.original_request};
+        }
+
+        /**
+         * @brief Records the qualifying observation that activates a stop order.
+         * @param id Accepted stop order to activate.
+         * @param evidence Observation source, trigger value, and availability time.
+         * @return Success, or an error with no order mutation.
+         *
+         * This is called by the replay owner after trigger evaluation and before
+         * the strategy sees the qualifying observation. It does not execute the order.
+         */
+        [[nodiscard]] Result<void, ApplyFillError> activate_stop(
+                const OrderId id, const StopTriggerEvidence evidence) noexcept {
+            using Outcome = Result<void, ApplyFillError>;
+            if (fill_active_) {
+                return Outcome::failure(ApplyFillError::AdmissionInProgress);
+            }
+            const auto index = order_index(id);
+            if (!index) {
+                return Outcome::failure(ApplyFillError::UnknownOrder);
+            }
+            auto updated = orders_[*index];
+            if (const auto activated = updated.activate_stop(evidence); !activated) {
+                return activated;
+            }
+            orders_[*index] = updated;
+            return Outcome::success();
+        }
+
+        /**
+         * @brief Commits one eligible price into a trailing order's watermark.
+         * @param id Accepted trailing stop order.
+         * @param observed_price Price selected by the order's trigger source.
+         * @return The committed watermark change, or an error without mutation.
+         */
+        [[nodiscard]] Result<TrailingReferenceChange, ApplyFillError> observe_trailing_price(
+                const OrderId id, const Price observed_price) noexcept {
+            using Outcome = Result<TrailingReferenceChange, ApplyFillError>;
+            if (active_key_ || fill_active_) {
+                return Outcome::failure(ApplyFillError::AdmissionInProgress);
+            }
+            const auto index = order_index(id);
+            if (!index) {
+                return Outcome::failure(ApplyFillError::UnknownOrder);
+            }
+            auto updated = orders_[*index];
+            const auto change = updated.observe_trailing_price(observed_price);
+            if (change == TrailingReferenceChange::Invalid) {
+                return Outcome::failure(ApplyFillError::InvalidTrailingReference);
+            }
+            if (change != TrailingReferenceChange::Unchanged) {
+                orders_[*index] = updated;
+            }
+            return Outcome::success(change);
         }
 
         /**
@@ -519,7 +807,54 @@ namespace orvyquant {
             return OrderId{static_cast<std::uint64_t>(orders_.size())};
         }
 
+        /// Returns whether an instrument remains open at the supplied acceptance time.
+        [[nodiscard]] bool before_instrument_cutoff(
+                const InstrumentId instrument_id, const MarketTimestamp accepted_at) const noexcept {
+            const auto cutoff = instrument_cutoffs_.find(instrument_id);
+            return cutoff == instrument_cutoffs_.end() || accepted_at < cutoff->second;
+        }
+
     private:
+        using ReduceOnlyIndexKey = std::pair<InstrumentId, OrderSide>;
+
+        void index_reduce_only_order(const WorkingOrder &order) {
+            if (!order.request().reduce_only()) {
+                return;
+            }
+            const ReduceOnlyIndexKey key{order.request().instrument_id(), order.request().side()};
+            const auto [position, inserted] = reduce_only_orders_.try_emplace(key);
+            try {
+                position->second.insert(order.id());
+            } catch (...) {
+                if (inserted && position->second.empty()) {
+                    reduce_only_orders_.erase(position);
+                }
+                throw;
+            }
+        }
+
+        void retire_reduce_only_order(const WorkingOrder &order) noexcept {
+            if (!is_terminal(order.status())) {
+                return;
+            }
+            unindex_reduce_only_order(order);
+        }
+
+        void unindex_reduce_only_order(const WorkingOrder &order) noexcept {
+            if (!order.request().reduce_only()) {
+                return;
+            }
+            const ReduceOnlyIndexKey key{order.request().instrument_id(), order.request().side()};
+            const auto found = reduce_only_orders_.find(key);
+            if (found == reduce_only_orders_.end()) {
+                return;
+            }
+            found->second.erase(order.id());
+            if (found->second.empty()) {
+                reduce_only_orders_.erase(found);
+            }
+        }
+
         [[nodiscard]] std::optional<std::size_t> order_index(const OrderId id) const noexcept {
             const auto number = static_cast<std::uint64_t>(id);
             if (number == 0 || std::cmp_greater(number, orders_.size())) {
@@ -537,18 +872,32 @@ namespace orvyquant {
 
         [[nodiscard]] static bool same_request(const OrderRequest &left,
                                                const OrderRequest &right) noexcept {
-            return left == right;
+            if (left.instrument_id() != right.instrument_id() || left.side() != right.side() ||
+                left.quantity().scaled_units() != right.quantity().scaled_units() ||
+                left.type() != right.type()) {
+                return false;
+            }
+            const auto left_limit = left.limit_price();
+            const auto right_limit = right.limit_price();
+            const auto left_stop = left.stop_price();
+            const auto right_stop = right.stop_price();
+            return left_limit == right_limit && left_stop == right_stop &&
+                   left.stop_trigger_source() == right.stop_trigger_source() &&
+                   left.trailing_offset() == right.trailing_offset() &&
+                   left.validity() == right.validity() &&
+                   left.reduce_only() == right.reduce_only();
         }
 
         std::map<OrderSubmissionId, Submission> submissions_;
         std::map<InstrumentId, MarketTimestamp> instrument_cutoffs_;
         std::vector<WorkingOrder> orders_;
         std::vector<OrderSubmissionId> order_submission_ids_;
+        std::map<ReduceOnlyIndexKey, std::set<OrderId>> reduce_only_orders_;
         std::unordered_map<ExecutionId, Fill> executions_;
         std::optional<OrderSubmissionId> active_key_;
         bool fill_active_{false};
     };
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif
