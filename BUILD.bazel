@@ -350,6 +350,15 @@ cc_test(
 )
 
 cc_test(
+    name = "order_closure_test",
+    srcs = [
+        "orvyquant/domain/tests/orders/order_closure_test.cpp",
+        "orvyquant/domain/tests/test_support.hpp",
+    ],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "order_update_test",
     srcs = ["orvyquant/domain/tests/orders/order_update_test.cpp"],
     deps = [":engine"],

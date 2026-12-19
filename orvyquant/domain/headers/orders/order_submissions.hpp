@@ -179,6 +179,55 @@ namespace orvyquant {
             std::map<InstrumentId, MarketTimestamp> staged_cutoff_;
         };
 
+        /**
+         * @brief Stages a single cancellation or expiry with its report snapshot.
+         *
+         * The report is queued before `commit()`. Destroying an uncommitted
+         * object leaves the order unchanged and releases the mutation guard.
+         */
+        class PreparedOrderClosure {
+        public:
+            PreparedOrderClosure(const PreparedOrderClosure &) = delete;
+            PreparedOrderClosure &operator=(const PreparedOrderClosure &) = delete;
+
+            PreparedOrderClosure(PreparedOrderClosure &&other) noexcept
+                : owner_{std::exchange(other.owner_, nullptr)}, index_{other.index_},
+                  after_{other.after_}, update_{other.update_} {}
+
+            PreparedOrderClosure &operator=(PreparedOrderClosure &&) = delete;
+            ~PreparedOrderClosure() { rollback(); }
+
+            [[nodiscard]] const std::optional<OrderUpdate> &update() const noexcept { return update_; }
+            [[nodiscard]] const WorkingOrder &after() const noexcept { return after_; }
+
+            void commit() noexcept {
+                if (owner_ != nullptr) {
+                    owner_->orders_[index_] = after_;
+                    owner_->fill_active_ = false;
+                    owner_ = nullptr;
+                }
+            }
+
+        private:
+            friend class OrderSubmissions;
+
+            PreparedOrderClosure(OrderSubmissions *owner, const std::size_t index,
+                                 const WorkingOrder &after, const std::optional<OrderUpdate> update) noexcept
+                : owner_{owner}, index_{index}, after_{after}, update_{update} {}
+
+            void rollback() noexcept {
+                if (owner_ != nullptr) {
+                    owner_->fill_active_ = false;
+                    owner_ = nullptr;
+                }
+            }
+
+            OrderSubmissions *owner_{};
+            std::size_t index_{};
+            WorkingOrder after_;
+            std::optional<OrderUpdate> update_;
+        };
+
         OrderSubmissions() = default;
         OrderSubmissions(const OrderSubmissions&) = delete;
         OrderSubmissions& operator=(const OrderSubmissions&) = delete;
@@ -324,6 +373,35 @@ namespace orvyquant {
                 fill_active_ = false;
                 throw;
             }
+        }
+
+        /**
+         * @brief Prepares one order cancellation or expiry for an effective time.
+         * @param id Accepted order to close.
+         * @param expire True expires the order; false cancels it.
+         * @param reason Auditable closure reason.
+         * @param effective_at Effective simulated timestamp recorded in the report.
+         * @return A rollback-on-destruction transition and an optional report.
+         */
+        [[nodiscard]] Result<PreparedOrderClosure, ApplyFillError> prepare_close_order(
+                const OrderId id, const bool expire, const OrderClosureReason reason,
+                const MarketTimestamp effective_at) noexcept {
+            using Outcome = Result<PreparedOrderClosure, ApplyFillError>;
+            if (active_key_ || fill_active_) {
+                return Outcome::failure(ApplyFillError::AdmissionInProgress);
+            }
+            const auto index = order_index(id);
+            if (!index) {
+                return Outcome::failure(ApplyFillError::UnknownOrder);
+            }
+            auto after = orders_[*index];
+            if (is_terminal(after.status()) ||
+                !(expire ? after.expire(reason) : after.cancel(reason))) {
+                return Outcome::success(PreparedOrderClosure{nullptr, *index, after, std::nullopt});
+            }
+            const auto update = OrderUpdate::from_order(order_submission_ids_[*index], after, effective_at);
+            fill_active_ = true;
+            return Outcome::success(PreparedOrderClosure{this, *index, after, update});
         }
 
         /**
