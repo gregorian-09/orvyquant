@@ -15,6 +15,11 @@ namespace orvyquant {
         return state_.submit(key, request, now_);
     }
 
+    Result<OrderCancelReceipt, OrderCancelError> ExecutionReplayContext::cancel(
+            const OrderCancelRequestId request_id, const OrderId order_id) const {
+        return state_.cancel(request_id, order_id, now_, replay_);
+    }
+
     std::optional<WorkingOrder> ExecutionReplayContext::order(const OrderId id) const noexcept {
         return state_.order(id);
     }
@@ -62,9 +67,9 @@ namespace orvyquant {
         }
 
         Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayState::submit(
-            const OrderSubmissionId key, const OrderRequest& request, const MarketTimestamp now) {
+                const OrderSubmissionId key, const OrderRequest &request, const MarketTimestamp now) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
-            if (submitting_) {
+            if (submitting_ || canceling_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
             struct SubmissionGuard {
@@ -92,6 +97,93 @@ namespace orvyquant {
                 return receipt;
             } catch (...) {
                 pending.pop_back();
+                throw;
+            }
+        }
+
+        Result<OrderCancelReceipt, OrderCancelError> ExecutionReplayState::cancel(
+                const OrderCancelRequestId request_id, const OrderId order_id,
+                const MarketTimestamp now, const ReplayContext &replay) {
+            using Outcome = Result<OrderCancelReceipt, OrderCancelError>;
+            if (canceling_ || submitting_) {
+                return Outcome::failure(OrderCancelError::MutationInProgress);
+            }
+            struct CancellationGuard {
+                explicit CancellationGuard(bool &active) noexcept : active_{&active} {}
+
+                CancellationGuard(const CancellationGuard &) = delete;
+                CancellationGuard &operator=(const CancellationGuard &) = delete;
+                CancellationGuard(CancellationGuard &&) = delete;
+                CancellationGuard &operator=(CancellationGuard &&) = delete;
+
+                ~CancellationGuard() noexcept { *active_ = false; }
+
+            private:
+                bool *active_;
+            };
+            canceling_ = true;
+            const CancellationGuard guard{canceling_};
+
+            if (const auto existing = cancel_requests_.find(request_id);
+                existing != cancel_requests_.end()) {
+                if (existing->second.order_id != order_id) {
+                    return Outcome::failure(OrderCancelError::ConflictingRequest);
+                }
+                auto receipt = existing->second.receipt;
+                receipt.is_new = false;
+                return Outcome::success(receipt);
+            }
+
+            const auto before = orders_.find(order_id);
+            if (!before) {
+                return Outcome::failure(OrderCancelError::UnknownOrder);
+            }
+            auto result = is_terminal(before->status())
+                                  ? OrderCancelResult::TooLateToCancel
+                                  : OrderCancelResult::Canceled;
+            auto receipt = OrderCancelReceipt{
+                    .request_id = request_id,
+                    .order_id = order_id,
+                    .result = result,
+                    .is_new = true,
+            };
+            const auto decision = cancel_requests_.emplace(
+                                                          request_id, CancelDecision{.order_id = order_id, .receipt = receipt})
+                                          .first;
+            try {
+                std::optional<OrderSubmissions::PreparedOrderClosure> prepared;
+                if (result == OrderCancelResult::Canceled) {
+                    auto staged = orders_.prepare_close_order(
+                            order_id, false, OrderClosureReason::UserRequest, now);
+                    if (!staged) {
+                        cancel_requests_.erase(decision);
+                        return Outcome::failure(OrderCancelError::MutationInProgress);
+                    }
+                    prepared.emplace(std::move(staged).value());
+                    if (!prepared->update()) {
+                        result = OrderCancelResult::TooLateToCancel;
+                        receipt.result = result;
+                        decision->second.receipt = receipt;
+                    }
+                }
+
+                const auto report = OrderCancelReport::from_order(
+                        request_id, result, prepared ? prepared->after() : *before, now, now);
+                const auto report_event = ReplayEvent::from_payload(report, now);
+                if (!report_event) {
+                    cancel_requests_.erase(decision);
+                    return Outcome::failure(OrderCancelError::SchedulingRejected);
+                }
+                if (!replay.schedule(*report_event)) {
+                    cancel_requests_.erase(decision);
+                    return Outcome::failure(OrderCancelError::SchedulingRejected);
+                }
+                if (result == OrderCancelResult::Canceled && prepared) {
+                    prepared->commit();
+                }
+                return Outcome::success(receipt);
+            } catch (...) {
+                cancel_requests_.erase(decision);
                 throw;
             }
         }

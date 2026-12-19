@@ -8,6 +8,7 @@
 #include "orvyquant/domain/headers/market_data/depth_book.hpp"
 #include "orvyquant/domain/headers/market_data/depth_frame.hpp"
 #include "orvyquant/domain/headers/market_data/quote_quality.hpp"
+#include "orvyquant/domain/headers/orders/order_cancellation.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/replay/replay_feed_merge.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
@@ -485,7 +486,22 @@ namespace orvyquant {
          * @throws std::bad_alloc If order or tracking storage cannot be allocated.
          */
         [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> submit(
-            OrderSubmissionId key, const OrderRequest& request) const;
+                OrderSubmissionId key, const OrderRequest &request) const;
+
+        /**
+         * @brief Cancels an accepted order under the current zero-latency profile.
+         * @param request_id Caller-assigned key reused for exact retries.
+         * @param order_id Accepted order to cancel.
+         * @return A receipt; an exact retry is returned with `is_new == false`.
+         *         A terminal order produces a `TooLateToCancel` report.
+         * @throws std::bad_alloc If the report or idempotency record cannot be
+         * stored.
+         *
+         * Cancellation takes effect after the current callback's matching has
+         * completed. The report is delivered at the current simulated time.
+         */
+        [[nodiscard]] Result<OrderCancelReceipt, OrderCancelError>
+        cancel(OrderCancelRequestId request_id, OrderId order_id) const;
 
         /// Returns the current snapshot of an accepted order, if present.
         [[nodiscard]] std::optional<WorkingOrder> order(OrderId id) const noexcept;
@@ -499,13 +515,15 @@ namespace orvyquant {
     private:
         friend class detail::ExecutionReplayState;
 
-        ExecutionReplayContext(detail::ExecutionReplayState& state, const MarketTimestamp now,
-                               const ReplayDispatchMetadata& metadata) noexcept
-            : now_{now}, metadata_{metadata}, state_{state} {}
+        ExecutionReplayContext(detail::ExecutionReplayState &state, const MarketTimestamp now,
+                               const ReplayDispatchMetadata &metadata,
+                               const ReplayContext &replay) noexcept
+            : now_{now}, metadata_{metadata}, state_{state}, replay_{replay} {}
 
         MarketTimestamp now_;
         ReplayDispatchMetadata metadata_;
-        detail::ExecutionReplayState& state_;
+        detail::ExecutionReplayState &state_;
+        const ReplayContext &replay_;
     };
 
     namespace detail {
@@ -597,12 +615,17 @@ namespace orvyquant {
             }
 
             [[nodiscard]] ExecutionReplayContext context(
-                const MarketTimestamp now, const ReplayDispatchMetadata& metadata) noexcept {
-                return ExecutionReplayContext{*this, now, metadata};
+                    const MarketTimestamp now, const ReplayDispatchMetadata &metadata,
+                    const ReplayContext &replay) noexcept {
+                return ExecutionReplayContext{*this, now, metadata, replay};
             }
 
             [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> submit(
-                OrderSubmissionId key, const OrderRequest& request, MarketTimestamp now);
+                    OrderSubmissionId key, const OrderRequest &request, MarketTimestamp now);
+
+            [[nodiscard]] Result<OrderCancelReceipt, OrderCancelError> cancel(
+                    OrderCancelRequestId request_id, OrderId order_id, MarketTimestamp now,
+                    const ReplayContext &replay);
 
             [[nodiscard]] std::optional<WorkingOrder> order(const OrderId id) const noexcept {
                 if (const auto visible = visible_orders_.find(id); visible != visible_orders_.end()) {
@@ -719,6 +742,11 @@ namespace orvyquant {
             struct PendingOrder {
                 MarketTimestamp accepted_at;
                 OrderId id{};
+            };
+
+            struct CancelDecision {
+                OrderId order_id;
+                OrderCancelReceipt receipt;
             };
 
             template <typename State>
@@ -903,7 +931,7 @@ namespace orvyquant {
                     publish_fill_report(*fill);
                 }
                 const auto call_strategy = [&] {
-                    const auto view = context(event.available_at(), replay.metadata());
+                    const auto view = context(event.available_at(), replay.metadata(), replay);
                     std::invoke(strategy, event, view);
                 };
                 if constexpr (OrderArrivalExecutionPolicy<Policy>) {
@@ -1171,6 +1199,7 @@ namespace orvyquant {
             }
 
             OrderSubmissions orders_;
+            std::map<OrderCancelRequestId, CancelDecision> cancel_requests_;
             std::map<InstrumentId, std::deque<PendingOrder>> pending_;
             std::optional<std::map<InstrumentId, QuoteEvent>> standing_quotes_;
             std::optional<std::chrono::nanoseconds> standing_quote_age_;
@@ -1181,11 +1210,12 @@ namespace orvyquant {
             std::map<ExecutionId, PendingVisibility> pending_visibility_;
             std::uint64_t last_execution_{0};
             volatile bool submitting_{false};
+            bool canceling_{false};
             bool queue_working_orders_{false};
-            PortfolioLedger* ledger_{};
+            PortfolioLedger *ledger_{};
         };
 
-    }  // namespace detail
+    } // namespace detail
 
     /**
      * @brief Replays observations with a caller-selected execution policy.

@@ -9,6 +9,7 @@
 #include "orvyquant/domain/headers/market_data/depth_frame.hpp"
 #include "orvyquant/domain/headers/market_data/events.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_lifecycle.hpp"
+#include "orvyquant/domain/headers/orders/order_cancellation.hpp"
 #include "orvyquant/domain/headers/orders/order_update.hpp"
 
 #include <optional>
@@ -20,7 +21,7 @@ namespace orvyquant {
     /// Payloads delivered by market, execution, and accounting replay.
     using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate,
                                        BarOpenEvent, FeePosting, QuoteEvent, TradePrintEvent,
-                                       DepthFrame, LifecycleReplayEvent>;
+                                       DepthFrame, LifecycleReplayEvent, OrderCancelReport>;
 
     /**
      * @brief Owns an event payload and its simulated availability time.
@@ -41,18 +42,30 @@ namespace orvyquant {
          *         observation is valueless or the time is earlier than
          *         the payload allows. A completed bar also
          *         preserves the data source's existing availability bound;
-         *         quotes, trade prints, and depth frames preserve their source time bound;
-         *         and a fee posting is unavailable before its effective time.
+         *         quotes, trade prints, and depth frames preserve their source
+         *         time bound; fee postings and cancellation reports are
+         *         unavailable before their effective times.
          */
         [[nodiscard]] static constexpr std::optional<ReplayEvent> from_payload(
-            const ReplayPayload& payload, const MarketTimestamp available_at) noexcept {
-            if (payload.valueless_by_exception() || !std::visit([available_at]<typename Event>(const Event& event) {
+                const ReplayPayload &payload, const MarketTimestamp available_at) noexcept {
+            if (payload.valueless_by_exception()) {
+                return std::nullopt;
+            }
+            bool available = false;
+            try {
+                available = std::visit([available_at]<typename Event>(const Event &event) {
                     if constexpr (std::is_same_v<Event, DepthFrame>) {
-                        return !event.observation.valueless_by_exception() && available_at >= event.timestamp;
+                        return !event.observation.valueless_by_exception() &&
+                               available_at >= event.timestamp;
                     } else {
                         return available_at >= earliest_delivery(event);
                     }
-                }, payload)) {
+                },
+                                       payload);
+            } catch (const std::bad_variant_access &) {
+                return std::nullopt;
+            }
+            if (!available) {
                 return std::nullopt;
             }
             return ReplayEvent{payload, available_at};
@@ -108,6 +121,10 @@ namespace orvyquant {
 
         static constexpr MarketTimestamp earliest_delivery(const LifecycleReplayEvent& event) noexcept {
             return event.available_at;
+        }
+
+        static constexpr MarketTimestamp earliest_delivery(const OrderCancelReport &event) noexcept {
+            return event.effective_at();
         }
 
         ReplayPayload payload_;
