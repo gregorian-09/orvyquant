@@ -1080,44 +1080,302 @@ namespace orvyquant {
                     return Outcome::success();
                 }
                 const auto cutoff = orders_.acceptance_cutoff();
-                auto& queue = pending->second;
+                auto &queue = pending->second;
                 auto next = queue.begin();
                 bool retire_filled = false;
                 for (; next != queue.end(); ++next) {
-                    if constexpr (requires { { policy.can_match_more_orders() } noexcept -> std::same_as<bool>; }) {
-                        if (!policy.can_match_more_orders()) {
-                            break;
-                        }
-                    }
-                    auto& [accepted_at, id] = *next;
+                    auto &[accepted_at, id] = *next;
                     const auto order = orders_.find(id);
                     if (!order || is_terminal(order->status())) {
                         id = OrderId{};
                         retire_filled = true;
                         continue;
                     }
+                    if (order->status() == OrderStatus::Contingent ||
+                        !execution_eligible_at(order->id(),
+                                               replay.metadata().processing_sequence)) {
+                        continue;
+                    }
+                    std::optional<WorkingOrder> reduced_order;
+                    const WorkingOrder *execution_order = &*order;
+                    bool reduce_only_capped = false;
+                    if (order->request().reduce_only() ||
+                        order_groups_.contains(order->id())) {
+                        const auto capacity = reduce_only_capacity(*order);
+                        if (!capacity.valid) {
+                            return Outcome::failure(ApplyFillError::ReduceOnlyViolation);
+                        }
+                        if (!capacity.position_can_be_reduced) {
+                            if (const auto closed = close_order<Error>(
+                                        id, false, OrderClosureReason::RiskPolicy,
+                                        event.available_at(), event.available_at(), replay);
+                                !closed) {
+                                return closed;
+                            }
+                            id = OrderId{};
+                            retire_filled = true;
+                            continue;
+                        }
+                        if (capacity.quantity.scaled_units() == 0) {
+                            if (is_one_shot(order->request().time_in_force())) {
+                                if (const auto closed = close_order<Error>(
+                                            id, false, OrderClosureReason::TimeInForce,
+                                            event.available_at(), event.available_at(), replay);
+                                    !closed) {
+                                    return closed;
+                                }
+                                id = OrderId{};
+                                retire_filled = true;
+                            }
+                            continue;
+                        }
+                        if (capacity.quantity.scaled_units() <
+                            order->open_quantity().scaled_units()) {
+                            const auto view = order->execution_view(capacity.quantity);
+                            if (!view) {
+                                return Outcome::failure(ApplyFillError::ReduceOnlyViolation);
+                            }
+                            reduced_order = *view;
+                            execution_order = &*reduced_order;
+                            reduce_only_capped = true;
+                        }
+                    }
+                    const auto time_in_force = order->request().time_in_force();
+                    const bool one_shot = is_one_shot(time_in_force);
+                    const bool awaits_stop_trigger =
+                            order->request().is_stop() && !order->is_triggered();
+                    if (one_shot && !awaits_stop_trigger &&
+                        (!execution_attempt_ ||
+                         !execution_attempt_(execution_policy_, event, *execution_order,
+                                             accepted_at, OrderAcceptanceCutoff{cutoff}))) {
+                        continue;
+                    }
+                    if (order->request().is_stop() && !order->is_triggered()) {
+                        const auto source = order->request().stop_trigger_source();
+                        if (!source) {
+                            return Outcome::failure(
+                                    ExecutionReplayFailure::InvalidStopTriggerDecision);
+                        }
+                        if (source == StopTriggerSource::Custom) {
+                            if constexpr (StopTriggerPolicy<TriggerPolicy>) {
+                                auto prepared =
+                                        trigger_policy.prepare(*order, event, replay.metadata());
+                                if (!prepared) {
+                                    return Outcome::failure(Error{StopTriggerPolicyDiagnostic{
+                                            .available_at = event.available_at(),
+                                            .order_id = id,
+                                            .instrument_id = order->request().instrument_id(),
+                                            .issue = StopTriggerPolicyIssue::ModelFailure}});
+                                }
+                                auto proposal = std::move(prepared).value();
+                                const auto decision = proposal.decision();
+                                if (decision.should_trigger != decision.has_trigger_level ||
+                                    (!decision.should_trigger &&
+                                     (decision.observed_price != Price{} ||
+                                      decision.trigger_level != Price{}))) {
+                                    return Outcome::failure(Error{StopTriggerPolicyDiagnostic{
+                                            .available_at = event.available_at(),
+                                            .order_id = id,
+                                            .instrument_id = order->request().instrument_id(),
+                                            .issue = StopTriggerPolicyIssue::InvalidDecision,
+                                    }});
+                                }
+                                if (decision.should_trigger) {
+                                    const auto evidence = StopTriggerEvidence{
+                                            .triggered_at = event.available_at(),
+                                            .observed_price = decision.observed_price,
+                                            .trigger_level = decision.trigger_level,
+                                            .source = StopTriggerSource::Custom,
+                                    };
+                                    if (const auto activated =
+                                                apply_stop_trigger<Error>(id, *order, evidence, replay);
+                                        !activated) {
+                                        return activated;
+                                    }
+                                }
+                                trigger_policy.commit(std::move(proposal));
+                                if (decision.should_trigger) {
+                                    if constexpr (requires {
+                                                      { trigger_policy.forget_order(id) } noexcept;
+                                                  }) {
+                                        trigger_policy.forget_order(id);
+                                    }
+                                }
+                            } else {
+                                return Outcome::failure(Error{StopTriggerPolicyDiagnostic{
+                                        .available_at = event.available_at(),
+                                        .order_id = id,
+                                        .instrument_id = order->request().instrument_id(),
+                                        .issue = StopTriggerPolicyIssue::ModelFailure,
+                                }});
+                            }
+                            // Conditional orders cannot consume the observation that triggers
+                            // them.
+                            continue;
+                        }
+                        if (order->request().is_trailing()) {
+                            if (const auto value = stop_trigger_price(event, order->request())) {
+                                const auto reference = order->trailing_reference_price();
+                                if (!reference) {
+                                    if (const auto seeded =
+                                                orders_.observe_trailing_price(id, *value);
+                                        !seeded) {
+                                        return Outcome::failure(seeded.error());
+                                    }
+                                    continue;
+                                }
+                                const auto level = order->request().trailing_offset().trigger_level(
+                                        *reference, order->request().side());
+                                if (!level) {
+                                    return Outcome::failure(
+                                            ExecutionReplayFailure::InvalidTrailingCalculation);
+                                }
+                                const auto observed_units = value->scaled_units();
+                                const auto level_units = level->scaled_units();
+                                const bool crossed = order->request().side() == OrderSide::Buy
+                                                             ? observed_units >= level_units
+                                                             : observed_units <= level_units;
+                                if (crossed) {
+                                    const auto evidence =
+                                            StopTriggerEvidence{.triggered_at = event.available_at(),
+                                                                .observed_price = *value,
+                                                                .trigger_level = *level,
+                                                                .source = *source};
+                                    if (const auto activated =
+                                                apply_stop_trigger<Error>(id, *order, evidence, replay);
+                                        !activated) {
+                                        return activated;
+                                    }
+                                    continue;
+                                }
+                                const auto reference_units = reference->scaled_units();
+                                const bool favorable = order->request().side() == OrderSide::Sell
+                                                               ? observed_units > reference_units
+                                                               : observed_units < reference_units;
+                                if (favorable) {
+                                    if (const auto advanced =
+                                                orders_.observe_trailing_price(id, *value);
+                                        !advanced) {
+                                        return Outcome::failure(advanced.error());
+                                    }
+                                }
+                            }
+                            // Seeded and advanced thresholds become active after this
+                            // observation.
+                            continue;
+                        }
+                        if (const auto value = stop_trigger_price(event, order->request())) {
+                            const auto stop_price = order->request().stop_price();
+                            if (!stop_price) {
+                                return Outcome::failure(
+                                        ExecutionReplayFailure::InvalidStopTriggerDecision);
+                            }
+                            const auto threshold = stop_price->scaled_units();
+                            const auto observed = value->scaled_units();
+                            const bool crossed = order->request().side() == OrderSide::Buy
+                                                         ? observed >= threshold
+                                                         : observed <= threshold;
+                            if (crossed) {
+                                const auto evidence = StopTriggerEvidence{
+                                        .triggered_at = event.available_at(),
+                                        .observed_price = *value,
+                                        .trigger_level = *stop_price,
+                                        .source = *source,
+                                };
+                                if (const auto activated =
+                                            apply_stop_trigger<Error>(id, *order, evidence, replay);
+                                    !activated) {
+                                    return activated;
+                                }
+                            }
+                        }
+                        // The triggering observation cannot also supply execution liquidity.
+                        continue;
+                    }
+                    if constexpr (requires {
+                                      {
+                                          policy.can_match_more_orders()
+                                      } noexcept -> std::same_as<bool>;
+                                  }) {
+                        if (!policy.can_match_more_orders()) {
+                            if (one_shot) {
+                                if (const auto closed = close_order<Error>(
+                                            id, false, OrderClosureReason::TimeInForce,
+                                            event.available_at(), event.available_at(), replay);
+                                    !closed) {
+                                    return closed;
+                                }
+                                id = OrderId{};
+                                retire_filled = true;
+                            }
+                            continue;
+                        }
+                    }
                     if (last_execution_ == std::numeric_limits<std::uint64_t>::max()) {
                         return Outcome::failure(ExecutionReplayFailure::ExecutionIdsExhausted);
                     }
                     const auto proposed_execution = last_execution_ + 1;
-                    const auto fill = std::invoke(policy, event, *order, MarketTimestamp{accepted_at},
-                        OrderAcceptanceCutoff{cutoff}, ExecutionId{proposed_execution});
+                    const auto fill = std::invoke(
+                            policy, event, *execution_order, MarketTimestamp{accepted_at},
+                            OrderAcceptanceCutoff{cutoff}, ExecutionId{proposed_execution});
                     if (!fill) {
+                        if (one_shot) {
+                            if (const auto closed = close_order<Error>(
+                                        id, false, OrderClosureReason::TimeInForce,
+                                        event.available_at(), event.available_at(), replay);
+                                !closed) {
+                                return closed;
+                            }
+                            id = OrderId{};
+                            retire_filled = true;
+                        }
                         continue;
                     }
-                    if (const auto applied = std::invoke(apply_fill, *fill, *order,
-                                                         ExecutionId{proposed_execution}); !applied) {
+                    if (fill->quantity().scaled_units() >
+                        execution_order->open_quantity().scaled_units()) {
+                        return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                    }
+                    if (time_in_force == TimeInForce::FillOrKill &&
+                        fill->quantity() != order->open_quantity()) {
+                        if (fill->quantity().scaled_units() >
+                            order->open_quantity().scaled_units()) {
+                            return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                        }
+                        if (const auto closed = close_order<Error>(
+                                    id, false, OrderClosureReason::TimeInForce,
+                                    event.available_at(), event.available_at(), replay);
+                            !closed) {
+                            return closed;
+                        }
+                        id = OrderId{};
+                        retire_filled = true;
+                        continue;
+                    }
+                    auto cancel_reason = time_in_force == TimeInForce::ImmediateOrCancel
+                                                 ? OrderClosureReason::TimeInForce
+                                                 : OrderClosureReason::None;
+                    if (reduce_only_capped && cancel_reason == OrderClosureReason::None &&
+                        fill->quantity().scaled_units() ==
+                                execution_order->open_quantity().scaled_units()) {
+                        cancel_reason = OrderClosureReason::RiskPolicy;
+                    }
+                    if (const auto applied =
+                                std::invoke(apply_fill, *fill, *order,
+                                            ExecutionId{proposed_execution}, cancel_reason);
+                        !applied) {
                         return applied;
                     }
                     notify_fill_applied(policy, *fill);
                     ++last_execution_;
-                    if (fill->quantity().scaled_units() == order->open_quantity().scaled_units()) {
+                    const auto after = orders_.find(order->id());
+                    if (!after || is_terminal(after->status())) {
                         id = OrderId{};
                         retire_filled = true;
                     }
                 }
                 if (retire_filled) {
-                    // Pack visited survivors against the untouched tail, then drop the dead prefix.
+                    // Pack visited survivors against the untouched tail, then drop the dead
+                    // prefix.
                     auto keep = next;
                     while (next != queue.begin()) {
                         --next;
@@ -1471,20 +1729,74 @@ namespace orvyquant {
             }
 
             OrderSubmissions orders_;
-            std::map<OrderCancelRequestId, CancelDecision> cancel_requests_;
+            DefaultOrderValidationPolicy default_order_validation_{};
             std::map<InstrumentId, std::deque<PendingOrder>> pending_;
+            std::vector<ExpiringOrder> expiry_heap_;
+            std::size_t active_expiring_orders_{};
+            std::map<OrderCancelRequestId, CancelDecision> cancel_requests_;
+            std::map<OrderGroupId, OcoGroupState> oco_groups_;
+            std::map<OrderId, OrderGroupId> order_groups_;
+            std::map<OrderId, OrderGroupId> bracket_groups_by_parent_;
+            std::map<OrderGroupId, OrderId> bracket_parents_by_group_;
+            std::map<OrderGroupId, BracketDefinition> bracket_definitions_;
+            std::vector<std::uint64_t> eligibility_barriers_;
             std::optional<std::map<InstrumentId, QuoteEvent>> standing_quotes_;
             std::optional<std::chrono::nanoseconds> standing_quote_age_;
             std::set<std::pair<MarketTimestamp, InstrumentId>> standing_by_observation_;
             std::map<OrderId, VisibleSnapshot<WorkingOrder>> visible_orders_;
+            std::map<OrderSubmissionId, std::deque<PendingOrderUpdate>> pending_order_updates_;
             std::map<CurrencyId, VisibleSnapshot<Money>> visible_cash_;
-            std::map<InstrumentId, VisibleSnapshot<std::optional<Position>>> visible_positions_;
+            std::map<InstrumentId, VisibleSnapshot<std::optional<Position>>>
+                    visible_positions_;
             std::map<ExecutionId, PendingVisibility> pending_visibility_;
             std::uint64_t last_execution_{0};
-            volatile bool submitting_{false};
+            bool submitting_{false};
             bool canceling_{false};
             bool queue_working_orders_{false};
+            ReplayInputCapabilities capabilities_;
+            OrderSessionCalendar session_calendar_;
+            const InstrumentTermsCatalog *terms_catalog_{};
+            const void *validation_policy_{};
+            Result<OrderRequest, OrderValidationError> (*validate_order_)(
+                    const void *, const OrderRequest &, const InstrumentTermsRevision *,
+                    MarketTimestamp){};
+            const void *execution_policy_{};
+            bool (*time_in_force_support_)(const void *,
+                                           const OrderRequest &) noexcept {};
+            bool (*execution_attempt_)(const void *, const ReplayEvent &,
+                                       const WorkingOrder &, MarketTimestamp,
+                                       OrderAcceptanceCutoff) noexcept {};
+            const void *custom_trigger_policy_{};
+            ReplayDataCapability (*custom_trigger_capabilities_)(
+                    const void *, const OrderRequest &) noexcept {};
             PortfolioLedger *ledger_{};
+            void *lifecycle_fee_model_{};
+            LifecycleFeeHandler lifecycle_fee_handler_{};
+
+            [[nodiscard]] bool execution_eligible_at(
+                    const OrderId id,
+                    const std::uint64_t processing_sequence) const noexcept {
+                const auto ordinal = static_cast<std::uint64_t>(id);
+                if (ordinal == 0 || ordinal > eligibility_barriers_.size()) {
+                    return true;
+                }
+                const auto barrier =
+                        eligibility_barriers_.at(static_cast<std::size_t>(ordinal - 1));
+                return barrier == std::numeric_limits<std::uint64_t>::max() ||
+                       processing_sequence > barrier;
+            }
+
+            void
+            set_eligibility_barrier(const std::span<const OrderId> orders,
+                                    const std::uint64_t processing_sequence) noexcept {
+                for (const auto id : orders) {
+                    const auto ordinal = static_cast<std::uint64_t>(id);
+                    if (ordinal != 0 && ordinal <= eligibility_barriers_.size()) {
+                        eligibility_barriers_[static_cast<std::size_t>(ordinal - 1)] = // NOLINT(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                                processing_sequence;
+                    }
+                }
+            }
         };
 
     } // namespace detail
