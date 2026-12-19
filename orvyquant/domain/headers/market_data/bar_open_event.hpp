@@ -16,14 +16,14 @@ namespace orvyquant {
      * next-bar-open execution. The completed bar is delivered separately.
      */
     struct BarOpenEvent {
-        MarketTimestamp starts_at{}; ///< Inclusive start of the bar in Unix-epoch nanoseconds.
-        Price price{};                ///< Bar's opening price in the instrument's scale.
+        MarketTimestamp starts_at;    ///< Inclusive start of the bar in Unix-epoch nanoseconds.
+        Price price;                  ///< Bar's opening price in the instrument's scale.
         InstrumentId instrument_id{}; ///< Catalog ID of the instrument.
     };
 
     static_assert(sizeof(BarOpenEvent) <= 24);
     static_assert(std::is_trivially_copyable_v<BarOpenEvent>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

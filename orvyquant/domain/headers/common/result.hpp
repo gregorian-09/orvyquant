@@ -22,9 +22,8 @@ namespace orvyquant {
             using Variant = std::variant<T, E>;
 
             template <std::size_t Index, typename Payload>
-            constexpr ResultStorage(std::in_place_index_t<Index> index, Payload&& payload)
-                noexcept(std::is_nothrow_constructible_v<std::variant_alternative_t<Index, Variant>,
-                                                         Payload&&>)
+            constexpr ResultStorage(std::in_place_index_t<Index> index, Payload &&payload) noexcept(std::is_nothrow_constructible_v<std::variant_alternative_t<Index, Variant>,
+                                                                                                                                    Payload &&>)
                 : data{index, std::forward<Payload>(payload)} {}
 
             Variant data;
@@ -33,16 +32,16 @@ namespace orvyquant {
         // A variant with deleted move assignment can fall back to recursive
         // copy assignment when replacing an alternative.
         template <typename T, typename E>
+        // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions): move assignment is intentionally omitted to preserve the custom alternative-transition path.
         struct ResultStorage<T, E, true> : ResultStorage<T, E, false> {
             using Base = ResultStorage<T, E, false>;
-            using typename Base::Variant;
             using Base::Base;
+            using typename Base::Variant;
 
-            ResultStorage(const ResultStorage&) = default;
-            ResultStorage(ResultStorage&&) noexcept = default;
+            ResultStorage(const ResultStorage &) = default;
+            ResultStorage(ResultStorage &&) noexcept = default;
 
-            ResultStorage& operator=(const ResultStorage& other)
-                noexcept(std::is_nothrow_copy_assignable_v<Variant>) {
+            ResultStorage &operator=(const ResultStorage &other) noexcept(std::is_nothrow_copy_assignable_v<Variant>) {
                 if (other.data.index() == 0) {
                     assign<0>(other.data);
                 } else {
@@ -53,8 +52,8 @@ namespace orvyquant {
 
         private:
             template <std::size_t Index>
-            void assign(const Variant& source) {
-                const auto& incoming = std::get<Index>(source);
+            void assign(const Variant &source) {
+                const auto &incoming = std::get<Index>(source);
                 if (this->data.index() == Index) {
                     std::get<Index>(this->data) = incoming;
                 } else {
@@ -65,7 +64,7 @@ namespace orvyquant {
             }
         };
 
-    }  // namespace detail
+    } // namespace detail
 
     /**
      * @brief Owns either a success value or a typed error.
@@ -84,7 +83,7 @@ namespace orvyquant {
         static_assert(std::is_object_v<StoredValue> && std::is_object_v<E>,
                       "Result payloads must be object types");
         static_assert(std::is_nothrow_move_constructible_v<StoredValue> &&
-                          std::is_nothrow_move_constructible_v<E>,
+                              std::is_nothrow_move_constructible_v<E>,
                       "Result alternatives must be nothrow move-constructible");
 
     public:
@@ -97,13 +96,15 @@ namespace orvyquant {
          * @return The owning success result.
          */
         [[nodiscard]] static constexpr Result success(StoredValue value) noexcept
-            requires (!std::is_void_v<T>) {
+            requires(!std::is_void_v<T>)
+        {
             return Result{std::in_place_index<0>, std::move(value)};
         }
 
         /// Creates a payload-free success for `Result<void, E>`.
         [[nodiscard]] static constexpr Result success() noexcept
-            requires std::is_void_v<T> {
+            requires std::is_void_v<T>
+        {
             return Result{std::in_place_index<0>, std::monostate{}};
         }
 
@@ -137,7 +138,7 @@ namespace orvyquant {
             return get_value(storage_.data);
         }
 
-        constexpr decltype(auto) value() const & {
+        [[nodiscard]] constexpr decltype(auto) value() const & {
             return get_value(storage_.data);
         }
 
@@ -145,7 +146,7 @@ namespace orvyquant {
             return get_value(std::move(storage_.data));
         }
 
-        constexpr decltype(auto) value() const && {
+        [[nodiscard]] constexpr decltype(auto) value() const && {
             return get_value(std::move(storage_.data));
         }
         /// @}
@@ -157,104 +158,120 @@ namespace orvyquant {
          * @throws std::bad_variant_access If the result holds a success value.
          * @{
          */
-        [[nodiscard]] constexpr E& error() & {
+        [[nodiscard]] constexpr E &error() & {
             return std::get<1>(storage_.data);
         }
 
-        [[nodiscard]] constexpr const E& error() const & {
+        [[nodiscard]] constexpr const E &error() const & {
             return std::get<1>(storage_.data);
         }
 
-        [[nodiscard]] constexpr E&& error() && {
+        [[nodiscard]] constexpr E &&error() && {
             return std::get<1>(std::move(storage_.data));
         }
 
-        [[nodiscard]] constexpr const E&& error() const && {
+        [[nodiscard]] constexpr const E &&error() const && {
             return std::get<1>(std::move(storage_.data));
         }
         /// @}
 
         /// Runs a success callback returning a Result with the same error type.
-        template <typename F> requires detail::Propagatable<E, E&>
-        constexpr auto and_then(F&& f) & {
+        template <typename F>
+            requires detail::Propagatable<E, E &>
+        constexpr auto and_then(F &&f) & {
             return and_then_impl(*this, std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<E, const E&>
-        constexpr auto and_then(F&& f) const & {
+        template <typename F>
+            requires detail::Propagatable<E, const E &>
+        constexpr auto and_then(F &&f) const & {
             return and_then_impl(*this, std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<E, E&&>
-        constexpr auto and_then(F&& f) && {
+        template <typename F>
+            requires detail::Propagatable<E, E &&>
+        constexpr auto and_then(F &&f) && {
             return and_then_impl(std::move(*this), std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<E, const E&&>
-        constexpr auto and_then(F&& f) const && {
+        template <typename F>
+            requires detail::Propagatable<E, const E &&>
+        constexpr auto and_then(F &&f) const && {
             return and_then_impl(std::move(*this), std::forward<F>(f));
         }
 
         /// Runs an error callback returning a Result with the same value type.
-        template <typename F> requires detail::Propagatable<T, StoredValue&>
-        constexpr auto or_else(F&& f) & {
+        template <typename F>
+            requires detail::Propagatable<T, StoredValue &>
+        constexpr auto or_else(F &&f) & {
             return or_else_impl(*this, std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<T, const StoredValue&>
-        constexpr auto or_else(F&& f) const & {
+        template <typename F>
+            requires detail::Propagatable<T, const StoredValue &>
+        constexpr auto or_else(F &&f) const & {
             return or_else_impl(*this, std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<T, StoredValue&&>
-        constexpr auto or_else(F&& f) && {
+        template <typename F>
+            requires detail::Propagatable<T, StoredValue &&>
+        constexpr auto or_else(F &&f) && {
             return or_else_impl(std::move(*this), std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<T, const StoredValue&&>
-        constexpr auto or_else(F&& f) const && {
+        template <typename F>
+            requires detail::Propagatable<T, const StoredValue &&>
+        constexpr auto or_else(F &&f) const && {
             return or_else_impl(std::move(*this), std::forward<F>(f));
         }
 
         /// Maps a success value and propagates an existing error.
-        template <typename F> requires detail::Propagatable<E, E&>
-        constexpr auto transform(F&& f) & {
+        template <typename F>
+            requires detail::Propagatable<E, E &>
+        constexpr auto transform(F &&f) & {
             return transform_impl(*this, std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<E, const E&>
-        constexpr auto transform(F&& f) const & {
+        template <typename F>
+            requires detail::Propagatable<E, const E &>
+        constexpr auto transform(F &&f) const & {
             return transform_impl(*this, std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<E, E&&>
-        constexpr auto transform(F&& f) && {
+        template <typename F>
+            requires detail::Propagatable<E, E &&>
+        constexpr auto transform(F &&f) && {
             return transform_impl(std::move(*this), std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<E, const E&&>
-        constexpr auto transform(F&& f) const && {
+        template <typename F>
+            requires detail::Propagatable<E, const E &&>
+        constexpr auto transform(F &&f) const && {
             return transform_impl(std::move(*this), std::forward<F>(f));
         }
 
         /// Maps an error and propagates an existing success value.
-        template <typename F> requires detail::Propagatable<T, StoredValue&>
-        constexpr auto transform_error(F&& f) & {
+        template <typename F>
+            requires detail::Propagatable<T, StoredValue &>
+        constexpr auto transform_error(F &&f) & {
             return transform_error_impl(*this, std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<T, const StoredValue&>
-        constexpr auto transform_error(F&& f) const & {
+        template <typename F>
+            requires detail::Propagatable<T, const StoredValue &>
+        constexpr auto transform_error(F &&f) const & {
             return transform_error_impl(*this, std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<T, StoredValue&&>
-        constexpr auto transform_error(F&& f) && {
+        template <typename F>
+            requires detail::Propagatable<T, StoredValue &&>
+        constexpr auto transform_error(F &&f) && {
             return transform_error_impl(std::move(*this), std::forward<F>(f));
         }
 
-        template <typename F> requires detail::Propagatable<T, const StoredValue&&>
-        constexpr auto transform_error(F&& f) const && {
+        template <typename F>
+            requires detail::Propagatable<T, const StoredValue &&>
+        constexpr auto transform_error(F &&f) const && {
             return transform_error_impl(std::move(*this), std::forward<F>(f));
         }
 
@@ -263,7 +280,7 @@ namespace orvyquant {
         friend class Result;
 
         template <typename Storage>
-        static constexpr decltype(auto) get_value(Storage&& storage) {
+        static constexpr decltype(auto) get_value(Storage &&storage) {
             if constexpr (std::is_void_v<T>) {
                 (void)std::get<0>(std::forward<Storage>(storage));
             } else {
@@ -272,7 +289,7 @@ namespace orvyquant {
         }
 
         template <typename Self, typename F>
-        static constexpr decltype(auto) invoke_value(Self&& self, F&& f) {
+        static constexpr decltype(auto) invoke_value(Self &&self, F &&f) {
             if constexpr (std::is_void_v<T>) {
                 return std::invoke(std::forward<F>(f));
             } else {
@@ -281,7 +298,7 @@ namespace orvyquant {
         }
 
         template <typename Next, typename Self>
-        static constexpr Next propagate_success(Self&& self) {
+        static constexpr Next propagate_success(Self &&self) {
             if constexpr (std::is_void_v<T>) {
                 return Next::success();
             } else {
@@ -290,9 +307,8 @@ namespace orvyquant {
         }
 
         template <typename Self, typename F>
-        static constexpr auto and_then_impl(Self&& self, F&& f) {
-            using Next = std::remove_cvref_t<decltype(
-                invoke_value(std::forward<Self>(self), std::forward<F>(f)))>;
+        static constexpr auto and_then_impl(Self &&self, F &&f) {
+            using Next = std::remove_cvref_t<decltype(invoke_value(std::forward<Self>(self), std::forward<F>(f)))>;
             static_assert(std::is_same_v<Next, Result<typename Next::value_type, E>>,
                           "and_then must return Result with the same error type");
             if (self.has_value()) {
@@ -302,9 +318,9 @@ namespace orvyquant {
         }
 
         template <typename Self, typename F>
-        static constexpr auto or_else_impl(Self&& self, F&& f) {
+        static constexpr auto or_else_impl(Self &&self, F &&f) {
             using Next = std::remove_cvref_t<
-                std::invoke_result_t<F, decltype(std::forward<Self>(self).error())>>;
+                    std::invoke_result_t<F, decltype(std::forward<Self>(self).error())>>;
             static_assert(std::is_same_v<Next, Result<T, typename Next::error_type>>,
                           "or_else must return Result with the same value type");
             if (self.has_value()) {
@@ -314,9 +330,8 @@ namespace orvyquant {
         }
 
         template <typename Self, typename F>
-        static constexpr auto transform_impl(Self&& self, F&& f) {
-            using U = std::remove_cv_t<decltype(
-                invoke_value(std::forward<Self>(self), std::forward<F>(f)))>;
+        static constexpr auto transform_impl(Self &&self, F &&f) {
+            using U = std::remove_cv_t<decltype(invoke_value(std::forward<Self>(self), std::forward<F>(f)))>;
             using Next = Result<U, E>;
             if (!self.has_value()) {
                 return Next{std::in_place_index<1>, std::forward<Self>(self).error()};
@@ -331,9 +346,9 @@ namespace orvyquant {
         }
 
         template <typename Self, typename F>
-        static constexpr auto transform_error_impl(Self&& self, F&& f) {
+        static constexpr auto transform_error_impl(Self &&self, F &&f) {
             using G = std::remove_cv_t<
-                std::invoke_result_t<F, decltype(std::forward<Self>(self).error())>>;
+                    std::invoke_result_t<F, decltype(std::forward<Self>(self).error())>>;
             using Next = Result<T, G>;
             if (self.has_value()) {
                 return propagate_success<Next>(std::forward<Self>(self));
@@ -343,14 +358,13 @@ namespace orvyquant {
         }
 
         template <std::size_t Index, typename Payload>
-        constexpr Result(std::in_place_index_t<Index> index, Payload&& payload)
-            noexcept(std::is_nothrow_constructible_v<
-                     std::variant_alternative_t<Index, typename Storage::Variant>, Payload&&>)
+        constexpr Result(std::in_place_index_t<Index> index, Payload &&payload) noexcept(std::is_nothrow_constructible_v<
+                                                                                         std::variant_alternative_t<Index, typename Storage::Variant>, Payload &&>)
             : storage_{index, std::forward<Payload>(payload)} {}
 
         Storage storage_;
     };
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

@@ -23,7 +23,8 @@ namespace orvyquant {
     };
 
     /**
-     * @brief Fills working orders at the price of the next qualifying reported trade.
+     * @brief Fills working orders at the price of the next qualifying reported
+     * trade.
      *
      * Orders must have been accepted by the trade's source time and before
      * replay presents that print to the strategy. Fills take effect at its
@@ -37,20 +38,47 @@ namespace orvyquant {
      */
     class NextTradePrintPolicy {
     public:
-        /// Copies the rules into an independent instance with no active replay or print.
-        constexpr NextTradePrintPolicy(const NextTradePrintPolicy& other) noexcept
+        /// Copies the rules into an independent instance with no active replay or
+        /// print.
+        constexpr NextTradePrintPolicy(const NextTradePrintPolicy &other) noexcept
             : NextTradePrintPolicy{other.limit_rule_, other.unknown_size_rule_} {}
 
-        NextTradePrintPolicy& operator=(const NextTradePrintPolicy&) = delete;
+        NextTradePrintPolicy &operator=(const NextTradePrintPolicy &) = delete;
+        /// Moves configuration into an independent, idle policy instance.
+        constexpr NextTradePrintPolicy(NextTradePrintPolicy &&other) noexcept
+            : NextTradePrintPolicy{other.limit_rule_, other.unknown_size_rule_} {}
+        NextTradePrintPolicy &operator=(NextTradePrintPolicy &&) = delete;
+        ~NextTradePrintPolicy() = default;
+
+        /// Declares support for every generic TIF; FOK is checked against this
+        /// print's size.
+        [[nodiscard]] static constexpr bool
+        supports_time_in_force(const OrderRequest &request) noexcept {
+            return request.time_in_force() != TimeInForce::Unresolved;
+        }
+
+        /// Identifies an eligible print attempt without consuming its size budget.
+        [[nodiscard]] bool
+        execution_attempt(const ReplayEvent &event, const WorkingOrder &order,
+                          const MarketTimestamp accepted_at,
+                          const OrderAcceptanceCutoff cutoff) const noexcept {
+            const auto *print = std::get_if<TradePrintEvent>(&event.payload());
+            return print != nullptr && print_ == print &&
+                   event.available_at() == available_at_ &&
+                   print->instrument_id == order.request().instrument_id() &&
+                   accepted_at <= print->timestamp && cutoff.includes(order.id());
+        }
 
         /**
          * @brief Creates a policy with explicit limit and quantity assumptions.
-         * @param limit_rule Qualification for limit orders. Market orders need no price test.
+         * @param limit_rule Qualification for limit orders. Market orders need no
+         * price test.
          * @param unknown_size_rule Behavior when the print has no reported size.
          * @return The policy, or empty if either rule is invalid.
          */
-        [[nodiscard]] static constexpr std::optional<NextTradePrintPolicy> create(
-            const TradePrintLimitRule limit_rule, const UnknownTradeSizeRule unknown_size_rule) noexcept {
+        [[nodiscard]] static constexpr std::optional<NextTradePrintPolicy>
+        create(const TradePrintLimitRule limit_rule,
+               const UnknownTradeSizeRule unknown_size_rule) noexcept {
             if ((limit_rule != TradePrintLimitRule::TouchOrBetter &&
                  limit_rule != TradePrintLimitRule::TradeThrough) ||
                 (unknown_size_rule != UnknownTradeSizeRule::AssumeFullRemainder &&
@@ -61,7 +89,9 @@ namespace orvyquant {
         }
 
         /// Starts a run, returning false if the policy instance is already active.
-        [[nodiscard]] bool try_begin_replay() noexcept { return !std::exchange(active_, true); }
+        [[nodiscard]] bool try_begin_replay() noexcept {
+            return !std::exchange(active_, true);
+        }
 
         /// Releases the instance after a successful `try_begin_replay()`.
         void end_replay() noexcept { active_ = false; }
@@ -71,7 +101,8 @@ namespace orvyquant {
          * @param print The reported trade, kept alive until `end_event()`.
          * @param available_at Print availability in Unix epoch nanoseconds.
          */
-        void begin_trade_print(const TradePrintEvent& print, const MarketTimestamp available_at) noexcept {
+        void begin_trade_print(const TradePrintEvent &print,
+                               const MarketTimestamp available_at) noexcept {
             print_ = &print;
             remaining_ = print.trade.size;
             available_at_ = available_at;
@@ -80,14 +111,18 @@ namespace orvyquant {
         /// Ends the current trade print borrow and its matching pass.
         void end_event() noexcept { print_ = nullptr; }
 
-        /// Reports whether the current print can supply any further simulated liquidity.
+        /// Reports whether the current print can supply any further simulated
+        /// liquidity.
         [[nodiscard]] bool can_match_more_orders() const noexcept {
-            return print_ && (remaining_ ? remaining_->scaled_units() != 0
-                                        : unknown_size_rule_ == UnknownTradeSizeRule::AssumeFullRemainder);
+            return print_ != nullptr &&
+                   (remaining_ ? remaining_->scaled_units() != 0
+                               : unknown_size_rule_ ==
+                                         UnknownTradeSizeRule::AssumeFullRemainder);
         }
 
         /**
-         * @brief Proposes one fill within the order's limit and the remaining print size.
+         * @brief Proposes one fill within the order's limit and the remaining print
+         * size.
          * @param event Current replay event.
          * @param order The working order snapshot.
          * @param accepted_at Order acceptance in Unix epoch nanoseconds.
@@ -95,12 +130,15 @@ namespace orvyquant {
          * @param execution Proposed run-local execution ID.
          * @return The proposed fill, or empty if the order cannot match this print.
          */
-        [[nodiscard]] std::optional<Fill> operator()(
-            const ReplayEvent& event, const WorkingOrder& order, const MarketTimestamp accepted_at,
-            const OrderAcceptanceCutoff cutoff, const ExecutionId execution) noexcept {
-            if (!can_match_more_orders() || print_ != std::get_if<TradePrintEvent>(&event.payload()) ||
-                event.available_at() != available_at_ || accepted_at > print_->timestamp ||
-                !cutoff.includes(order.id())) {
+        [[nodiscard]] std::optional<Fill>
+        operator()(const ReplayEvent &event, const WorkingOrder &order,
+                   const MarketTimestamp accepted_at,
+                   const OrderAcceptanceCutoff cutoff,
+                   const ExecutionId execution) noexcept {
+            if (!can_match_more_orders() ||
+                print_ != std::get_if<TradePrintEvent>(&event.payload()) ||
+                event.available_at() != available_at_ ||
+                accepted_at > print_->timestamp || !cutoff.includes(order.id())) {
                 return std::nullopt;
             }
             const auto request = order.request();
@@ -113,33 +151,37 @@ namespace orvyquant {
                 limit->scaled_units() == price.scaled_units()) {
                 return std::nullopt;
             }
-            return detail::fill_at_price(price, remaining_, order, available_at_, execution);
+            return detail::fill_at_price(price, remaining_, order, available_at_,
+                                         execution);
         }
 
         /**
          * @brief Deducts a committed fill from the shared print size.
          * @param fill Fill committed by replay for the current print.
          */
-        void on_fill_applied(const Fill& fill) noexcept {
-            if (print_ && remaining_ && fill.instrument_id() == print_->instrument_id &&
+        void on_fill_applied(const Fill &fill) noexcept {
+            if (print_ != nullptr && remaining_.has_value() &&
+                fill.instrument_id() == print_->instrument_id &&
                 fill.executed_at() == available_at_) {
-                remaining_ = remaining_->checked_subtract(fill.quantity()).value_or(Quantity{});
+                remaining_ =
+                        remaining_->checked_subtract(fill.quantity()).value_or(Quantity{});
             }
         }
 
     private:
-        constexpr NextTradePrintPolicy(const TradePrintLimitRule limit_rule,
-                                       const UnknownTradeSizeRule unknown_size_rule) noexcept
+        constexpr NextTradePrintPolicy(
+                const TradePrintLimitRule limit_rule,
+                const UnknownTradeSizeRule unknown_size_rule) noexcept
             : limit_rule_{limit_rule}, unknown_size_rule_{unknown_size_rule} {}
 
-        const TradePrintEvent* print_{};
+        const TradePrintEvent *print_{};
         std::optional<Quantity> remaining_;
-        MarketTimestamp available_at_{};
+        MarketTimestamp available_at_;
         TradePrintLimitRule limit_rule_;
         UnknownTradeSizeRule unknown_size_rule_;
         bool active_{false};
     };
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -11,22 +12,24 @@ namespace orvyquant {
 
         class MutationGuard {
         public:
-            explicit MutationGuard(volatile bool& active) noexcept : active_{active} {
+            explicit MutationGuard(volatile bool &active) noexcept : active_{active} {
                 active_ = true;
             }
 
-            MutationGuard(const MutationGuard&) = delete;
-            MutationGuard& operator=(const MutationGuard&) = delete;
+            MutationGuard(const MutationGuard &) = delete;
+            MutationGuard &operator=(const MutationGuard &) = delete;
+            MutationGuard(MutationGuard &&) = delete;
+            MutationGuard &operator=(MutationGuard &&) = delete;
 
             ~MutationGuard() {
                 active_ = false;
             }
 
         private:
-            volatile bool& active_;
+            volatile bool &active_;
         };
 
-    }  // namespace
+    } // namespace
 
     ReplayScheduler::~ReplayScheduler() noexcept {
         mutation_active_ = true;
@@ -44,17 +47,31 @@ namespace orvyquant {
         return Outcome::success();
     }
 
-    Result<void, ReplayScheduleError> ReplayScheduler::schedule(const ReplayEvent& event) {
+    Result<void, ReplayScheduleError> ReplayScheduler::reserve_pending_additional(
+            const std::size_t additional) {
+        using Outcome = Result<void, ReplayScheduleError>;
+        if (mutation_active_) {
+            return Outcome::failure(ReplayScheduleError::MutationInProgress);
+        }
+        if (additional > pending_.max_size() - pending_.size()) {
+            throw std::length_error("replay pending capacity exceeds vector maximum size");
+        }
+        const MutationGuard guard{mutation_active_};
+        pending_.reserve(pending_.size() + additional);
+        return Outcome::success();
+    }
+
+    Result<void, ReplayScheduleError> ReplayScheduler::schedule(const ReplayEvent &event) {
         return schedule_impl(event, std::nullopt);
     }
 
     Result<void, ReplayScheduleError> ReplayScheduler::schedule(
-        const ReplayEvent& event, const ReplayFeedPosition source) {
+            const ReplayEvent &event, const ReplayFeedPosition source) {
         return schedule_impl(event, source);
     }
 
     Result<void, ReplayScheduleError> ReplayScheduler::schedule_impl(
-        const ReplayEvent& event, const std::optional<ReplayFeedPosition> source) {
+            const ReplayEvent &event, const std::optional<ReplayFeedPosition> source) {
         static_assert(std::is_nothrow_copy_constructible_v<ReplayEvent>);
         static_assert(std::is_nothrow_move_assignable_v<PendingEvent>);
         static_assert(std::is_nothrow_move_constructible_v<PendingEvent>);
@@ -82,7 +99,7 @@ namespace orvyquant {
         if (!scheduled) {
             return std::nullopt;
         }
-        return std::move(scheduled->event);
+        return scheduled->event;
     }
 
     std::optional<ScheduledReplayEvent> ReplayScheduler::pop_next_with_source() noexcept {
@@ -91,9 +108,9 @@ namespace orvyquant {
         }
         const MutationGuard guard{mutation_active_};
         std::ranges::pop_heap(pending_, Later{});
-        const auto& [event, source, sequence] = pending_.back();
+        const auto &[event, source, sequence] = pending_.back();
         static_cast<void>(sequence);
-        const ScheduledReplayEvent scheduled{event, source};
+        const ScheduledReplayEvent scheduled{.event = event, .source = source};
         pending_.pop_back();
         if (pending_.empty()) {
             next_sequence_ = 0;
@@ -107,10 +124,10 @@ namespace orvyquant {
         std::ranges::sort_heap(pending_, Later{});
         next_sequence_ = static_cast<std::uint64_t>(pending_.size());
         auto sequence = next_sequence_;
-        for (auto& entry : pending_) {
+        for (auto &entry : pending_) {
             entry.sequence = --sequence;
         }
         std::ranges::make_heap(pending_, Later{});
     }
 
-}  // namespace orvyquant
+} // namespace orvyquant

@@ -20,7 +20,7 @@ namespace orvyquant {
 
     /// An observed bid or ask and its displayed size, when supplied by the feed.
     struct QuoteSide {
-        Price price{};                           ///< Price in the instrument's scale.
+        Price price;                            ///< Price in the instrument's scale.
         std::optional<Quantity> displayed_size; ///< Empty if size is unknown. Zero is a known size.
     };
 
@@ -59,6 +59,6 @@ namespace orvyquant {
     static_assert(sizeof(TopOfBook) <= 64);
     static_assert(std::is_trivially_copyable_v<TopOfBook>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

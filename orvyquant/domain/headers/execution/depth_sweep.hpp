@@ -25,14 +25,14 @@ namespace orvyquant {
 
     /// Proposed execution at one historical price in the instrument's units.
     struct DepthFillProposal {
-        Price price{};       ///< Proposed execution price.
-        Quantity quantity{}; ///< Positive proposed execution quantity.
+        Price price;       ///< Proposed execution price.
+        Quantity quantity; ///< Positive proposed execution quantity.
     };
 
     /// Proposed fills in matching order and the quantity that remains open.
     struct DepthSweepPlan {
-        std::span<const DepthFillProposal> fills{}; ///< Borrows the written prefix of the output buffer.
-        Quantity unfilled{};                       ///< Open quantity left after the proposals.
+        std::span<const DepthFillProposal> fills; ///< Borrows the written prefix of the output buffer.
+        Quantity unfilled;                        ///< Open quantity left after the proposals.
     };
 
     /// Why a depth sweep could not produce a complete plan.
@@ -41,6 +41,8 @@ namespace orvyquant {
         InvalidOrderSide,   ///< The order side is neither buy nor sell.
         LiquidityMismatch,  ///< The liquidity state has a different displayed size than the level.
         OutputTooSmall,     ///< More executable levels were found than the output can hold.
+        StopNotTriggered,   ///< A conditional order has not yet activated.
+        QuantityUnderflow,  ///< The planned quantity could not be subtracted from the open amount.
     };
 
     /**
@@ -66,10 +68,14 @@ namespace orvyquant {
      */
     template <DepthSweepLiquidityLookup Lookup>
     [[nodiscard]] constexpr Result<DepthSweepPlan, DepthSweepError> plan_depth_sweep(
-        const WorkingOrder& order, const DepthSweepBookView& book, Lookup&& lookup,
-        const std::span<DepthFillProposal> output) {
+            const WorkingOrder &order, const DepthSweepBookView &book,
+            Lookup &&lookup, // NOLINT(cppcoreguidelines-missing-std-forward): one stateful lookup is reused for every level.
+            const std::span<DepthFillProposal> output) {
         using Outcome = Result<DepthSweepPlan, DepthSweepError>;
         const auto request = order.request();
+        if (request.is_stop() && !order.is_triggered()) {
+            return Outcome::failure(DepthSweepError::StopNotTriggered);
+        }
         if (request.instrument_id() != book.key.instrument_id) {
             return Outcome::failure(DepthSweepError::InstrumentMismatch);
         }
@@ -84,7 +90,7 @@ namespace orvyquant {
         const auto limit = request.limit_price();
         auto remaining = order.open_quantity();
         std::size_t count = 0;
-        for (const auto& level : levels) {
+        for (const auto &level : levels) {
             const auto price = level.price.scaled_units();
             if (remaining.scaled_units() == 0 ||
                 (limit && (buying ? price > limit->scaled_units() : price < limit->scaled_units()))) {
@@ -103,7 +109,11 @@ namespace orvyquant {
                 return Outcome::failure(DepthSweepError::OutputTooSmall);
             }
             output[count++] = {.price = level.price, .quantity = quantity};
-            remaining = *remaining.checked_subtract(quantity);
+            const auto unfilled = remaining.checked_subtract(quantity);
+            if (!unfilled) {
+                return Outcome::failure(DepthSweepError::QuantityUnderflow);
+            }
+            remaining = *unfilled;
         }
         return Outcome::success(DepthSweepPlan{.fills = output.first(count), .unfilled = remaining});
     }
@@ -115,6 +125,6 @@ namespace orvyquant {
     static_assert(std::is_trivially_copyable_v<DepthFillProposal>);
     static_assert(std::is_trivially_copyable_v<DepthSweepPlan>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

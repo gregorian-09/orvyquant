@@ -49,22 +49,22 @@ namespace orvyquant {
         }
 
         /// Appends validated digits while keeping the magnitude within its signed limit.
-        bool append_digits(std::uint64_t& magnitude, const std::uint64_t limit,
+        bool append_digits(std::uint64_t &magnitude, const std::uint64_t limit,
                            const std::string_view digits) noexcept {
             for (const char digit : digits) {
                 const auto unit = static_cast<std::uint64_t>(digit - '0');
                 if (magnitude > (limit - unit) / 10) {
                     return false;
                 }
-                magnitude = magnitude * 10 + unit;
+                magnitude = (magnitude * 10) + unit;
             }
             return true;
         }
 
-    }  // namespace
+    } // namespace
 
     Result<Price, DecimalPriceError> parse_decimal_price(
-        const std::string_view text, const PriceScale scale) noexcept {
+            const std::string_view text, const PriceScale scale) noexcept {
         using ParseResult = Result<Price, DecimalPriceError>;
         using Limits = std::numeric_limits<std::int64_t>;
 
@@ -96,9 +96,13 @@ namespace orvyquant {
 
         // Keep the signed conversion in range even for the magnitude of INT64_MIN.
         const std::int64_t units = parts->negative && magnitude != 0
-                                       ? -static_cast<std::int64_t>(magnitude - 1) - 1
-                                       : static_cast<std::int64_t>(magnitude);
-        return ParseResult::success(*Price::from_scaled_units(units));
+                                           ? -static_cast<std::int64_t>(magnitude - 1) - 1
+                                           : static_cast<std::int64_t>(magnitude);
+        const auto price = Price::from_scaled_units(units);
+        if (!price) {
+            return ParseResult::failure(DecimalPriceError::OutOfRange);
+        }
+        return ParseResult::success(*price);
     }
 
-}  // namespace orvyquant
+} // namespace orvyquant

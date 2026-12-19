@@ -30,16 +30,17 @@ namespace orvyquant {
      * visible immediately and its accounting effect is queued for effective time.
      */
     template <InstrumentLifecycleModel Model, typename Context, typename Observer>
-        requires std::invocable<Observer&, const InstrumentLifecycleEvent&> &&
-            requires(Context& context, const ReplayEvent& event) {
-                { context.schedule(event) } -> std::same_as<Result<void, ReplayScheduleError>>;
-            }
+        requires std::invocable<Observer &, const InstrumentLifecycleEvent &> &&
+                 requires(Context &context, const ReplayEvent &event) {
+                     { context.schedule(event) } -> std::same_as<Result<void, ReplayScheduleError>>;
+                 }
     [[nodiscard]] Result<void, LifecycleReplayError> dispatch_instrument_lifecycle(
-        const LifecycleReplayEvent& replay_event, InstrumentLifecycleEventStore& events,
-        const InstrumentTermsCatalog& terms, Model& model, PortfolioLedger& ledger,
-        OrderSubmissions& orders, Context& context, Observer&& observe) {
+            const LifecycleReplayEvent &replay_event, InstrumentLifecycleEventStore &events,
+            const InstrumentTermsCatalog &terms, Model &model, PortfolioLedger &ledger,
+            OrderSubmissions &orders, Context &context,
+            Observer &&observe) { // NOLINT(cppcoreguidelines-missing-std-forward): observer is borrowed and may be invoked for multiple revisions.
         using Outcome = Result<void, LifecycleReplayError>;
-        const auto* event = events.find(replay_event.handle);
+        const auto *event = events.find(replay_event.handle);
         if (!event) {
             return Outcome::failure(LifecycleReplayError{LifecycleEventStoreError::UnknownHandle});
         }
@@ -52,12 +53,12 @@ namespace orvyquant {
                 return Outcome::failure(LifecycleReplayError{LifecycleEventStoreError::MissingSupersededRevision});
             }
             const auto superseded_handle = events.handle_for(*event->envelope.supersedes);
-            const auto* superseded = superseded_handle ? events.find(*superseded_handle) : nullptr;
+            const auto *superseded = superseded_handle ? events.find(*superseded_handle) : nullptr;
             if (!superseded) {
                 return Outcome::failure(LifecycleReplayError{LifecycleEventStoreError::UnknownSupersededRevision});
             }
-            const auto& prior_key = superseded->envelope.key;
-            const auto& current_key = event->envelope.key;
+            const auto &prior_key = superseded->envelope.key;
+            const auto &current_key = event->envelope.key;
             if (prior_key.source_namespace != current_key.source_namespace ||
                 prior_key.source != current_key.source || prior_key.event_id != current_key.event_id ||
                 prior_key.revision >= current_key.revision) {
@@ -101,8 +102,7 @@ namespace orvyquant {
                               event->envelope.terms_instrument_id) ==
             event->envelope.affected_instruments.end()) {
             return Outcome::failure(LifecycleReplayError{LifecycleApplyError{
-                LifecycleDiagnostic{event->envelope.key, std::nullopt,
-                    LifecyclePreparationIssue::UnsupportedPayload}}});
+                    LifecycleDiagnostic{.event = event->envelope.key, .instrument_id = std::nullopt, .issue = LifecyclePreparationIssue::UnsupportedPayload}}});
         }
         const auto instrument = event->envelope.terms_instrument_id;
         const auto revision = terms.find(instrument, replay_event.available_at,
@@ -111,13 +111,13 @@ namespace orvyquant {
             return Outcome::failure(LifecycleReplayError{revision.error()});
         }
         const auto applied = apply_instrument_lifecycle(model, *event, *revision.value(),
-            replay_event.available_at, ledger, orders, &terms);
+                                                        replay_event.available_at, ledger, orders, &terms);
         if (!applied) {
             return Outcome::failure(LifecycleReplayError{std::move(applied).error()});
         }
         return Outcome::success();
     }
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

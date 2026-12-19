@@ -13,24 +13,24 @@ namespace {
     using orvyquant::SpreadState;
 
     constexpr std::array bids{
-        DepthLevel{
-            .price = Price::from_scaled_units(10200).value(),
-            .displayed_size = Quantity::from_scaled_units(80).value(),
-        },
-        DepthLevel{
-            .price = Price::from_scaled_units(10195).value(),
-            .displayed_size = Quantity::from_scaled_units(120).value(),
-        },
+            DepthLevel{
+                    .price = Price::from_scaled_units(10200).value(),
+                    .displayed_size = Quantity::from_scaled_units(80).value(),
+            },
+            DepthLevel{
+                    .price = Price::from_scaled_units(10195).value(),
+                    .displayed_size = Quantity::from_scaled_units(120).value(),
+            },
     };
     constexpr std::array asks{
-        DepthLevel{
-            .price = Price::from_scaled_units(10205).value(),
-            .displayed_size = Quantity::from_scaled_units(100).value(),
-        },
-        DepthLevel{
-            .price = Price::from_scaled_units(10210).value(),
-            .displayed_size = Quantity::from_scaled_units(200).value(),
-        },
+            DepthLevel{
+                    .price = Price::from_scaled_units(10205).value(),
+                    .displayed_size = Quantity::from_scaled_units(100).value(),
+            },
+            DepthLevel{
+                    .price = Price::from_scaled_units(10210).value(),
+                    .displayed_size = Quantity::from_scaled_units(200).value(),
+            },
     };
 
     constexpr DepthSnapshotView snapshot{.bids = bids, .asks = asks};
@@ -44,8 +44,8 @@ namespace {
     static_assert(noexcept(snapshot.top_of_book()));
     static_assert(std::is_aggregate_v<DepthSnapshotView>);
 
-    constexpr auto bid_only = DepthSnapshotView{.bids = bids}.top_of_book();
-    constexpr auto ask_only = DepthSnapshotView{.asks = asks}.top_of_book();
+    constexpr auto bid_only = DepthSnapshotView{.bids = bids, .asks = {}}.top_of_book();
+    constexpr auto ask_only = DepthSnapshotView{.bids = {}, .asks = asks}.top_of_book();
     constexpr auto no_levels = DepthSnapshotView{}.top_of_book();
     static_assert(bid_only.bid && !bid_only.ask);
     static_assert(!ask_only.bid && ask_only.ask);
@@ -55,6 +55,6 @@ namespace {
                                         .asks = std::span{bids}.first(1)};
     static_assert(crossed.top_of_book().spread_state() == SpreadState::Crossed);
 
-}  // namespace
+} // namespace
 
 int main() {}

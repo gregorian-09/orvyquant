@@ -5,16 +5,17 @@ static_assert(orvyquant::MidpointTickLookup<decltype([](orvyquant::InstrumentId)
     return std::optional<orvyquant::TickSize>{};
 })>);
 static_assert(!orvyquant::MidpointTickLookup<decltype([](orvyquant::InstrumentId) noexcept { return 0; })>);
-static_assert(orvyquant::MidpointSizeModel<decltype([](const auto&, const auto&) noexcept {
+static_assert(orvyquant::MidpointSizeModel<decltype([](const auto &, const auto &) noexcept {
     return std::optional<orvyquant::Quantity>{};
 })>);
-static_assert(!orvyquant::MidpointSizeModel<decltype([](const auto&, const auto&) noexcept { return 0; })>);
+static_assert(!orvyquant::MidpointSizeModel<decltype([](const auto &, const auto &) noexcept { return 0; })>);
 
 #include "orvyquant/domain/headers/execution/fresh_standing_quote.hpp"
 #include "orvyquant/domain/headers/execution/next_bar_open.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_at_touch.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_midpoint.hpp"
 #include "orvyquant/domain/headers/execution/next_trade_print.hpp"
+#include "orvyquant/domain/tests/test_support.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
 
 #include <array>
@@ -25,6 +26,7 @@ static_assert(!orvyquant::MidpointSizeModel<decltype([](const auto&, const auto&
 #include <functional>
 #include <limits>
 #include <optional>
+#include <print>
 #include <ranges>
 #include <utility>
 #include <variant>
@@ -34,83 +36,137 @@ namespace {
 
     using namespace orvyquant;
     using namespace std::chrono_literals;
+    using test_support::must_have_value;
 
     constexpr InstrumentId stock{42};
     constexpr InstrumentId other_stock{43};
+    constexpr std::array stop_input_capabilities{
+            InstrumentReplayCapabilities{
+                    .instrument_id = stock,
+                    .mask = ReplayDataCapability::TradePrints |
+                            ReplayDataCapability::TopOfBookQuotes |
+                            ReplayDataCapability::CompletedBars,
+            },
+    };
+    constexpr ReplayInputCapabilities stop_capabilities{std::span{stop_input_capabilities}};
     constexpr MarketTimestamp open_time{9h + 31min};
     constexpr auto close_time = open_time + 1min;
-    constexpr auto one = Quantity::from_scaled_units(1).value();
-    constexpr auto price = [](std::int64_t units) { return Price::from_scaled_units(units).value(); };
+    constexpr auto one = must_have_value(Quantity::from_scaled_units(1));
+    constexpr auto price = [](const std::int64_t units) {
+        return must_have_value(Price::from_scaled_units(units));
+    };
     constexpr OrderSubmissionId close_signal{.sequence = 1, .submitter = OrderSubmitterId{1}};
     constexpr OrderSubmissionId open_signal{.sequence = 2, .submitter = OrderSubmitterId{1}};
-    constexpr auto buy = OrderRequest::market(stock, OrderSide::Buy, one).value();
+    constexpr auto buy = must_have_value(OrderRequest::market(stock, OrderSide::Buy, one));
 
-    constexpr ReplayEvent close(MarketTimestamp end, int closing_price) {
-        const auto interval = BarInterval::from_bounds(end - 1min, end).value();
+    constexpr ReplayEvent close(MarketTimestamp end, std::int64_t closing_price) {
+        const auto interval = must_have_value(BarInterval::from_bounds(end - 1min, end));
         const auto value = price(closing_price);
-        const auto bar = BarEvent::from_observation(stock, interval, end,
-            OhlcBar{.open = value, .high = value, .low = value, .close = value, .volume = {}}).value();
-        return ReplayEvent::from_payload(bar, end).value();
+        const auto bar = must_have_value(BarEvent::from_observation(
+                stock, interval, end,
+                OhlcBar{.open = value,
+                        .high = value,
+                        .low = value,
+                        .close = value,
+                        .volume = {}}));
+        return must_have_value(ReplayEvent::from_payload(bar, end));
+    }
+
+    constexpr ReplayEvent ranged_bar(const MarketTimestamp end, const std::int64_t high,
+                                     const std::int64_t low = 99) {
+        const auto interval = must_have_value(BarInterval::from_bounds(end - 1min, end));
+        const auto bar = must_have_value(BarEvent::from_observation(
+                stock, interval, end,
+                OhlcBar{.open = price(100),
+                        .high = price(high),
+                        .low = price(low),
+                        .close = price(100),
+                        .volume = {}}));
+        return must_have_value(ReplayEvent::from_payload(bar, end));
     }
 
     constexpr ReplayEvent opening(InstrumentId instrument) {
-        return ReplayEvent::from_payload(
-            BarOpenEvent{.starts_at = open_time, .price = price(102), .instrument_id = instrument}, open_time).value();
+        return must_have_value(ReplayEvent::from_payload(
+                BarOpenEvent{.starts_at = open_time,
+                             .price = price(102),
+                             .instrument_id = instrument},
+                open_time));
+    }
+
+    constexpr ReplayEvent opening_at(const MarketTimestamp starts_at, const Price open_price) {
+        return must_have_value(ReplayEvent::from_payload(
+                BarOpenEvent{.starts_at = starts_at,
+                             .price = open_price,
+                             .instrument_id = stock},
+                starts_at));
     }
 
     constexpr ReplayEvent quote(const MarketTimestamp timestamp, const std::int64_t bid, const std::int64_t ask,
                                 const std::optional<Quantity> bid_size = std::nullopt,
                                 const std::optional<Quantity> ask_size = std::nullopt) {
         const auto top = TopOfBook{
-            .bid = QuoteSide{.price = price(bid), .displayed_size = bid_size},
-            .ask = QuoteSide{.price = price(ask), .displayed_size = ask_size},
+                .bid = QuoteSide{.price = price(bid), .displayed_size = bid_size},
+                .ask = QuoteSide{.price = price(ask), .displayed_size = ask_size},
         };
-        return ReplayEvent::from_payload(
-            QuoteEvent{.top_of_book = top, .timestamp = timestamp, .instrument_id = stock}, timestamp).value();
+        return must_have_value(ReplayEvent::from_payload(
+                QuoteEvent{.top_of_book = top,
+                           .timestamp = timestamp,
+                           .instrument_id = stock},
+                timestamp));
     }
 
     constexpr ReplayEvent incomplete_quote(const MarketTimestamp timestamp) {
         const auto top = TopOfBook{
-            .bid = QuoteSide{.price = price(99), .displayed_size = std::nullopt},
-            .ask = std::nullopt,
+                .bid = QuoteSide{.price = price(99), .displayed_size = std::nullopt},
+                .ask = std::nullopt,
         };
-        return ReplayEvent::from_payload(
-            QuoteEvent{.top_of_book = top, .timestamp = timestamp, .instrument_id = stock}, timestamp).value();
+        return must_have_value(ReplayEvent::from_payload(
+                QuoteEvent{.top_of_book = top,
+                           .timestamp = timestamp,
+                           .instrument_id = stock},
+                timestamp));
     }
 
     constexpr ReplayEvent ask_quote(const MarketTimestamp observed_at, const MarketTimestamp available_at,
                                     const std::optional<Quantity> displayed_size) {
         const auto top = TopOfBook{
-            .bid = QuoteSide{.price = price(99), .displayed_size = std::nullopt},
-            .ask = QuoteSide{.price = price(100), .displayed_size = displayed_size},
+                .bid = QuoteSide{.price = price(99), .displayed_size = std::nullopt},
+                .ask = QuoteSide{.price = price(100), .displayed_size = displayed_size},
         };
-        return ReplayEvent::from_payload(
-            QuoteEvent{.top_of_book = top, .timestamp = observed_at, .instrument_id = stock},
-            available_at).value();
+        return must_have_value(ReplayEvent::from_payload(
+                QuoteEvent{.top_of_book = top,
+                           .timestamp = observed_at,
+                           .instrument_id = stock},
+                available_at));
     }
 
     constexpr std::array feed{close(open_time, 101), opening(other_stock), opening(stock), close(close_time, 104)};
 
-    enum class Delivery { Signal, OtherOpening, Opening, Fill, Close };
+    enum class Delivery : std::uint8_t { Signal,
+                                         OtherOpening,
+                                         Opening,
+                                         Fill,
+                                         Close,
+                                         RunEnded };
 
     template <typename Policy>
-    bool replays_same_feed_with(Policy&& policy, const bool expect_fill) {
+    bool replays_same_feed_with(Policy &&policy, const bool expect_fill) {
         std::optional<OrderId> early;
         std::optional<OrderId> late;
+        std::vector<OrderId> run_ended;
         bool valid = true;
         std::vector<Delivery> deliveries;
-        const auto replayed = replay_with_execution(feed, std::forward<Policy>(policy),
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+        const auto replayed = replay_with_execution(feed, std::forward<Policy>(policy), [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                 valid = valid && context.now() == event.available_at();
                 if (const auto* bar = std::get_if<BarEvent>(&event.payload())) {
                     if (bar->bar().close.scaled_units() == 101) {
                         deliveries.push_back(Delivery::Signal);
                         const auto accepted = context.submit(close_signal, buy);
                         const auto retry = context.submit(close_signal, buy);
-                        valid = valid && accepted && accepted.value().is_new && retry &&
-                                !retry.value().is_new && retry.value().order_id == accepted.value().order_id;
+                        valid = valid && accepted && must_have_value(accepted).is_new && retry &&
+                                !must_have_value(retry).is_new && must_have_value(retry).order_id == must_have_value(accepted).order_id;
                         if (accepted) {
-                            early = accepted.value().order_id;
+                            early = must_have_value(accepted).order_id;
                         }
                     } else {
                         deliveries.push_back(Delivery::Close);
@@ -129,29 +185,46 @@ namespace {
                         (expect_fill ? OrderStatus::Filled : OrderStatus::Working);
                     const auto accepted = context.submit(open_signal, buy);
                     if (accepted) {
-                        late = accepted.value().order_id;
+                        late = must_have_value(accepted).order_id;
                     }
-                    valid = valid && accepted && accepted.value().is_new && late && late != early;
+                    valid = valid && accepted && must_have_value(accepted).is_new && late && late != early;
                 } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
                     deliveries.push_back(Delivery::Fill);
                     valid = valid && early && fill->order_id() == *early &&
                             fill->price().scaled_units() == 102 && fill->executed_at() == open_time &&
                             fill->quantity().scaled_units() == 1;
+                } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
+                    deliveries.push_back(Delivery::RunEnded);
+                    valid = valid && update->status() == OrderStatus::Expired &&
+                            update->closure_reason() == OrderClosureReason::RunEnded &&
+                            update->effective_at() == close_time && update->open_quantity().scaled_units() == 0;
+                    if (update->order_id()) {
+                        run_ended.push_back(*update->order_id());
+                        valid = valid && ((early && *update->order_id() == *early) ||
+                                          (late && *update->order_id() == *late));
+                    } else {
+                        valid = false;
+                    }
                 } else {
                     valid = false;
-                }
-            }, 1);
-        const auto expected = expect_fill
-            ? std::vector{Delivery::Signal, Delivery::OtherOpening, Delivery::Fill, Delivery::Opening, Delivery::Close}
-            : std::vector{Delivery::Signal, Delivery::OtherOpening, Delivery::Opening, Delivery::Close};
-        return valid && replayed && deliveries == expected;
+                } }, 1);
+        auto expected = expect_fill
+                                ? std::vector{Delivery::Signal, Delivery::OtherOpening, Delivery::Fill,
+                                              Delivery::Opening, Delivery::Close, Delivery::RunEnded}
+                                : std::vector{Delivery::Signal, Delivery::OtherOpening, Delivery::Opening,
+                                              Delivery::Close, Delivery::RunEnded, Delivery::RunEnded};
+        const auto expected_orders = expect_fill
+                                             ? std::vector{late.value_or(OrderId{})}
+                                             : std::vector{early.value_or(OrderId{}), late.value_or(OrderId{})};
+        return valid && replayed && deliveries == expected && run_ended == expected_orders;
     }
 
     bool custom_policy_can_leave_orders_pending() {
         std::size_t opening_calls = 0;
         bool valid = true;
-        const auto hold = [&](const ReplayEvent& event, const WorkingOrder& order, MarketTimestamp&& accepted_at,
-                              OrderAcceptanceCutoff&& cutoff, ExecutionId&& execution) -> std::optional<Fill> {
+        const auto hold = [&](const ReplayEvent &event, const WorkingOrder &order,
+                              const MarketTimestamp accepted_at, const OrderAcceptanceCutoff cutoff,
+                              const ExecutionId execution) -> std::optional<Fill> {
             if (std::holds_alternative<BarOpenEvent>(event.payload())) {
                 ++opening_calls;
                 valid = accepted_at == open_time && cutoff.includes(order.id()) && execution == ExecutionId{1};
@@ -163,33 +236,38 @@ namespace {
 
     bool rejects_a_colliding_historical_fill() {
         constexpr auto historical_time = open_time + 1ns;
-        constexpr auto historical_fill = Fill::from_execution(
-            ExecutionId{1}, OrderId{27}, stock, OrderSide::Buy, price(104), one, historical_time).value();
+        constexpr auto historical_fill = must_have_value(Fill::from_execution(
+                ExecutionId{1}, OrderId{27}, stock, OrderSide::Buy, price(104), one,
+                historical_time));
         constexpr std::array input{
-            close(open_time, 101), opening(stock),
-            ReplayEvent::from_payload(historical_fill, historical_time).value(), close(close_time, 104),
+                close(open_time, 101),
+                opening(stock),
+                must_have_value(ReplayEvent::from_payload(historical_fill,
+                                                          historical_time)),
+                close(close_time, 104),
         };
         std::size_t reads = 0;
         std::size_t reports = 0;
         bool valid = true;
-        const auto rows = input | std::views::transform([&](const ReplayEvent& event) -> const ReplayEvent& {
-            ++reads;
-            return event;
-        });
+        const auto rows = input | std::views::transform([&](const ReplayEvent &event) -> const ReplayEvent & {
+                              ++reads;
+                              return event; // NOLINT(bugprone-return-const-ref-from-parameter): this view refers to stable array elements.
+                          });
         const auto replayed = replay_with_execution(rows, next_bar_open_fill,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<BarEvent>(event.payload())) {
-                    const auto receipt = context.submit(close_signal, buy);
-                    valid = valid && receipt && receipt.value().order_id.has_value();
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    ++reports;
-                    valid = valid && fill->execution_id() == historical_fill.execution_id() &&
-                            fill->order_id() != historical_fill.order_id() &&
-                            fill->price().scaled_units() == 102;
-                }
-            });
-        const auto* error = replayed ? nullptr : std::get_if<ExecutionReplayFailure>(&replayed.error());
-        return valid && reads == 3 && reports == 1 && error && *error == ExecutionReplayFailure::HistoricalFill;
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                            const auto receipt = context.submit(close_signal, buy);
+                                                            valid = valid && receipt && must_have_value(receipt).order_id.has_value();
+                                                        } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            ++reports;
+                                                            valid = valid && fill->execution_id() == historical_fill.execution_id() &&
+                                                                    fill->order_id() != historical_fill.order_id() &&
+                                                                    fill->price().scaled_units() == 102;
+                                                        }
+                                                    });
+        const auto *error = replayed ? nullptr : std::get_if<ExecutionReplayFailure>(&replayed.error());
+        return valid && reads == 3 && reports == 1 && error != nullptr &&
+               *error == ExecutionReplayFailure::HistoricalFill;
     }
 
     bool rejects_a_fill_that_violates_the_limit() {
@@ -197,24 +275,26 @@ namespace {
         std::size_t reads = 0;
         std::size_t delivered = 0;
         bool accepted = false;
-        const auto rows = input | std::views::transform([&](const ReplayEvent& event) -> const ReplayEvent& {
-            ++reads;
-            return event;
-        });
-        const auto outside_limit = [](const ReplayEvent& event, const WorkingOrder& order, MarketTimestamp,
+        const auto rows = input | std::views::transform([&](const ReplayEvent &event) -> const ReplayEvent & {
+                              ++reads;
+                              return event; // NOLINT(bugprone-return-const-ref-from-parameter): this view refers to stable array elements.
+                          });
+        const auto outside_limit = [](const ReplayEvent &event, const WorkingOrder &order, MarketTimestamp,
                                       OrderAcceptanceCutoff, ExecutionId execution) {
             return Fill::from_execution(execution, order.id(), stock, OrderSide::Buy,
                                         price(102), one, event.available_at());
         };
         const auto replayed = replay_with_execution(rows, outside_limit,
-            [&](const ReplayEvent&, const ExecutionReplayContext& context) {
-                ++delivered;
-                constexpr auto limit = OrderRequest::limit(stock, OrderSide::Buy, one, price(101)).value();
-                const auto receipt = context.submit(close_signal, limit);
-                accepted = receipt && receipt.value().order_id.has_value();
-            });
+                                                    [&](const ReplayEvent &, const ExecutionReplayContext &context) {
+                                                        ++delivered;
+                                                        constexpr auto limit = must_have_value(
+                                                                OrderRequest::limit(stock, OrderSide::Buy,
+                                                                                    one, price(101)));
+                                                        const auto receipt = context.submit(close_signal, limit);
+                                                        accepted = receipt && must_have_value(receipt).order_id.has_value();
+                                                    });
         return accepted && !replayed && reads == 2 && delivered == 1 &&
-               std::get_if<ExecutionReplayFailure>(&replayed.error()) &&
+               std::get_if<ExecutionReplayFailure>(&replayed.error()) != nullptr &&
                std::get<ExecutionReplayFailure>(replayed.error()) == ExecutionReplayFailure::InvalidFill;
     }
 
@@ -224,11 +304,11 @@ namespace {
         constexpr auto incomplete_at = open_time + 3ns;
         constexpr auto valid_at = open_time + 4ns;
         constexpr std::array input{
-            close(open_time, 101),
-            quote(crossed_at, 101, 100),
-            quote(locked_at, 100, 100),
-            incomplete_quote(incomplete_at),
-            quote(valid_at, 99, 100),
+                close(open_time, 101),
+                quote(crossed_at, 101, 100),
+                quote(locked_at, 100, 100),
+                incomplete_quote(incomplete_at),
+                quote(valid_at, 99, 100),
         };
 
         std::optional<OrderId> order_id;
@@ -238,10 +318,10 @@ namespace {
         std::size_t strategy_incomplete = 0;
         std::size_t fills = 0;
         bool valid = true;
-        const auto ask_policy = [&](const ReplayEvent& event, const WorkingOrder& order,
+        const auto ask_policy = [&](const ReplayEvent &event, const WorkingOrder &order,
                                     const MarketTimestamp accepted_at, OrderAcceptanceCutoff,
                                     const ExecutionId execution) -> std::optional<Fill> {
-            const auto* observed = std::get_if<QuoteEvent>(&event.payload());
+            const auto *observed = std::get_if<QuoteEvent>(&event.payload());
             if (!observed) {
                 return std::nullopt;
             }
@@ -253,37 +333,36 @@ namespace {
             }
             ++positive;
             return Fill::from_execution(
-                execution, order.id(), order.request().instrument_id(), order.request().side(),
-                observed->top_of_book.ask->price, order.open_quantity(), event.available_at());
+                    execution, order.id(), order.request().instrument_id(), order.request().side(),
+                    observed->top_of_book.ask->price, order.open_quantity(), event.available_at());
         };
         const auto replayed = replay_with_execution(input, ask_policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (const auto* bar = std::get_if<BarEvent>(&event.payload())) {
-                    const auto receipt = context.submit(close_signal, buy);
-                    valid = valid && bar->bar().close.scaled_units() == 101 && receipt &&
-                            receipt.value().is_new && receipt.value().order_id;
-                    if (receipt) {
-                        order_id = receipt.value().order_id;
-                    }
-                    return;
-                }
-                if (const auto* observed = std::get_if<QuoteEvent>(&event.payload())) {
-                    strategy_crossed += observed->top_of_book.spread_state() == SpreadState::Crossed;
-                    strategy_locked += observed->top_of_book.spread_state() == SpreadState::Locked;
-                    strategy_incomplete += observed->top_of_book.spread_state() == SpreadState::Incomplete;
-                    const auto order = order_id ? context.order(*order_id) : std::nullopt;
-                    valid = valid && order && order->status() ==
-                        (observed->timestamp == valid_at ? OrderStatus::Filled : OrderStatus::Working);
-                    return;
-                }
-                if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    ++fills;
-                    valid = valid && order_id && fill->order_id() == *order_id &&
-                            fill->price().scaled_units() == 100 && fill->executed_at() == valid_at;
-                    return;
-                }
-                valid = false;
-            });
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (const auto *bar = std::get_if<BarEvent>(&event.payload())) {
+                                                            const auto receipt = context.submit(close_signal, buy);
+                                                            valid = valid && bar->bar().close.scaled_units() == 101 && receipt &&
+                                                                    must_have_value(receipt).is_new && must_have_value(receipt).order_id;
+                                                            if (receipt) {
+                                                                order_id = must_have_value(receipt).order_id;
+                                                            }
+                                                            return;
+                                                        }
+                                                        if (const auto *observed = std::get_if<QuoteEvent>(&event.payload())) {
+                                                            strategy_crossed += observed->top_of_book.spread_state() == SpreadState::Crossed;
+                                                            strategy_locked += observed->top_of_book.spread_state() == SpreadState::Locked;
+                                                            strategy_incomplete += observed->top_of_book.spread_state() == SpreadState::Incomplete;
+                                                            const auto order = order_id ? context.order(*order_id) : std::nullopt;
+                                                            valid = valid && order && order->status() == (observed->timestamp == valid_at ? OrderStatus::Filled : OrderStatus::Working);
+                                                            return;
+                                                        }
+                                                        if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            ++fills;
+                                                            valid = valid && order_id && fill->order_id() == *order_id &&
+                                                                    fill->price().scaled_units() == 100 && fill->executed_at() == valid_at;
+                                                            return;
+                                                        }
+                                                        valid = false;
+                                                    });
         return replayed && valid && strategy_crossed == 1 && strategy_locked == 1 &&
                strategy_incomplete == 1 &&
                positive == 1 && fills == 1;
@@ -294,16 +373,20 @@ namespace {
         constexpr std::array input{quote(crossed_at, 101, 100)};
         std::size_t policy_calls = 0;
         std::size_t strategy_calls = 0;
-        const auto policy = [&](const ReplayEvent&, const WorkingOrder&, MarketTimestamp,
+        const auto policy = [&](const ReplayEvent &, const WorkingOrder &, MarketTimestamp,
                                 OrderAcceptanceCutoff, ExecutionId) -> std::optional<Fill> {
             ++policy_calls;
             return std::nullopt;
         };
-        const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent&, const ExecutionReplayContext&) { ++strategy_calls; }, 0,
-            QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::StopReplay});
-        const auto* diagnostic = replayed ? nullptr : std::get_if<QuoteQualityDiagnostic>(&replayed.error());
-        return diagnostic && diagnostic->instrument_id == stock && diagnostic->observed_at == crossed_at &&
+        const auto replayed = replay_with_execution(
+                input, policy,
+                [&](const ReplayEvent &, const ExecutionReplayContext &) { ++strategy_calls; },
+                0, QuoteQualityPolicy{
+                           .invalid_quote_action = QuoteQualityAction::StopReplay,
+                           .maximum_quote_age = std::nullopt,
+                   });
+        const auto *diagnostic = replayed ? nullptr : std::get_if<QuoteQualityDiagnostic>(&replayed.error());
+        return diagnostic != nullptr && diagnostic->instrument_id == stock && diagnostic->observed_at == crossed_at &&
                diagnostic->available_at == crossed_at && diagnostic->spread_state == SpreadState::Crossed &&
                diagnostic->issue == QuoteQualityIssue::Crossed &&
                diagnostic->bid && diagnostic->bid->scaled_units() == 101 &&
@@ -318,10 +401,10 @@ namespace {
         std::optional<OrderId> order_id;
         std::size_t calls = 0;
         bool valid = true;
-        const auto policy = [&](const ReplayEvent& event, const WorkingOrder& order,
+        const auto policy = [&](const ReplayEvent &event, const WorkingOrder &order,
                                 MarketTimestamp, OrderAcceptanceCutoff, ExecutionId execution)
-            -> std::optional<Fill> {
-            const auto* observed = std::get_if<QuoteEvent>(&event.payload());
+                -> std::optional<Fill> {
+            const auto *observed = std::get_if<QuoteEvent>(&event.payload());
             if (!observed) {
                 return std::nullopt;
             }
@@ -331,19 +414,20 @@ namespace {
                                         observed->top_of_book.ask->price, order.open_quantity(),
                                         event.available_at());
         };
-        const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+        const auto replayed = replay_with_execution(input, policy, [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                 if (std::holds_alternative<BarEvent>(event.payload())) {
                     const auto receipt = context.submit(close_signal, buy);
                     if (receipt) {
-                        order_id = receipt.value().order_id;
+                        order_id = must_have_value(receipt).order_id;
                     }
-                    valid = valid && receipt && receipt.value().is_new && order_id;
+                    valid = valid && receipt && must_have_value(receipt).is_new && order_id;
                 } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
                     valid = valid && order_id && fill->order_id() == *order_id &&
                             fill->price().scaled_units() == 100 && fill->executed_at() == locked_at;
-                }
-            }, 0, QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::AllowForExecution});
+                } }, 0, QuoteQualityPolicy{
+                                                                                                                                                        .invalid_quote_action = QuoteQualityAction::AllowForExecution,
+                                                                                                                                                        .maximum_quote_age = std::nullopt,
+                                                                                                                                                });
         return replayed && valid && calls == 1;
     }
 
@@ -360,31 +444,32 @@ namespace {
             bool valid = true;
             std::size_t fills = 0;
             const auto replayed = replay_with_execution(input, *policy,
-                [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                    if (std::holds_alternative<BarEvent>(event.payload())) {
-                        const auto receipt = context.submit(close_signal, buy);
-                        valid = valid && receipt && receipt.value().is_new && receipt.value().order_id;
-                        if (receipt) {
-                            order_id = receipt.value().order_id;
-                        }
-                    } else if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
-                        const auto order = order_id ? context.order(*order_id) : std::nullopt;
-                        valid = valid && order && order->status() ==
-                            (expect_fill ? OrderStatus::Filled : OrderStatus::Working) &&
-                            quote->top_of_book.ask &&
-                            quote->top_of_book.ask->displayed_size.has_value() == size.has_value() &&
-                            (!size || quote->top_of_book.ask->displayed_size->scaled_units() ==
-                                          size->scaled_units());
-                    } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                        ++fills;
-                        valid = valid && order_id && fill->order_id() == *order_id &&
-                                fill->price().scaled_units() == 100 &&
-                                fill->quantity().scaled_units() == 1;
-                    }
-                });
+                                                        [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                            if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                                const auto receipt = context.submit(close_signal, buy);
+                                                                valid = valid && receipt && must_have_value(receipt).is_new && must_have_value(receipt).order_id;
+                                                                if (receipt) {
+                                                                    order_id = must_have_value(receipt).order_id;
+                                                                }
+                                                            } else if (const auto *quote = std::get_if<QuoteEvent>(&event.payload())) {
+                                                                const auto order = order_id ? context.order(*order_id) : std::nullopt;
+                                                                valid = valid && order && order->status() == (expect_fill ? OrderStatus::Filled : OrderStatus::Working) &&
+                                                                        quote->top_of_book.ask &&
+                                                                        quote->top_of_book.ask->displayed_size.has_value() == size.has_value() &&
+                                                                        (!size || quote->top_of_book.ask->displayed_size->scaled_units() ==
+                                                                                          size->scaled_units());
+                                                            } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                                ++fills;
+                                                                valid = valid && order_id && fill->order_id() == *order_id &&
+                                                                        fill->price().scaled_units() == 100 &&
+                                                                        fill->quantity().scaled_units() == 1;
+                                                            }
+                                                        });
             return replayed && valid && fills == (expect_fill ? 1U : 0U);
         };
-        return !NextQuoteAtTouchPolicy::create(static_cast<UnknownQuoteSizeRule>(255)) &&
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): fixed-underlying enums may hold invalid values for validation tests.
+        const auto invalid_rule = static_cast<UnknownQuoteSizeRule>(255);
+        return !NextQuoteAtTouchPolicy::create(invalid_rule) &&
                run(UnknownQuoteSizeRule::WaitForKnownSize, std::nullopt, false) &&
                run(UnknownQuoteSizeRule::AssumeFullRemainder, std::nullopt, true) &&
                run(UnknownQuoteSizeRule::AssumeFullRemainder, Quantity{}, false);
@@ -401,20 +486,18 @@ namespace {
         std::optional<OrderId> order_id;
         std::size_t fills = 0;
         bool working = false;
-        const auto replayed = replay_with_execution(input, *policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+        const auto replayed = replay_with_execution(input, *policy, [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                 if (std::holds_alternative<BarEvent>(event.payload())) {
                     const auto receipt = context.submit(close_signal, buy);
                     if (receipt) {
-                        order_id = receipt.value().order_id;
+                        order_id = must_have_value(receipt).order_id;
                     }
                 } else if (std::holds_alternative<QuoteEvent>(event.payload()) && order_id) {
                     const auto order = context.order(*order_id);
                     working = order && order->status() == OrderStatus::Working;
                 } else if (std::holds_alternative<Fill>(event.payload())) {
                     ++fills;
-                }
-            }, 0, QuoteQualityPolicy{.maximum_quote_age = 1ns});
+                } }, 0, QuoteQualityPolicy{.maximum_quote_age = 1ns});
         return replayed && working && fills == 0;
     }
 
@@ -424,17 +507,14 @@ namespace {
         constexpr std::array input{ask_quote(observed_at, available_at, std::nullopt)};
         std::size_t policy_calls = 0;
         std::size_t strategy_calls = 0;
-        const auto policy = [&](const ReplayEvent&, const WorkingOrder&, MarketTimestamp,
+        const auto policy = [&](const ReplayEvent &, const WorkingOrder &, MarketTimestamp,
                                 OrderAcceptanceCutoff, ExecutionId) -> std::optional<Fill> {
             ++policy_calls;
             return std::nullopt;
         };
-        const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent&, const ExecutionReplayContext&) { ++strategy_calls; }, 0,
-            QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::StopReplay,
-                               .maximum_quote_age = 1ns});
-        const auto* diagnostic = replayed ? nullptr : std::get_if<QuoteQualityDiagnostic>(&replayed.error());
-        return diagnostic && diagnostic->issue == QuoteQualityIssue::Stale &&
+        const auto replayed = replay_with_execution(input, policy, [&](const ReplayEvent &, const ExecutionReplayContext &) { ++strategy_calls; }, 0, QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::StopReplay, .maximum_quote_age = 1ns});
+        const auto *diagnostic = replayed ? nullptr : std::get_if<QuoteQualityDiagnostic>(&replayed.error());
+        return diagnostic != nullptr && diagnostic->issue == QuoteQualityIssue::Stale &&
                diagnostic->spread_state == SpreadState::Positive && diagnostic->instrument_id == stock &&
                diagnostic->observed_at == observed_at && diagnostic->available_at == available_at &&
                diagnostic->bid && diagnostic->bid->scaled_units() == 99 &&
@@ -452,49 +532,42 @@ namespace {
             return false;
         }
         std::size_t fills = 0;
-        const auto boundary = replay_with_execution(input, *policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+        const auto boundary = replay_with_execution(input, *policy, [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                 if (std::holds_alternative<BarEvent>(event.payload())) {
                     static_cast<void>(context.submit(close_signal, buy));
                 } else if (std::holds_alternative<Fill>(event.payload())) {
                     ++fills;
-                }
-            }, 0, QuoteQualityPolicy{.maximum_quote_age = 2ns});
+                } }, 0, QuoteQualityPolicy{.maximum_quote_age = 2ns});
         if (!boundary || fills != 1) {
             return false;
         }
 
         std::size_t custom_calls = 0;
-        const auto custom = [&](const ReplayEvent&, const WorkingOrder&, MarketTimestamp,
+        const auto custom = [&](const ReplayEvent &, const WorkingOrder &, MarketTimestamp,
                                 OrderAcceptanceCutoff, ExecutionId) -> std::optional<Fill> {
             ++custom_calls;
             return std::nullopt;
         };
-        const auto allowed = replay_with_execution(input, custom,
-            [](const ReplayEvent& event, const ExecutionReplayContext& context) {
+        const auto allowed = replay_with_execution(input, custom, [](const ReplayEvent &event, const ExecutionReplayContext &context) {
                 if (std::holds_alternative<BarEvent>(event.payload())) {
                     static_cast<void>(context.submit(close_signal, buy));
-                }
-            }, 0,
-            QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::AllowForExecution,
-                               .maximum_quote_age = 1ns});
+                } }, 0, QuoteQualityPolicy{.invalid_quote_action = QuoteQualityAction::AllowForExecution, .maximum_quote_age = 1ns});
         constexpr std::array<ReplayEvent, 0> no_events{};
-        const auto invalid = replay_with_execution(no_events, custom,
-            [](const ReplayEvent&, const ExecutionReplayContext&) {}, 0,
-            QuoteQualityPolicy{.maximum_quote_age = -1ns});
+        const auto invalid = replay_with_execution(no_events, custom, [](const ReplayEvent &, const ExecutionReplayContext &) {}, 0, QuoteQualityPolicy{.maximum_quote_age = -1ns});
         return allowed && custom_calls == 1 && !invalid &&
-               std::get_if<ExecutionReplayFailure>(&invalid.error()) &&
+               std::get_if<ExecutionReplayFailure>(&invalid.error()) != nullptr &&
                std::get<ExecutionReplayFailure>(invalid.error()) ==
-                   ExecutionReplayFailure::InvalidQuoteQualityPolicy;
+                       ExecutionReplayFailure::InvalidQuoteQualityPolicy;
     }
 
     bool sell_orders_execute_at_the_bid() {
         constexpr auto quote_at = open_time + 1ns;
         constexpr std::array input{
-            close(open_time, 101),
-            ask_quote(quote_at, quote_at, Quantity::from_scaled_units(1).value()),
+                close(open_time, 101),
+                ask_quote(quote_at, quote_at, must_have_value(Quantity::from_scaled_units(1))),
         };
-        constexpr auto sell = OrderRequest::market(stock, OrderSide::Sell, one).value();
+        constexpr auto sell = must_have_value(
+                OrderRequest::market(stock, OrderSide::Sell, one));
         auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::AssumeFullRemainder);
         if (!policy) {
             return false;
@@ -503,19 +576,19 @@ namespace {
         std::size_t fills = 0;
         bool valid = true;
         const auto replayed = replay_with_execution(input, *policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<BarEvent>(event.payload())) {
-                    const auto receipt = context.submit(close_signal, sell);
-                    if (receipt) {
-                        order_id = receipt.value().order_id;
-                    }
-                    valid = valid && receipt && receipt.value().is_new && order_id;
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    ++fills;
-                    valid = valid && fill->side() == OrderSide::Sell &&
-                            fill->price().scaled_units() == 99 && fill->executed_at() == quote_at;
-                }
-            });
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                            const auto receipt = context.submit(close_signal, sell);
+                                                            if (receipt) {
+                                                                order_id = must_have_value(receipt).order_id;
+                                                            }
+                                                            valid = valid && receipt && must_have_value(receipt).is_new && order_id;
+                                                        } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            ++fills;
+                                                            valid = valid && fill->side() == OrderSide::Sell &&
+                                                                    fill->price().scaled_units() == 99 && fill->executed_at() == quote_at;
+                                                        }
+                                                    });
         return replayed && valid && order_id && fills == 1;
     }
 
@@ -529,13 +602,14 @@ namespace {
     bool displayed_size_is_shared_and_partial_fills_reuse_the_order_id() {
         constexpr auto first_quote_at = open_time + 1ns;
         constexpr auto second_quote_at = open_time + 2ns;
-        constexpr auto two_shares = Quantity::from_scaled_units(2).value();
-        constexpr auto two_share_buy = OrderRequest::market(stock, OrderSide::Buy, two_shares).value();
+        constexpr auto two_shares = must_have_value(Quantity::from_scaled_units(2));
+        constexpr auto two_share_buy = must_have_value(
+                OrderRequest::market(stock, OrderSide::Buy, two_shares));
         constexpr OrderSubmissionId second_signal{.sequence = 3, .submitter = OrderSubmitterId{1}};
         constexpr std::array input{
-            close(open_time, 101),
-            ask_quote(first_quote_at, first_quote_at, Quantity::from_scaled_units(3).value()),
-            ask_quote(second_quote_at, second_quote_at, Quantity::from_scaled_units(1).value()),
+                close(open_time, 101),
+                ask_quote(first_quote_at, first_quote_at, must_have_value(Quantity::from_scaled_units(3))),
+                ask_quote(second_quote_at, second_quote_at, must_have_value(Quantity::from_scaled_units(1))),
         };
         auto policy = NextQuoteAtTouchPolicy::create(UnknownQuoteSizeRule::WaitForKnownSize);
         if (!policy) {
@@ -548,43 +622,48 @@ namespace {
         std::size_t fill_count = 0;
         bool valid = true;
         const auto replayed = replay_with_execution(input, *policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<BarEvent>(event.payload())) {
-                    const auto first = context.submit(open_signal, two_share_buy);
-                    const auto second = context.submit(second_signal, two_share_buy);
-                    valid = valid && first && second && first.value().is_new && second.value().is_new;
-                    if (first) {
-                        first_order = first.value().order_id;
-                    }
-                    if (second) {
-                        second_order = second.value().order_id;
-                    }
-                } else if (const auto* quote = std::get_if<QuoteEvent>(&event.payload())) {
-                    const auto first = first_order ? context.order(*first_order) : std::nullopt;
-                    const auto second = second_order ? context.order(*second_order) : std::nullopt;
-                    if (quote->timestamp == first_quote_at) {
-                        valid = valid && first && second && first->status() == OrderStatus::Filled &&
-                                second->status() == OrderStatus::PartiallyFilled &&
-                                second->filled_quantity().scaled_units() == 1;
-                    } else {
-                        valid = valid && second && second->status() == OrderStatus::Filled &&
-                                second->filled_quantity().scaled_units() == 2;
-                    }
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    valid = valid && fill_count < fill_orders.size() &&
-                            fill->execution_id() == ExecutionId{fill_count + 1};
-                    const auto first_state = first_order ? context.order(*first_order) : std::nullopt;
-                    const auto second_state = second_order ? context.order(*second_order) : std::nullopt;
-                    valid = valid && first_state && first_state->status() == OrderStatus::Filled && second_state &&
-                        second_state->status() == (fill_count == 0 ? OrderStatus::Working :
-                            (fill_count == 1 ? OrderStatus::PartiallyFilled : OrderStatus::Filled));
-                    if (fill_count < fill_orders.size()) {
-                        fill_orders[fill_count] = fill->order_id();
-                        fill_sizes[fill_count] = fill->quantity().scaled_units();
-                    }
-                    ++fill_count;
-                }
-            });
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                            const auto first = context.submit(open_signal, two_share_buy);
+                                                            const auto second = context.submit(second_signal, two_share_buy);
+                                                            valid = valid && first && second && must_have_value(first).is_new && must_have_value(second).is_new;
+                                                            if (first) {
+                                                                first_order = must_have_value(first).order_id;
+                                                            }
+                                                            if (second) {
+                                                                second_order = must_have_value(second).order_id;
+                                                            }
+                                                        } else if (const auto *quote = std::get_if<QuoteEvent>(&event.payload())) {
+                                                            const auto first = first_order ? context.order(*first_order) : std::nullopt;
+                                                            const auto second = second_order ? context.order(*second_order) : std::nullopt;
+                                                            if (quote->timestamp == first_quote_at) {
+                                                                valid = valid && first && second && first->status() == OrderStatus::Filled &&
+                                                                        second->status() == OrderStatus::PartiallyFilled &&
+                                                                        second->filled_quantity().scaled_units() == 1;
+                                                            } else {
+                                                                valid = valid && second && second->status() == OrderStatus::Filled &&
+                                                                        second->filled_quantity().scaled_units() == 2;
+                                                            }
+                                                        } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            valid = valid && fill_count < fill_orders.size() &&
+                                                                    fill->execution_id() == ExecutionId{fill_count + 1};
+                                                            const auto first_state = first_order ? context.order(*first_order) : std::nullopt;
+                                                            const auto second_state = second_order ? context.order(*second_order) : std::nullopt;
+                                                            auto expected_second_status = OrderStatus::Filled;
+                                                            if (fill_count == 0) {
+                                                                expected_second_status = OrderStatus::Working;
+                                                            } else if (fill_count == 1) {
+                                                                expected_second_status = OrderStatus::PartiallyFilled;
+                                                            }
+                                                            valid = valid && first_state && first_state->status() == OrderStatus::Filled && second_state &&
+                                                                    second_state->status() == expected_second_status;
+                                                            if (fill_count < fill_orders.size()) {
+                                                                fill_orders.at(fill_count) = fill->order_id();
+                                                                fill_sizes.at(fill_count) = fill->quantity().scaled_units();
+                                                            }
+                                                            ++fill_count;
+                                                        }
+                                                    });
         return replayed && valid && first_order && second_order && fill_count == 3 &&
                fill_orders[0] == *first_order && fill_sizes[0] == 2 &&
                fill_orders[1] == *second_order && fill_sizes[1] == 1 &&
@@ -592,53 +671,69 @@ namespace {
     }
 
     bool standing_quote_matches_once_at_arrival() {
-        constexpr auto policy = FreshStandingQuotePolicy::create(
-            2ns, UnknownQuoteSizeRule::AssumeFullRemainder).value();
-        constexpr auto two = Quantity::from_scaled_units(2).value();
-        constexpr auto large = OrderRequest::market(stock, OrderSide::Buy, two).value();
+        constexpr auto policy = must_have_value(FreshStandingQuotePolicy::create(
+                2ns, UnknownQuoteSizeRule::AssumeFullRemainder));
+        constexpr auto two = must_have_value(Quantity::from_scaled_units(2));
+        constexpr auto large = must_have_value(
+                OrderRequest::market(stock, OrderSide::Buy, two));
         constexpr std::array input{
-            close(open_time, 101),                                      // No quote yet.
-            ask_quote(open_time, open_time + 2ns, one),                  // Age at the bound.
-            close(open_time + 2ns, 101),                                 // Displayed size used up.
-            quote(open_time + 2ns, 100, 101),                            // New quote at the same time.
-            quote(open_time + 3ns, 103, 102),                            // Clears the cached quote.
-            close(open_time + 3ns, 101),
-            ask_quote(open_time + 4ns, open_time + 4ns, std::nullopt),
-            close(open_time + 7ns, 101),                                 // Standing quote has aged out.
+                close(open_time, 101),                      // No quote yet.
+                ask_quote(open_time, open_time + 2ns, one), // Age at the bound.
+                close(open_time + 2ns, 101),                // Displayed size used up.
+                quote(open_time + 2ns, 100, 101),           // New quote at the same time.
+                quote(open_time + 3ns, 103, 102),           // Clears the cached quote.
+                close(open_time + 3ns, 101),
+                ask_quote(open_time + 4ns, open_time + 4ns, std::nullopt),
+                close(open_time + 7ns, 101), // Standing quote has aged out.
         };
         std::size_t rows = 0;
         std::size_t fills = 0;
+        std::size_t run_end_reports = 0;
         bool valid = true;
         const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    ++fills;
-                    const auto order = context.order(fill->order_id());
-                    valid = valid && rows == 2 && fill->order_id() == OrderId{2} &&
-                            fill->price().scaled_units() == 100 && fill->quantity().scaled_units() == 1 &&
-                            fill->executed_at() == open_time + 2ns && order &&
-                            order->status() == OrderStatus::PartiallyFilled;
-                    return;
-                }
-                ++rows;
-                if (rows == 4) {
-                    const auto retry = context.submit({2, OrderSubmitterId{1}}, large);
-                    valid = valid && retry && !retry.value().is_new;
-                } else if (rows != 5 && rows != 7) {
-                    const auto receipt = context.submit({rows, OrderSubmitterId{1}}, large);
-                    valid = valid && receipt && receipt.value().is_new && receipt.value().order_id;
-                }
-            });
-        return replayed && valid && rows == input.size() && fills == 1;
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            ++fills;
+                                                            const auto order = context.order(fill->order_id());
+                                                            valid = valid && rows == 2 && fill->order_id() == OrderId{2} &&
+                                                                    fill->price().scaled_units() == 100 && fill->quantity().scaled_units() == 1 &&
+                                                                    fill->executed_at() == open_time + 2ns && order &&
+                                                                    order->status() == OrderStatus::PartiallyFilled;
+                                                            return;
+                                                        }
+                                                        if (const auto *update = std::get_if<OrderUpdate>(&event.payload())) {
+                                                            ++run_end_reports;
+                                                            const auto order = update->order_id() ? context.order(*update->order_id()) : std::nullopt;
+                                                            valid = valid && update->status() == OrderStatus::Expired &&
+                                                                    update->closure_reason() == OrderClosureReason::RunEnded && order &&
+                                                                    order->status() == OrderStatus::Expired;
+                                                            return;
+                                                        }
+                                                        ++rows;
+                                                        if (rows == 4) {
+                                                            const auto retry = context.submit(
+                                                                    OrderSubmissionId{.sequence = 2,
+                                                                                      .submitter = OrderSubmitterId{1}},
+                                                                    large);
+                                                            valid = valid && retry && !must_have_value(retry).is_new;
+                                                        } else if (rows != 5 && rows != 7) {
+                                                            const auto receipt = context.submit(
+                                                                    OrderSubmissionId{.sequence = rows,
+                                                                                      .submitter = OrderSubmitterId{1}},
+                                                                    large);
+                                                            valid = valid && receipt && must_have_value(receipt).is_new && must_have_value(receipt).order_id;
+                                                        }
+                                                    });
+        return replayed && valid && rows == input.size() && fills == 1 && run_end_reports == 5;
     }
 
-    constexpr auto quantity = [](const std::uint64_t units) { return Quantity::from_scaled_units(units).value(); };
+    constexpr auto quantity = [](const std::uint64_t units) { return must_have_value(Quantity::from_scaled_units(units)); };
     constexpr MidpointSizeRules example_size{
-        BothMidpointSizes::AverageDown, OneMidpointSize::UseKnown, NoMidpointSizes::Wait};
+            BothMidpointSizes::AverageDown, OneMidpointSize::UseKnown, NoMidpointSizes::Wait};
     constexpr MidpointSizeRules rounded_up_size{
-        BothMidpointSizes::AverageUp, OneMidpointSize::Wait, NoMidpointSizes::AssumeFullRemainder};
+            BothMidpointSizes::AverageUp, OneMidpointSize::Wait, NoMidpointSizes::AssumeFullRemainder};
     constexpr MidpointSizeRules minimum_size{
-        BothMidpointSizes::Minimum, OneMidpointSize::Wait, NoMidpointSizes::Wait};
+            BothMidpointSizes::Minimum, OneMidpointSize::Wait, NoMidpointSizes::Wait};
     constexpr auto maximum_size = quantity(std::numeric_limits<std::uint64_t>::max());
     static_assert(example_size(quantity(40), quantity(20))->scaled_units() == 30);
     static_assert(example_size(quantity(40), std::nullopt)->scaled_units() == 40);
@@ -655,43 +750,46 @@ namespace {
 
     bool midpoint_rounds_to_the_instrument_grid() {
         struct Case {
-            std::int64_t bid, ask, tick;
-            MidpointPriceRounding rounding;
+            std::int64_t bid{};
+            std::int64_t ask{};
+            std::int64_t tick{};
+            MidpointPriceRounding rounding{};
             std::optional<std::int64_t> expected;
         };
         using Rounding = MidpointPriceRounding;
         constexpr auto min_price = std::numeric_limits<std::int64_t>::min();
         constexpr auto max_price = std::numeric_limits<std::int64_t>::max();
-        constexpr Case cases[]{
-            {10'000, 10'001, 1, Rounding::HalfUp, 10'001},
-            {10'000, 10'001, 1, Rounding::HalfEven, 10'000},
-            {10'005, 10'010, 5, Rounding::HalfEven, 10'010},
-            {10'000, 10'005, 5, Rounding::HalfUp, 10'005},
-            {-10'005, -10'000, 5, Rounding::HalfUp, -10'000},
-            {min_price, max_price, 1, Rounding::HalfEven, 0},
-            {max_price - 1, max_price, 1, Rounding::HalfUp, max_price},
-            {10'001, 10'005, 5, Rounding::HalfUp, std::nullopt},
-            {10'000, 10'005, 0, Rounding::HalfUp, std::nullopt},
+        constexpr std::array cases{
+                Case{.bid = 10'000, .ask = 10'001, .tick = 1, .rounding = Rounding::HalfUp, .expected = 10'001},
+                Case{.bid = 10'000, .ask = 10'001, .tick = 1, .rounding = Rounding::HalfEven, .expected = 10'000},
+                Case{.bid = 10'005, .ask = 10'010, .tick = 5, .rounding = Rounding::HalfEven, .expected = 10'010},
+                Case{.bid = 10'000, .ask = 10'005, .tick = 5, .rounding = Rounding::HalfUp, .expected = 10'005},
+                Case{.bid = -10'005, .ask = -10'000, .tick = 5, .rounding = Rounding::HalfUp, .expected = -10'000},
+                Case{.bid = min_price, .ask = max_price, .tick = 1, .rounding = Rounding::HalfEven, .expected = 0},
+                Case{.bid = max_price - 1, .ask = max_price, .tick = 1, .rounding = Rounding::HalfUp, .expected = max_price},
+                Case{.bid = 10'001, .ask = 10'005, .tick = 5, .rounding = Rounding::HalfUp, .expected = std::nullopt},
+                Case{.bid = 10'000, .ask = 10'005, .tick = 0, .rounding = Rounding::HalfUp, .expected = std::nullopt},
         };
-        for (const auto& [bid, ask, tick, rounding, expected] : cases) {
+        for (const auto &[bid, ask, tick, rounding, expected] : cases) {
             const std::array input{close(open_time, 101), quote(open_time + 1ns, bid, ask, one, one)};
             NextQuoteMidpointPolicy policy{
-                [&](InstrumentId id) noexcept {
-                    return id == stock ? TickSize::from_increment(price(tick)) : std::nullopt;
-                }, rounding, example_size};
+                    [&](InstrumentId id) noexcept {
+                        return id == stock ? TickSize::from_increment(price(tick)) : std::nullopt;
+                    },
+                    rounding, example_size};
             std::optional<std::int64_t> actual;
             std::size_t fills = 0;
             bool submitted = false;
             const auto replayed = replay_with_execution(input, policy,
-                [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                    if (std::holds_alternative<BarEvent>(event.payload())) {
-                        submitted = context.submit(close_signal, buy).has_value();
-                    } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                        actual = fill->price().scaled_units();
-                        ++fills;
-                    }
-                });
-            if (!replayed || !submitted || actual != expected || fills != expected.has_value()) {
+                                                        [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                            if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                                submitted = context.submit(close_signal, buy).has_value();
+                                                            } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                                actual = fill->price().scaled_units();
+                                                                ++fills;
+                                                            }
+                                                        });
+            if (!replayed || !submitted || actual != expected || fills != (expected.has_value() ? 1U : 0U)) {
                 return false;
             }
         }
@@ -701,31 +799,32 @@ namespace {
     bool midpoint_shares_its_budget_and_replenishes_on_the_next_quote() {
         constexpr auto first_quote_at = open_time + 2ns;
         constexpr auto second_quote_at = open_time + 3ns;
-        constexpr auto large_buy = OrderRequest::market(stock, OrderSide::Buy, quantity(35)).value();
-        constexpr auto sell = OrderRequest::market(stock, OrderSide::Sell, quantity(2)).value();
-        constexpr auto below_midpoint = OrderRequest::limit(stock, OrderSide::Buy, one, price(10'000)).value();
+        constexpr auto large_buy = must_have_value(
+                OrderRequest::market(stock, OrderSide::Buy, quantity(35)));
+        constexpr auto sell = must_have_value(OrderRequest::market(stock, OrderSide::Sell, quantity(2)));
+        constexpr auto below_midpoint = must_have_value(OrderRequest::limit(stock, OrderSide::Buy, one, price(10'000)));
         constexpr OrderSubmissionId limit_signal{.sequence = 3, .submitter = OrderSubmitterId{1}};
         constexpr std::array input{
-            close(open_time, 101),
-            quote(open_time + 1ns, 10'003, 10'001, quantity(40), quantity(20)), // Crossed.
-            quote(first_quote_at, 10'000, 10'001, quantity(40), quantity(20)),
-            quote(second_quote_at, 10'000, 10'001, quantity(40)),
+                close(open_time, 101),
+                quote(open_time + 1ns, 10'003, 10'001, quantity(40), quantity(20)), // Crossed.
+                quote(first_quote_at, 10'000, 10'001, quantity(40), quantity(20)),
+                quote(second_quote_at, 10'000, 10'001, quantity(40)),
         };
         NextQuoteMidpointPolicy policy{
-            [](InstrumentId) noexcept { return TickSize::from_increment(price(1)); },
-            MidpointPriceRounding::HalfUp, example_size};
+                [](InstrumentId) noexcept { return TickSize::from_increment(price(1)); },
+                MidpointPriceRounding::HalfUp, example_size};
         std::vector<Fill> fills;
         bool valid = true;
         const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<BarEvent>(event.payload())) {
-                    valid = context.submit(limit_signal, below_midpoint) &&
-                            context.submit(close_signal, large_buy) && context.submit(open_signal, sell);
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    fills.push_back(*fill);
-                    valid = valid && fill->price().scaled_units() == 10'001;
-                }
-            });
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                            valid = context.submit(limit_signal, below_midpoint) &&
+                                                                    context.submit(close_signal, large_buy) && context.submit(open_signal, sell);
+                                                        } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            fills.push_back(*fill);
+                                                            valid = valid && fill->price().scaled_units() == 10'001;
+                                                        }
+                                                    });
         return replayed && valid && fills.size() == 3 &&
                fills[0].order_id() == OrderId{2} && fills[0].quantity().scaled_units() == 30 &&
                fills[0].executed_at() == first_quote_at &&
@@ -743,52 +842,57 @@ namespace {
             attempt_nested();
             return TickSize::from_increment(price(1));
         };
-        auto size = [&](const auto&, const auto&) noexcept -> std::optional<Quantity> {
+        auto size = [&](const auto &, const auto &) noexcept -> std::optional<Quantity> {
             attempt_nested();
             return quantity(2);
         };
-        NextQuoteMidpointPolicy<decltype(lookup)&, decltype(size)&> policy{
-            lookup, MidpointPriceRounding::HalfUp, size};
+        NextQuoteMidpointPolicy<decltype(lookup) &, decltype(size) &> policy{
+                lookup, MidpointPriceRounding::HalfUp, size};
         std::size_t rejected = 0;
         std::size_t nested_deliveries = 0;
         attempt_nested = [&] {
             const auto nested = replay_with_execution(nested_input, policy,
-                [&](const ReplayEvent&, const ExecutionReplayContext&) { ++nested_deliveries; });
-            const auto* error = nested ? nullptr : std::get_if<ExecutionReplayFailure>(&nested.error());
-            rejected += error && *error == ExecutionReplayFailure::PolicyInUse;
+                                                      [&](const ReplayEvent &, const ExecutionReplayContext &) { ++nested_deliveries; });
+            const auto *error = nested ? nullptr : std::get_if<ExecutionReplayFailure>(&nested.error());
+            rejected += error != nullptr && *error == ExecutionReplayFailure::PolicyInUse;
         };
 
         struct Stop {};
+        bool interrupted_run_threw = false;
         try {
             static_cast<void>(replay_with_execution(input, policy,
-                [](const ReplayEvent&, const ExecutionReplayContext&) { throw Stop{}; }));
+                                                    [](const ReplayEvent &, const ExecutionReplayContext &) { throw Stop{}; }));
             return false;
-        } catch (const Stop&) {
+        } catch (const Stop &) {
             // The same instance must still accept a later run.
+            interrupted_run_threw = true;
         }
         std::size_t fills = 0;
         bool valid = true;
         const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<BarEvent>(event.payload())) {
-                    valid = context.submit(close_signal, buy) && context.submit(open_signal, buy);
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    ++fills;
-                    valid = valid && fill->order_id() == OrderId{fills} &&
-                            fill->quantity().scaled_units() == 1 && fill->price().scaled_units() == 101;
-                }
-            });
-        return replayed && valid && fills == 2 && rejected == 2 && nested_deliveries == 0;
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                            valid = context.submit(close_signal, buy) && context.submit(open_signal, buy);
+                                                        } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            ++fills;
+                                                            valid = valid && fill->order_id() == OrderId{fills} &&
+                                                                    fill->quantity().scaled_units() == 1 && fill->price().scaled_units() == 101;
+                                                        }
+                                                    });
+        return interrupted_run_threw && replayed && valid && fills == 2 && rejected == 2 &&
+               nested_deliveries == 0;
     }
 
     constexpr ReplayEvent trade_print(const MarketTimestamp timestamp, const MarketTimestamp available_at,
-                                      const int units, const std::optional<Quantity> size,
+                                      const std::int64_t units, const std::optional<Quantity> size,
                                       const InstrumentId instrument = stock) {
-        return ReplayEvent::from_payload(TradePrintEvent{
-            .trade = Trade{.price = price(units), .size = size},
-            .timestamp = timestamp,
-            .instrument_id = instrument,
-        }, available_at).value();
+        return must_have_value(ReplayEvent::from_payload(
+                TradePrintEvent{
+                        .trade = Trade{.price = price(units), .size = size},
+                        .timestamp = timestamp,
+                        .instrument_id = instrument,
+                },
+                available_at));
     }
 
     bool trade_print_limit_rules_apply_to_both_sides() {
@@ -799,28 +903,29 @@ namespace {
             const int better = side == OrderSide::Buy ? limit - 1 : limit + 1;
             const int worse = side == OrderSide::Buy ? limit + 1 : limit - 1;
             const std::array input{
-                close(open_time, 101),
-                trade_print(open_time + 1ns, open_time + 1ns, worse, one),
-                trade_print(touch_at, touch_at, limit, one),
-                trade_print(through_at, through_at, better, one),
+                    close(open_time, 101),
+                    trade_print(open_time + 1ns, open_time + 1ns, worse, one),
+                    trade_print(touch_at, touch_at, limit, one),
+                    trade_print(through_at, through_at, better, one),
             };
-            const auto request = OrderRequest::limit(stock, side, one, price(limit)).value();
+            const auto request = must_have_value(OrderRequest::limit(stock, side, one, price(limit)));
             for (const auto rule : {TradePrintLimitRule::TouchOrBetter, TradePrintLimitRule::TradeThrough}) {
-                auto policy = NextTradePrintPolicy::create(rule, UnknownTradeSizeRule::WaitForKnownSize).value();
+                auto policy = must_have_value(NextTradePrintPolicy::create(
+                        rule, UnknownTradeSizeRule::WaitForKnownSize));
                 const bool touches = rule == TradePrintLimitRule::TouchOrBetter;
                 bool valid = true;
                 std::size_t fills = 0;
                 const auto replayed = replay_with_execution(input, policy,
-                    [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                        if (std::holds_alternative<BarEvent>(event.payload())) {
-                            valid = context.submit(close_signal, request).has_value();
-                        } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                            ++fills;
-                            valid = valid && fill->side() == side &&
-                                fill->price().scaled_units() == (touches ? limit : better) &&
-                                fill->executed_at() == (touches ? touch_at : through_at);
-                        }
-                    });
+                                                            [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                                if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                                    valid = context.submit(close_signal, request).has_value();
+                                                                } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                                    ++fills;
+                                                                    valid = valid && fill->side() == side &&
+                                                                            fill->price().scaled_units() == (touches ? limit : better) &&
+                                                                            fill->executed_at() == (touches ? touch_at : through_at);
+                                                                }
+                                                            });
                 if (!replayed || !valid || fills != 1) {
                     return false;
                 }
@@ -829,49 +934,504 @@ namespace {
         return true;
     }
 
+    /// @brief Verifies a trigger print cannot fill its stop-limit order and later fills obey its limit.
+    bool stop_orders_activate_causally_before_execution() {
+        constexpr auto first = open_time + 1ns;
+        constexpr auto trigger_at = open_time + 2ns;
+        constexpr auto missed_at = open_time + 3ns;
+        constexpr auto fill_at = open_time + 4ns;
+        constexpr std::array input{
+                close(open_time, 100),
+                trade_print(first, first, 100, one),
+                trade_print(trigger_at, trigger_at, 102, one),
+                trade_print(missed_at, missed_at, 103, one),
+                trade_print(fill_at, fill_at, 101, one),
+        };
+        auto policy = must_have_value(NextTradePrintPolicy::create(
+                TradePrintLimitRule::TouchOrBetter,
+                UnknownTradeSizeRule::WaitForKnownSize));
+        const auto limit = must_have_value(OrderRequest::stop_limit(
+                stock, OrderSide::Buy, one, price(102), price(101),
+                StopTriggerSource::TradePrice));
+        std::optional<OrderId> accepted;
+        std::size_t trigger_observations = 0;
+        std::size_t trigger_reports = 0;
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(input, policy, [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    const auto receipt = context.submit(close_signal, limit);
+                    accepted = receipt ? must_have_value(receipt).order_id : std::nullopt;
+                    valid = valid && receipt && accepted.has_value();
+                } else if (const auto* print = std::get_if<TradePrintEvent>(&event.payload())) {
+                    const auto order = accepted ? context.order(*accepted) : std::nullopt;
+                    if (print->timestamp == trigger_at) {
+                        ++trigger_observations;
+                        const auto evidence = order ? order->trigger_evidence() : std::nullopt;
+                        valid = valid && order && order->status() == OrderStatus::Triggered &&
+                                evidence && evidence->source == StopTriggerSource::TradePrice &&
+                                evidence->observed_price == price(102) && evidence->triggered_at == trigger_at &&
+                                trigger_reports == 1;
+                    }
+                    if (print->timestamp == missed_at) {
+                        valid = valid && order && order->is_triggered() &&
+                                order->status() == OrderStatus::Triggered;
+                    }
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    ++fills;
+                    valid = valid && accepted && fill->order_id() == *accepted &&
+                            fill->price() == price(101) && fill->executed_at() == fill_at &&
+                            fill->quantity() == one;
+                } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
+                    ++trigger_reports;
+                    valid = valid && accepted && update->order_id() == accepted &&
+                            update->status() == OrderStatus::Triggered && update->is_triggered() &&
+                            update->effective_at() == trigger_at;
+                } }, 0, {}, stop_capabilities);
+        return replayed && valid && accepted && trigger_observations == 1 && trigger_reports == 1 && fills == 1;
+    }
+
+    /// @brief Verifies sell high-water and buy low-water trails trigger only on later observations.
+    bool trailing_stops_follow_favorable_extremes_without_lookahead() {
+        const auto verify = [](const OrderSide side, const std::array<std::int64_t, 5> observed,
+                               const std::int64_t trigger_level) {
+            const auto seed_at = open_time + 1ns;
+            const auto extreme_at = open_time + 2ns;
+            const auto near_at = open_time + 3ns;
+            const auto trigger_at = open_time + 4ns;
+            const auto fill_at = open_time + 5ns;
+            const std::array input{
+                    close(open_time, static_cast<int>(observed[0])),
+                    trade_print(seed_at, seed_at, observed[0], one),
+                    trade_print(extreme_at, extreme_at, observed[1], one),
+                    trade_print(near_at, near_at, observed[2], one),
+                    trade_print(trigger_at, trigger_at, observed[3], one),
+                    trade_print(fill_at, fill_at, observed[4], one),
+            };
+            const auto offset = must_have_value(TrailingStopOffset::absolute(price(5)));
+            const auto request = must_have_value(OrderRequest::trailing_stop_market(
+                    stock, side, one, StopTriggerSource::TradePrice, offset));
+            auto policy = must_have_value(NextTradePrintPolicy::create(
+                    TradePrintLimitRule::TouchOrBetter,
+                    UnknownTradeSizeRule::WaitForKnownSize));
+            std::optional<OrderId> accepted;
+            std::size_t trigger_reports = 0;
+            std::size_t fills = 0;
+            bool valid = true;
+            const auto replayed = replay_with_execution(input, policy, [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (std::holds_alternative<BarEvent>(event.payload())) {
+                        const auto receipt = context.submit(close_signal, request);
+                        accepted = receipt ? must_have_value(receipt).order_id : std::nullopt;
+                        valid = valid && receipt && accepted.has_value();
+                    } else if (const auto* print = std::get_if<TradePrintEvent>(&event.payload())) {
+                        const auto order = accepted ? context.order(*accepted) : std::nullopt;
+                        if (print->timestamp == seed_at || print->timestamp == extreme_at ||
+                            print->timestamp == near_at) {
+                            valid = valid && order && order->status() == OrderStatus::Working &&
+                                    !order->trigger_evidence();
+                            const auto expected_reference = print->timestamp == seed_at
+                                ? observed[0] : observed[1];
+                            valid = valid && order && order->trailing_reference_price() == price(expected_reference);
+                        } else if (print->timestamp == trigger_at) {
+                            const auto evidence = order ? order->trigger_evidence() : std::nullopt;
+                            valid = valid && order && order->status() == OrderStatus::Triggered && evidence &&
+                                    evidence->triggered_at == trigger_at &&
+                                    evidence->observed_price == price(observed[3]) &&
+                                    evidence->trigger_level == price(trigger_level) && trigger_reports == 1;
+                        }
+                    } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
+                        ++trigger_reports;
+                        valid = valid && update->status() == OrderStatus::Triggered &&
+                                update->effective_at() == trigger_at;
+                    } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                        ++fills;
+                        valid = valid && accepted && fill->order_id() == *accepted &&
+                                fill->executed_at() == fill_at && fill->price() == price(observed[4]);
+                    } }, 0, {}, stop_capabilities);
+            return replayed && valid && accepted && trigger_reports == 1 && fills == 1;
+        };
+
+        return verify(OrderSide::Sell, {100, 110, 106, 105, 104}, 105) &&
+               verify(OrderSide::Buy, {100, 90, 94, 95, 96}, 95);
+    }
+
+    /// @brief Resolves DAY against the supplied instrument session and rejects unresolved or invalid TIFs.
+    bool order_validity_requires_a_resolved_live_expiry() {
+        struct SessionCalendar {
+            MarketTimestamp opens_at;
+            MarketTimestamp closes_at;
+
+            [[nodiscard]] std::optional<TradingSessionWindow> session_at(
+                    [[maybe_unused]] const InstrumentId instrument,
+                    [[maybe_unused]] const MarketTimestamp at) const {
+                return TradingSessionWindow{
+                        .opens_at = opens_at,
+                        .closes_at = closes_at,
+                        .session_key = 7,
+                };
+            }
+        };
+        constexpr std::array input{close(open_time, 100)};
+        auto policy = must_have_value(NextTradePrintPolicy::create(
+                TradePrintLimitRule::TouchOrBetter,
+                UnknownTradeSizeRule::WaitForKnownSize));
+        const auto day_order = must_have_value(OrderRequest::market(stock, OrderSide::Buy, one, OrderValidity::day()));
+        const auto gtd_order = must_have_value(OrderRequest::market(
+                stock, OrderSide::Buy, one,
+                OrderValidity::good_till_date(open_time)));
+        const auto unresolved_order = must_have_value(OrderRequest::market(
+                stock, OrderSide::Buy, one, OrderValidity::unresolved()));
+
+        std::optional<OrderId> accepted;
+        const SessionCalendar active{.opens_at = open_time - 1min, .closes_at = close_time};
+        bool active_valid = true;
+        const auto active_replay = replay_with_execution(input, policy, [&](const ReplayEvent &, const ExecutionReplayContext &context) {
+                const auto receipt = context.submit(close_signal, day_order);
+                accepted = receipt ? must_have_value(receipt).order_id : std::nullopt;
+                const auto order = accepted ? context.order(*accepted) : std::nullopt;
+                active_valid = receipt && accepted && order && order->request().expires_at() == close_time; }, 0, {}, {}, OrderSessionCalendar::borrow(active));
+
+        auto absent_calendar_policy = must_have_value(NextTradePrintPolicy::create(
+                TradePrintLimitRule::TouchOrBetter,
+                UnknownTradeSizeRule::WaitForKnownSize));
+        std::optional<OrderSubmissionError> missing_calendar;
+        const auto no_calendar = replay_with_execution(input, absent_calendar_policy,
+                                                       [&](const ReplayEvent &, const ExecutionReplayContext &context) {
+                                                           const auto receipt = context.submit(close_signal, day_order);
+                                                           if (!receipt) {
+                                                               missing_calendar = receipt.error();
+                                                           }
+                                                       });
+
+        auto invalid_policy = must_have_value(NextTradePrintPolicy::create(
+                TradePrintLimitRule::TouchOrBetter,
+                UnknownTradeSizeRule::WaitForKnownSize));
+        std::optional<OrderSubmissionError> invalid_expiry;
+        std::optional<OrderSubmissionError> unresolved;
+        const auto invalid_replay = replay_with_execution(input, invalid_policy,
+                                                          [&](const ReplayEvent &, const ExecutionReplayContext &context) {
+                                                              const auto gtd = context.submit(close_signal, gtd_order);
+                                                              const auto unspecified = context.submit(open_signal, unresolved_order);
+                                                              if (!gtd) {
+                                                                  invalid_expiry = gtd.error();
+                                                              }
+                                                              if (!unspecified) {
+                                                                  unresolved = unspecified.error();
+                                                              }
+                                                          });
+        return active_replay && active_valid && no_calendar &&
+               missing_calendar == OrderSubmissionError::MissingSessionCalendar && invalid_replay &&
+               invalid_expiry == OrderSubmissionError::InvalidExpiry &&
+               unresolved == OrderSubmissionError::UnresolvedTimeInForce;
+    }
+
+    /// @brief Verifies quote-side and completed-bar trigger sources use delivered observations.
+    bool stop_trigger_sources_are_explicit_and_causal() {
+        constexpr auto observed_at = open_time + 1ns;
+        constexpr auto fill_at = open_time + 2ns;
+        const std::array quote_input{
+                close(open_time, 100),
+                quote(observed_at, 101, 102),
+                trade_print(fill_at, fill_at, 100, one),
+        };
+        const std::array bar_input{
+                close(open_time, 100),
+                ranged_bar(observed_at, 103),
+                trade_print(fill_at, fill_at, 100, one),
+        };
+        const auto verify = [&](const auto &input, const StopTriggerSource source,
+                                const Price expected_trigger, const bool trigger_on_quote) {
+            auto policy = must_have_value(NextTradePrintPolicy::create(
+                    TradePrintLimitRule::TouchOrBetter,
+                    UnknownTradeSizeRule::WaitForKnownSize));
+            const auto request = must_have_value(OrderRequest::stop_market(
+                    stock, OrderSide::Buy, one, price(102), source));
+            std::optional<OrderId> order_id;
+            bool saw_trigger = false;
+            std::size_t fills = 0;
+            bool valid = true;
+            const auto replayed = replay_with_execution(input, policy, [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (std::holds_alternative<BarEvent>(event.payload()) && !order_id) {
+                        const auto receipt = context.submit(close_signal, request);
+                        order_id = receipt ? must_have_value(receipt).order_id : std::nullopt;
+                        valid = valid && receipt && order_id.has_value();
+                        return;
+                    }
+                    const auto trigger_event = trigger_on_quote
+                        ? std::holds_alternative<QuoteEvent>(event.payload())
+                        : (std::holds_alternative<BarEvent>(event.payload()) &&
+                           std::get<BarEvent>(event.payload()).available_at() == observed_at);
+                    if (trigger_event) {
+                        const auto order = order_id ? context.order(*order_id) : std::nullopt;
+                        const auto evidence = order ? order->trigger_evidence() : std::nullopt;
+                        saw_trigger = true;
+                        valid = valid && order && order->status() == OrderStatus::Triggered && evidence &&
+                                evidence->source == source && evidence->observed_price == expected_trigger &&
+                                evidence->triggered_at == observed_at;
+                    } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                        ++fills;
+                        valid = valid && order_id && fill->order_id() == *order_id &&
+                                fill->executed_at() == fill_at && fill->price() == price(100);
+                    } }, 0, {}, stop_capabilities);
+            return replayed && valid && order_id && saw_trigger && fills == 1;
+        };
+
+        return verify(quote_input, StopTriggerSource::ExecutableQuote, price(102), true) &&
+               verify(bar_input, StopTriggerSource::CompletedBarRange, price(103), false);
+    }
+
+    /// @brief Verifies a bar-triggered stop-market waits for and then fills at the next bar open.
+    bool triggered_stop_market_can_use_next_bar_open() {
+        constexpr std::array input{
+                close(open_time, 100),
+                ranged_bar(close_time, 103),
+                opening_at(close_time, price(105)),
+        };
+        constexpr auto request = must_have_value(OrderRequest::stop_market(
+                stock, OrderSide::Buy, one, price(102),
+                StopTriggerSource::CompletedBarRange));
+        std::optional<OrderId> accepted;
+        bool saw_trigger = false;
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(input, next_bar_open_fill, [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                if (const auto* bar = std::get_if<BarEvent>(&event.payload())) {
+                    if (!accepted) {
+                        const auto receipt = context.submit(close_signal, request);
+                        accepted = receipt ? must_have_value(receipt).order_id : std::nullopt;
+                        valid = valid && receipt && accepted.has_value();
+                    } else if (bar->available_at() == close_time) {
+                        const auto order = context.order(*accepted);
+                        saw_trigger = order && order->status() == OrderStatus::Triggered;
+                        valid = valid && saw_trigger;
+                    }
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    ++fills;
+                    valid = valid && accepted && fill->order_id() == *accepted &&
+                            fill->price() == price(105) && fill->executed_at() == close_time;
+                } }, 0, {}, stop_capabilities);
+        return replayed && valid && accepted && saw_trigger && fills == 1;
+    }
+
+    struct ArrivalOnlyPolicy {
+        static std::optional<Fill> on_order_arrival(
+                [[maybe_unused]] const QuoteEvent &quote,
+                [[maybe_unused]] const WorkingOrder &order,
+                [[maybe_unused]] const MarketTimestamp now,
+                [[maybe_unused]] const ExecutionId execution) noexcept {
+            return std::nullopt;
+        }
+    };
+
+    /**
+     * @brief Rejects stop requests before assigning IDs when an arrival-only profile cannot trigger them.
+     *
+     * The subsequent supported market order receives ID 1, proving that the
+     * rejected request did not reserve or publish an order identity.
+     */
+    bool arrival_only_profiles_reject_unimplemented_stop_orders() {
+        constexpr std::array input{close(open_time, 100)};
+        constexpr auto stop = must_have_value(OrderRequest::stop_market(
+                stock, OrderSide::Buy, one, price(102),
+                StopTriggerSource::TradePrice));
+        std::optional<OrderSubmissionError> rejection;
+        std::optional<OrderId> supported_id;
+        const auto replayed = replay_with_execution(input, ArrivalOnlyPolicy{}, [&](const ReplayEvent &, const ExecutionReplayContext &context) {
+                const auto unsupported = context.submit(close_signal, stop);
+                if (!unsupported) {
+                    rejection = unsupported.error();
+                }
+                const auto supported = context.submit(open_signal, buy);
+                if (supported) {
+                    supported_id = must_have_value(supported).order_id;
+                } }, 0, {}, stop_capabilities);
+        return replayed && rejection == OrderSubmissionError::UnsupportedOrderType &&
+               supported_id == OrderId{1};
+    }
+
+    /**
+     * @brief Rejects a stop whose declared source lacks its selected input capability.
+     *
+     * A supported market order then receives ID 1, verifying that the failed
+     * preflight neither accepts the stop nor consumes an order identity.
+     */
+    bool missing_stop_trigger_capability_rejects_before_id_assignment() {
+        constexpr std::array input{close(open_time, 100)};
+        constexpr auto stop = must_have_value(OrderRequest::stop_market(
+                stock, OrderSide::Buy, one, price(102),
+                StopTriggerSource::TradePrice));
+        std::optional<OrderSubmissionError> rejection;
+        std::optional<OrderSubmissionError> retry_rejection;
+        std::optional<OrderSubmissionError> conflicting_retry;
+        std::optional<OrderId> market_id;
+        const auto replayed = replay_with_execution(input, next_bar_open_fill,
+                                                    [&](const ReplayEvent &, const ExecutionReplayContext &context) {
+                                                        const auto unsupported = context.submit(close_signal, stop);
+                                                        if (!unsupported) {
+                                                            rejection = unsupported.error();
+                                                        }
+                                                        const auto retried = context.submit(close_signal, stop);
+                                                        if (!retried) {
+                                                            retry_rejection = retried.error();
+                                                        }
+                                                        const auto conflicting = context.submit(close_signal, buy);
+                                                        if (!conflicting) {
+                                                            conflicting_retry = conflicting.error();
+                                                        }
+                                                        const auto accepted = context.submit(open_signal, buy);
+                                                        if (accepted) {
+                                                            market_id = must_have_value(accepted).order_id;
+                                                        }
+                                                    });
+        return replayed && rejection == OrderSubmissionError::MissingTriggerCapability &&
+               retry_rejection == OrderSubmissionError::MissingTriggerCapability &&
+               conflicting_retry == OrderSubmissionError::ConflictingRequest &&
+               market_id == OrderId{1};
+    }
+
+    struct TwoPrintConfirmationPolicy {
+        struct Proposal {
+            std::uint8_t next_count{};
+            StopTriggerDecision next_decision{};
+
+            [[nodiscard]] StopTriggerDecision decision() const noexcept { return next_decision; }
+        };
+
+        [[nodiscard]] static ReplayDataCapability required_capabilities(
+                [[maybe_unused]] const OrderRequest &request) noexcept {
+            return ReplayDataCapability::TradePrints;
+        }
+
+        [[nodiscard]] Result<Proposal, StopTriggerPolicyFailure> prepare(
+                const WorkingOrder &order, const ReplayEvent &event,
+                [[maybe_unused]] const ReplayDispatchMetadata &dispatch_metadata) const noexcept {
+            const auto *print = std::get_if<TradePrintEvent>(&event.payload());
+            if (print == nullptr || print->instrument_id != order.request().instrument_id()) {
+                return Result<Proposal, StopTriggerPolicyFailure>::success({consecutive_, {}});
+            }
+            const auto threshold = must_have_value(order.request().stop_price()).scaled_units();
+            const auto value = print->trade.price.scaled_units();
+            const bool crossed = order.request().side() == OrderSide::Buy
+                                         ? value >= threshold
+                                         : value <= threshold;
+            const auto next = static_cast<std::uint8_t>(crossed ? consecutive_ + 1U : 0U);
+            const auto decision = next >= 2
+                                          ? StopTriggerDecision::triggered_by(
+                                                    print->trade.price,
+                                                    must_have_value(
+                                                            order.request().stop_price()))
+                                          : StopTriggerDecision::no_trigger();
+            return Result<Proposal, StopTriggerPolicyFailure>::success({next, decision});
+        }
+
+        void commit(const Proposal &proposal) noexcept { consecutive_ = proposal.next_count; }
+        void forget_order([[maybe_unused]] const OrderId order_id) noexcept {
+            consecutive_ = 0;
+            forgotten_ = true;
+        }
+
+        [[nodiscard]] bool forgot_triggered_order() const noexcept { return forgotten_; }
+
+    private:
+        std::uint8_t consecutive_{};
+        bool forgotten_{};
+    };
+
+    /** @brief Confirms a custom two-print trigger and fills only on a later print. */
+    bool custom_trigger_policy_stages_state_and_fills_later() {
+        constexpr auto first = open_time + 1ns;
+        constexpr auto trigger_at = open_time + 2ns;
+        constexpr auto fill_at = open_time + 3ns;
+        constexpr std::array input{
+                close(open_time, 100),
+                trade_print(first, first, 102, one),
+                trade_print(trigger_at, trigger_at, 102, one),
+                trade_print(fill_at, fill_at, 103, one),
+        };
+        constexpr auto stop = must_have_value(OrderRequest::stop_market(
+                stock, OrderSide::Buy, one, price(102), StopTriggerSource::Custom));
+        auto execution = must_have_value(NextTradePrintPolicy::create(
+                TradePrintLimitRule::TouchOrBetter,
+                UnknownTradeSizeRule::WaitForKnownSize));
+        TwoPrintConfirmationPolicy trigger;
+        auto policies = with_stop_trigger_policy(execution, trigger);
+        std::optional<OrderId> order_id;
+        std::size_t trigger_reports = 0;
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(input, policies, [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                if (std::holds_alternative<BarEvent>(event.payload())) {
+                    const auto receipt = context.submit(close_signal, stop);
+                    order_id = receipt ? must_have_value(receipt).order_id : std::nullopt;
+                    valid = valid && receipt && order_id.has_value();
+                } else if (const auto* print = std::get_if<TradePrintEvent>(&event.payload())) {
+                    const auto order = order_id ? context.order(*order_id) : std::nullopt;
+                    if (print->timestamp == first) {
+                        valid = valid && order && order->status() == OrderStatus::Working && trigger_reports == 0;
+                    } else if (print->timestamp == trigger_at) {
+                        const auto evidence = order ? order->trigger_evidence() : std::nullopt;
+                        valid = valid && order && order->status() == OrderStatus::Triggered && evidence &&
+                                evidence->source == StopTriggerSource::Custom &&
+                                evidence->triggered_at == trigger_at && trigger_reports == 1;
+                    }
+                } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
+                    ++trigger_reports;
+                    valid = valid && update->status() == OrderStatus::Triggered &&
+                            update->effective_at() == trigger_at;
+                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
+                    ++fills;
+                    valid = valid && order_id && fill->order_id() == *order_id &&
+                            fill->executed_at() == fill_at && fill->price() == price(103);
+                } }, 0, {}, stop_capabilities);
+        return replayed && valid && order_id && trigger.forgot_triggered_order() &&
+               trigger_reports == 1 && fills == 1;
+    }
+
     bool trade_print_shares_size_and_preserves_causality() {
         constexpr auto source_at = open_time + 1ns;
         constexpr auto signal_at = open_time + 2ns;
         constexpr auto report_at = open_time + 3ns;
         constexpr auto next_at = open_time + 4ns;
         constexpr auto last_report_at = open_time + 5ns;
-        constexpr auto large_buy = OrderRequest::market(stock, OrderSide::Buy, quantity(35)).value();
-        constexpr auto sell = OrderRequest::market(stock, OrderSide::Sell, quantity(10)).value();
+        constexpr auto large_buy = must_have_value(
+                OrderRequest::market(stock, OrderSide::Buy, quantity(35)));
+        constexpr auto sell = must_have_value(OrderRequest::market(stock, OrderSide::Sell, quantity(10)));
         constexpr OrderSubmissionId late_signal{.sequence = 3, .submitter = OrderSubmitterId{1}};
         constexpr OrderSubmissionId reaction_signal{.sequence = 4, .submitter = OrderSubmitterId{1}};
         constexpr std::array input{
-            close(open_time, 101),
-            trade_print(source_at, source_at, 10'003, quantity(20), other_stock),
-            close(signal_at, 101),
-            quote(signal_at, 10'003, 10'004),
-            trade_print(source_at, report_at, 10'004, quantity(20)),
-            trade_print(next_at, next_at, 10'006, quantity(17)),
-            trade_print(source_at, last_report_at, 10'004, quantity(10)),
+                close(open_time, 101),
+                trade_print(source_at, source_at, 10'003, quantity(20), other_stock),
+                close(signal_at, 101),
+                quote(signal_at, 10'003, 10'004),
+                trade_print(source_at, report_at, 10'004, quantity(20)),
+                trade_print(next_at, next_at, 10'006, quantity(17)),
+                trade_print(source_at, last_report_at, 10'004, quantity(10)),
         };
-        auto policy = NextTradePrintPolicy::create(
-            TradePrintLimitRule::TradeThrough, UnknownTradeSizeRule::WaitForKnownSize).value();
+        auto policy = must_have_value(NextTradePrintPolicy::create(
+                TradePrintLimitRule::TradeThrough,
+                UnknownTradeSizeRule::WaitForKnownSize));
         std::vector<Fill> fills;
         bool valid = true;
         const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<BarEvent>(event.payload())) {
-                    if (context.now() == open_time) {
-                        valid = context.submit(close_signal, large_buy) && context.submit(open_signal, sell);
-                    } else {
-                        valid = valid && context.submit(late_signal, buy).has_value();
-                    }
-                } else if (std::holds_alternative<TradePrintEvent>(event.payload())) {
-                    if (context.now() == report_at) {
-                        const auto first = context.order(OrderId{1});
-                        const auto later = context.order(OrderId{3});
-                        valid = valid && first && first->open_quantity().scaled_units() == 15 &&
-                                later && later->status() == OrderStatus::Working &&
-                                context.submit(reaction_signal, buy).has_value();
-                    }
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    fills.push_back(*fill);
-                }
-            });
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                            if (context.now() == open_time) {
+                                                                valid = context.submit(close_signal, large_buy) && context.submit(open_signal, sell);
+                                                            } else {
+                                                                valid = valid && context.submit(late_signal, buy).has_value();
+                                                            }
+                                                        } else if (std::holds_alternative<TradePrintEvent>(event.payload())) {
+                                                            if (context.now() == report_at) {
+                                                                const auto first = context.order(OrderId{1});
+                                                                const auto later = context.order(OrderId{3});
+                                                                valid = valid && first && first->open_quantity().scaled_units() == 15 &&
+                                                                        later && later->status() == OrderStatus::Working &&
+                                                                        context.submit(reaction_signal, buy).has_value();
+                                                            }
+                                                        } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            fills.push_back(*fill);
+                                                        }
+                                                    });
         return replayed && valid && fills.size() == 4 &&
                fills[0].order_id() == OrderId{1} && fills[0].quantity().scaled_units() == 20 &&
                fills[0].executed_at() == report_at && fills[0].price().scaled_units() == 10'004 &&
@@ -885,41 +1445,42 @@ namespace {
 
     bool trade_print_preserves_source_order_for_equal_times() {
         constexpr std::array input{
-            trade_print(open_time, open_time, 10'004, one),
-            trade_print(open_time, open_time, 10'005, one),
+                trade_print(open_time, open_time, 10'004, one),
+                trade_print(open_time, open_time, 10'005, one),
         };
-        auto policy = NextTradePrintPolicy::create(
-            TradePrintLimitRule::TouchOrBetter, UnknownTradeSizeRule::WaitForKnownSize).value();
+        auto policy = must_have_value(NextTradePrintPolicy::create(
+                TradePrintLimitRule::TouchOrBetter,
+                UnknownTradeSizeRule::WaitForKnownSize));
         bool submitted = false;
         bool valid = true;
         std::size_t prints = 0;
         std::size_t fills = 0;
         const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<TradePrintEvent>(event.payload()) && ++prints == 1) {
-                    submitted = context.submit(close_signal, buy).has_value();
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    ++fills;
-                    valid = valid && prints == 1 && fill->price().scaled_units() == 10'005 &&
-                            fill->executed_at() == open_time;
-                }
-            });
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (std::holds_alternative<TradePrintEvent>(event.payload()) && ++prints == 1) {
+                                                            submitted = context.submit(close_signal, buy).has_value();
+                                                        } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            ++fills;
+                                                            valid = valid && prints == 1 && fill->price().scaled_units() == 10'005 &&
+                                                                    fill->executed_at() == open_time;
+                                                        }
+                                                    });
         return replayed && submitted && valid && prints == 2 && fills == 1;
     }
 
-    static_assert(ReplayExecutionPolicy<NextTradePrintPolicy&>);
-    static_assert(!ReplayExecutionPolicy<const NextTradePrintPolicy&>);
+    static_assert(ReplayExecutionPolicy<NextTradePrintPolicy &>);
+    static_assert(!ReplayExecutionPolicy<const NextTradePrintPolicy &>);
 
     struct CountedTradePrintPolicy : NextTradePrintPolicy {
         std::size_t proposals{};
         std::optional<NextTradePrintPolicy> copy;
 
-        std::optional<Fill> operator()(auto&&... inputs) noexcept {
+        std::optional<Fill> operator()(auto &&...inputs) noexcept {
             ++proposals;
             return NextTradePrintPolicy::operator()(std::forward<decltype(inputs)>(inputs)...);
         }
 
-        void on_fill_applied(const Fill& fill) noexcept {
+        void on_fill_applied(const Fill &fill) noexcept {
             if (!copy) {
                 copy.emplace(*this);
             }
@@ -931,26 +1492,36 @@ namespace {
         constexpr auto first = open_time + 1ns;
         constexpr auto second = open_time + 2ns;
         constexpr auto third = open_time + 3ns;
-        constexpr auto limited = OrderRequest::limit(stock, OrderSide::Buy, one, price(95)).value();
+        constexpr auto limited = must_have_value(OrderRequest::limit(stock, OrderSide::Buy, one, price(95)));
         constexpr std::array input{
-            close(open_time, 101), trade_print(first, first, 100, one),
-            trade_print(second, second, 95, quantity(2)), trade_print(third, third, 90, one),
+                close(open_time, 101),
+                trade_print(first, first, 100, one),
+                trade_print(second, second, 95, quantity(2)),
+                trade_print(third, third, 90, one),
         };
         CountedTradePrintPolicy policy{
-            NextTradePrintPolicy::create(TradePrintLimitRule::TouchOrBetter, UnknownTradeSizeRule::WaitForKnownSize)
-                .value(), 0, std::nullopt};
+                must_have_value(NextTradePrintPolicy::create(
+                        TradePrintLimitRule::TouchOrBetter,
+                        UnknownTradeSizeRule::WaitForKnownSize)),
+                0, std::nullopt};
         std::vector<OrderId> fills;
         bool valid = true;
         const auto replayed = replay_with_execution(input, policy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<BarEvent>(event.payload())) {
-                    for (std::uint64_t id = 1; id <= 4; ++id) {
-                        valid = valid && context.submit({id, OrderSubmitterId{1}}, id == 1 ? limited : buy).has_value();
-                    }
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    fills.push_back(fill->order_id());
-                }
-            });
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                            for (std::uint64_t id = 1; id <= 4; ++id) {
+                                                                valid = valid &&
+                                                                        context.submit(
+                                                                                       OrderSubmissionId{
+                                                                                               .sequence = id,
+                                                                                               .submitter = OrderSubmitterId{1}},
+                                                                                       id == 1 ? limited : buy)
+                                                                                .has_value();
+                                                            }
+                                                        } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                            fills.push_back(fill->order_id());
+                                                        }
+                                                    });
         if (!replayed || !valid || policy.proposals != 5 ||
             fills != std::vector{OrderId{2}, OrderId{1}, OrderId{3}, OrderId{4}} ||
             !policy.copy || policy.copy->can_match_more_orders()) {
@@ -958,14 +1529,14 @@ namespace {
         }
         fills.clear();
         const auto copied = replay_with_execution(input, *policy.copy,
-            [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                if (std::holds_alternative<BarEvent>(event.payload())) {
-                    valid = context.submit(close_signal, limited).has_value();
-                } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                    valid = valid && fill->executed_at() == second;
-                    fills.push_back(fill->order_id());
-                }
-            });
+                                                  [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                      if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                          valid = context.submit(close_signal, limited).has_value();
+                                                      } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                          valid = valid && fill->executed_at() == second;
+                                                          fills.push_back(fill->order_id());
+                                                      }
+                                                  });
         return copied && valid && fills == std::vector{OrderId{1}};
     }
 
@@ -974,25 +1545,26 @@ namespace {
         constexpr auto unknown_at = open_time + 2ns;
         constexpr auto known_at = open_time + 3ns;
         constexpr std::array input{
-            close(open_time, 101),
-            trade_print(zero_at, zero_at, 10'004, Quantity{}),
-            trade_print(unknown_at, unknown_at, 10'004, std::nullopt),
-            trade_print(known_at, known_at, 10'004, one),
+                close(open_time, 101),
+                trade_print(zero_at, zero_at, 10'004, Quantity{}),
+                trade_print(unknown_at, unknown_at, 10'004, std::nullopt),
+                trade_print(known_at, known_at, 10'004, one),
         };
         for (const auto rule : {UnknownTradeSizeRule::WaitForKnownSize, UnknownTradeSizeRule::AssumeFullRemainder}) {
-            auto policy = NextTradePrintPolicy::create(TradePrintLimitRule::TouchOrBetter, rule).value();
+            auto policy = must_have_value(NextTradePrintPolicy::create(
+                    TradePrintLimitRule::TouchOrBetter, rule));
             bool valid = true;
             std::size_t fills = 0;
             const auto expected = rule == UnknownTradeSizeRule::WaitForKnownSize ? known_at : unknown_at;
             const auto replayed = replay_with_execution(input, policy,
-                [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
-                    if (std::holds_alternative<BarEvent>(event.payload())) {
-                        valid = context.submit(close_signal, buy).has_value();
-                    } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
-                        ++fills;
-                        valid = valid && fill->executed_at() == expected;
-                    }
-                });
+                                                        [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                            if (std::holds_alternative<BarEvent>(event.payload())) {
+                                                                valid = context.submit(close_signal, buy).has_value();
+                                                            } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                                                                ++fills;
+                                                                valid = valid && fill->executed_at() == expected;
+                                                            }
+                                                        });
             if (!replayed || !valid || fills != 1) {
                 return false;
             }
@@ -1000,32 +1572,72 @@ namespace {
         return true;
     }
 
-}  // namespace
+} // namespace
 
-int main() {
-    if (!replays_same_feed_with(next_bar_open_fill, true) ||
-        !custom_policy_can_leave_orders_pending() ||
-        !rejects_a_colliding_historical_fill() ||
-        !rejects_a_fill_that_violates_the_limit() ||
-        !quote_events_reach_policy_with_invalid_quotes_preserved() ||
-        !strict_quote_quality_returns_diagnostic_without_waiting_orders() ||
-        !stale_quote_stops_with_a_distinct_diagnostic() ||
-        !stale_quote_policy_obeys_age_boundary_and_allow_action() ||
-        !explicit_allow_mode_passes_locked_quotes_to_execution_policy() ||
-        !unknown_size_rule_requires_an_explicit_assumption() ||
-        !stale_quote_does_not_trigger_execution() ||
-        !sell_orders_execute_at_the_bid() ||
-        !displayed_size_is_shared_and_partial_fills_reuse_the_order_id() ||
-        !standing_quote_matches_once_at_arrival() ||
-        !midpoint_rounds_to_the_instrument_grid() ||
-        !midpoint_shares_its_budget_and_replenishes_on_the_next_quote() ||
-        !midpoint_rejects_reentry_and_releases_the_policy() ||
-        !trade_print_limit_rules_apply_to_both_sides() ||
-        !trade_print_shares_size_and_preserves_causality() ||
-        !trade_print_preserves_source_order_for_equal_times() ||
-        !trade_print_stops_at_capacity_and_keeps_order_priority() ||
-        !trade_print_distinguishes_zero_from_unknown()) {
-        std::fputs("Execution replay broke policy selection, causality, or fill validation\n", stderr);
+int main() try {
+    if (!stop_orders_activate_causally_before_execution()) {
+        std::fputs("Stop-order trigger timing or stop-limit pricing failed\n", stderr);
         return 1;
     }
+    if (!trailing_stops_follow_favorable_extremes_without_lookahead()) {
+        std::fputs("Trailing-stop watermark, trigger timing, or later fill failed\n", stderr);
+        return 1;
+    }
+    if (!order_validity_requires_a_resolved_live_expiry()) {
+        std::fputs("Order time-in-force validation or DAY session resolution failed\n", stderr);
+        return 1;
+    }
+    if (!stop_trigger_sources_are_explicit_and_causal()) {
+        std::fputs("Stop trigger source selection or event timing failed\n", stderr);
+        return 1;
+    }
+    if (!triggered_stop_market_can_use_next_bar_open()) {
+        std::fputs("Triggered stop-market next-bar-open execution failed\n", stderr);
+        return 1;
+    }
+    if (!arrival_only_profiles_reject_unimplemented_stop_orders()) {
+        std::fputs("Arrival-only stop compatibility check failed\n", stderr);
+        return 1;
+    }
+    if (!missing_stop_trigger_capability_rejects_before_id_assignment()) {
+        std::fputs("Stop trigger capability preflight failed\n", stderr);
+        return 1;
+    }
+    if (!custom_trigger_policy_stages_state_and_fills_later()) {
+        std::fputs("Custom stop-trigger proposal or later execution failed\n", stderr);
+        return 1;
+    }
+    bool passed = true;
+    const auto check = [&passed](const char *name, const bool result) {
+        if (!result) {
+            std::println(stderr, "Execution replay case failed: {}", name);
+            passed = false;
+        }
+    };
+    check("next-bar-open replay", replays_same_feed_with(next_bar_open_fill, true));
+    check("custom pending order", custom_policy_can_leave_orders_pending());
+    check("historical execution ID collision", rejects_a_colliding_historical_fill());
+    check("limit-price validation", rejects_a_fill_that_violates_the_limit());
+    check("invalid quote visibility", quote_events_reach_policy_with_invalid_quotes_preserved());
+    check("strict quote-quality diagnostic", strict_quote_quality_returns_diagnostic_without_waiting_orders());
+    check("stale quote diagnostic", stale_quote_stops_with_a_distinct_diagnostic());
+    check("quote-age boundary", stale_quote_policy_obeys_age_boundary_and_allow_action());
+    check("allowed locked quote", explicit_allow_mode_passes_locked_quotes_to_execution_policy());
+    check("unknown-size assumption", unknown_size_rule_requires_an_explicit_assumption());
+    check("stale quote trigger", stale_quote_does_not_trigger_execution());
+    check("sell at bid", sell_orders_execute_at_the_bid());
+    check("shared displayed size", displayed_size_is_shared_and_partial_fills_reuse_the_order_id());
+    check("standing-quote arrival", standing_quote_matches_once_at_arrival());
+    check("midpoint price scale", midpoint_rounds_to_the_instrument_grid());
+    check("midpoint liquidity budget", midpoint_shares_its_budget_and_replenishes_on_the_next_quote());
+    check("midpoint reentry guard", midpoint_rejects_reentry_and_releases_the_policy());
+    check("trade-print limit rules", trade_print_limit_rules_apply_to_both_sides());
+    check("trade-print causality", trade_print_shares_size_and_preserves_causality());
+    check("trade-print source order", trade_print_preserves_source_order_for_equal_times());
+    check("trade-print capacity and priority", trade_print_stops_at_capacity_and_keeps_order_priority());
+    check("trade-print size states", trade_print_distinguishes_zero_from_unknown());
+    return passed ? 0 : 1;
+} catch (...) {
+    std::fputs("Execution replay test threw unexpectedly\n", stderr);
+    return 2;
 }

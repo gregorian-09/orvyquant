@@ -16,10 +16,10 @@ namespace orvyquant {
      * the completed bar becomes visible. All prices use one instrument scale.
      */
     struct OhlcBar {
-        Price open{};                   ///< First observed price in the interval.
-        Price high{};                   ///< Highest observed price in the interval.
-        Price low{};                    ///< Lowest observed price in the interval.
-        Price close{};                  ///< Last observed price in the interval.
+        Price open;                     ///< First observed price in the interval.
+        Price high;                     ///< Highest observed price in the interval.
+        Price low;                      ///< Lowest observed price in the interval.
+        Price close;                    ///< Last observed price in the interval.
         std::optional<Quantity> volume; ///< Observed volume in instrument units, if supplied.
 
         /**
@@ -38,6 +38,6 @@ namespace orvyquant {
     static_assert(sizeof(OhlcBar) <= 48);
     static_assert(std::is_trivially_copyable_v<OhlcBar>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

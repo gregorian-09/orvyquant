@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace orvyquant {
 
@@ -34,7 +35,7 @@ namespace orvyquant {
          */
         template <detail::NonBooleanInteger Integer>
         [[nodiscard]] static constexpr std::optional<StockTerms> from_share_decimal_places(
-            const CurrencyId pricing_currency_id, const Integer share_decimal_places) noexcept {
+                const CurrencyId pricing_currency_id, const Integer share_decimal_places) noexcept {
             if constexpr (std::is_signed_v<Integer>) {
                 if (share_decimal_places < 0) {
                     return std::nullopt;
@@ -59,7 +60,7 @@ namespace orvyquant {
         /// Returns the exact number of scaled quantity units in one share.
         [[nodiscard]] constexpr std::uint64_t units_per_share() const noexcept {
             std::uint64_t units = 1;
-            for (int place = 0; place < share_decimal_places_; ++place) {
+            for (int place = 0; std::cmp_less(place, share_decimal_places_); ++place) {
                 units *= 10;
             }
             return units;
@@ -80,6 +81,6 @@ namespace orvyquant {
     static_assert(sizeof(StockTerms) <= 8);
     static_assert(std::is_trivially_copyable_v<StockTerms>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

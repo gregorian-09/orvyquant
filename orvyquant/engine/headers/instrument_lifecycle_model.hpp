@@ -20,7 +20,7 @@ namespace orvyquant {
 
     /// An effective time after which an instrument cannot accept or execute orders.
     struct InstrumentLifecycleCutoff {
-        InstrumentId instrument_id; ///< Instrument closed to new orders and executions.
+        InstrumentId instrument_id;   ///< Instrument closed to new orders and executions.
         MarketTimestamp effective_at; ///< Inclusive time of the trading cutoff.
     };
 
@@ -28,11 +28,11 @@ namespace orvyquant {
     class InstrumentLifecycleProposal {
     public:
         explicit InstrumentLifecycleProposal(LifecyclePostingPlan postings,
-                                    const std::optional<InstrumentId> cancel_orders = std::nullopt)
+                                             const std::optional<InstrumentId> cancel_orders = std::nullopt)
             : postings_{std::move(postings)}, cancel_orders_{cancel_orders} {}
 
         /// Returns the exact ledger postings staged by the selected model.
-        [[nodiscard]] const LifecyclePostingPlan& postings() const noexcept { return postings_; }
+        [[nodiscard]] const LifecyclePostingPlan &postings() const noexcept { return postings_; }
 
         /// Returns the instrument whose working orders must be cancelled on commit.
         [[nodiscard]] std::optional<InstrumentId> cancel_orders_for_instrument() const noexcept {
@@ -53,7 +53,7 @@ namespace orvyquant {
         void close_instrument_at(const InstrumentId instrument,
                                  const MarketTimestamp effective_at) noexcept {
             cancel_orders_ = instrument;
-            trading_cutoff_ = InstrumentLifecycleCutoff{instrument, effective_at};
+            trading_cutoff_ = InstrumentLifecycleCutoff{.instrument_id = instrument, .effective_at = effective_at};
         }
 
     private:
@@ -63,9 +63,9 @@ namespace orvyquant {
     };
 
     using LifecycleApplyError = std::variant<LifecycleDiagnostic, LifecycleTransactionError,
-        ApplyFillError>;
+                                             ApplyFillError>;
     using LifecycleReplayError = std::variant<LifecycleEventStoreError, InstrumentTermsError,
-        LifecycleApplyError, ReplayScheduleError, ReplayFeedMergeDiagnostic>;
+                                              LifecycleApplyError, ReplayScheduleError, ReplayFeedMergeDiagnostic>;
 
     /**
      * @brief Applies a prepared model proposal to the portfolio and order registry atomically.
@@ -87,14 +87,14 @@ namespace orvyquant {
      */
     template <InstrumentLifecycleModel Model>
     [[nodiscard]] Result<LifecyclePostingStatus, LifecycleApplyError> apply_instrument_lifecycle(
-        Model& model, const InstrumentLifecycleEvent& event,
-        const InstrumentTermsRevision& terms, const MarketTimestamp applied_at,
-        PortfolioLedger& ledger,
-        OrderSubmissions& orders,
-        const InstrumentTermsCatalog* quantity_terms = nullptr) {
+            Model &model, const InstrumentLifecycleEvent &event,
+            const InstrumentTermsRevision &terms, const MarketTimestamp applied_at,
+            PortfolioLedger &ledger,
+            OrderSubmissions &orders,
+            const InstrumentTermsCatalog *quantity_terms = nullptr) {
         using Outcome = Result<LifecyclePostingStatus, LifecycleApplyError>;
         if (ledger.lifecycle_event(event.envelope.key)) {
-            const auto* prior_plan = ledger.lifecycle_plan(event.envelope.key);
+            const auto *prior_plan = ledger.lifecycle_plan(event.envelope.key);
             if (!prior_plan) {
                 return Outcome::failure(LifecycleApplyError{LifecyclePostingError::ConflictingRevision});
             }
@@ -116,8 +116,8 @@ namespace orvyquant {
         if (instrument || cutoff) {
             const auto target = cutoff ? cutoff->instrument_id : *instrument;
             auto staged = orders.prepare_cancel_instrument(target,
-                cutoff ? std::optional<MarketTimestamp>{cutoff->effective_at} : std::nullopt,
-                cutoff ? OrderClosureReason::InstrumentLifecycle : OrderClosureReason::CorporateAction);
+                                                           cutoff ? std::optional<MarketTimestamp>{cutoff->effective_at} : std::nullopt,
+                                                           cutoff ? OrderClosureReason::InstrumentLifecycle : OrderClosureReason::CorporateAction);
             if (!staged) {
                 return Outcome::failure(LifecycleApplyError{staged.error()});
             }
@@ -131,16 +131,15 @@ namespace orvyquant {
             model.commit(std::move(proposal));
         };
         const auto committed = quantity_terms
-            ? ledger.apply_lifecycle_event(event, proposal.postings(), applied_at,
-                                           *quantity_terms, finalize)
-            : ledger.apply_lifecycle_event(event, proposal.postings(), applied_at, finalize);
+                                       ? ledger.apply_lifecycle_event(event, proposal.postings(), applied_at,
+                                                                      *quantity_terms, finalize)
+                                       : ledger.apply_lifecycle_event(event, proposal.postings(), applied_at, finalize);
         if (!committed) {
             return Outcome::failure(LifecycleApplyError{std::move(committed).error()});
         }
         return Outcome::success(committed.value());
     }
 
-
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

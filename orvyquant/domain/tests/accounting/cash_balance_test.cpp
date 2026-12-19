@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -19,27 +20,35 @@ namespace {
     constexpr CurrencyId eur{7};
     constexpr CurrencyId gbp{8};
 
+    template <typename Outcome>
+    constexpr auto must_value(Outcome &&outcome) {
+        if (!outcome.has_value()) {
+            throw "test fixture expected a valid value";
+        }
+        return std::forward<Outcome>(outcome).value();
+    }
+
     constexpr Money euros(const std::int64_t cents) {
-        return Money::from_scaled_units(eur, cents, 2).value();
+        return must_value(Money::from_scaled_units(eur, cents, 2));
     }
 
     constexpr FeePosting fee(const Money amount) noexcept {
         return {
-            .amount = amount,
-            .posting_time = {},
-            .order_id = OrderId{42},
-            .category_id = FeeCategoryId{1},
+                .amount = amount,
+                .posting_time = {},
+                .attribution = OrderId{42},
+                .category_id = FeeCategoryId{1},
         };
     }
 
-    constexpr bool has_amount(const CashBalance& balance, const Money expected) noexcept {
+    constexpr bool has_amount(const CashBalance &balance, const Money expected) noexcept {
         const auto actual = balance.amount();
         return actual.scaled_units() == expected.scaled_units() &&
                actual.currency_id() == expected.currency_id() &&
                actual.decimal_places() == expected.decimal_places();
     }
 
-    constexpr bool rejected(const Result<void, CashBalanceError>& result,
+    constexpr bool rejected(const Result<void, CashBalanceError> &result,
                             const CashBalanceError error) {
         return !result && result.error() == error;
     }
@@ -60,16 +69,16 @@ namespace {
 
     constexpr bool can_hold_currency_with_a_different_scale() {
         constexpr CurrencyId jpy{9};
-        constexpr auto opening = Money::from_scaled_units(jpy, 10'000, 0).value();
-        constexpr auto charge = Money::from_scaled_units(jpy, 125, 0).value();
+        constexpr auto opening = must_value(Money::from_scaled_units(jpy, 10'000, 0));
+        constexpr auto charge = must_value(Money::from_scaled_units(jpy, 125, 0));
         CashBalance balance{opening};
         return balance.apply_fee(fee(charge)) && balance.amount().scaled_units() == 9'875 &&
                balance.amount().currency_id() == jpy && balance.amount().decimal_places() == 0;
     }
 
     constexpr bool rejects_incompatible_units_without_mutation() {
-        constexpr auto pounds = Money::from_scaled_units(gbp, 100, 2).value();
-        constexpr auto mills = Money::from_scaled_units(eur, 100, 3).value();
+        constexpr auto pounds = must_value(Money::from_scaled_units(gbp, 100, 2));
+        constexpr auto mills = must_value(Money::from_scaled_units(eur, 100, 3));
         constexpr auto opening = euros(10'000);
         CashBalance balance{opening};
         return rejected(balance.apply_cash(pounds), CashBalanceError::CurrencyMismatch) &&
@@ -126,6 +135,6 @@ namespace {
     static_assert(cash_balance_can_go_negative());
     static_assert(!std::is_default_constructible_v<CashBalance>);
 
-}  // namespace
+} // namespace
 
 int main() {}

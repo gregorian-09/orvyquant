@@ -22,6 +22,7 @@ namespace orvyquant {
          * @return The quotient and remainder, or empty when the quotient exceeds `uint64_t`.
          */
         [[nodiscard]] constexpr std::optional<UnsignedQuotientRemainder>
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): multiplication operands are intentionally symmetric.
         checked_unsigned_product_divide(const std::uint64_t left, const std::uint64_t right,
                                         const std::uint64_t divisor) noexcept {
             if (divisor == 0) {
@@ -61,10 +62,10 @@ namespace orvyquant {
                     }
                 }
             }
-            return UnsignedQuotientRemainder{quotient, remainder};
+            return UnsignedQuotientRemainder{.quotient = quotient, .remainder = remainder};
         }
 
-    }  // namespace detail
+    } // namespace detail
 
     /**
      * @brief Multiplies a signed count by an unsigned rational quantity and rounds once.
@@ -76,19 +77,20 @@ namespace orvyquant {
      * @return Signed result in `amount_units` scale, or empty for invalid input or overflow.
      */
     [[nodiscard]] constexpr std::optional<std::int64_t> checked_amount_for_ratio(
-        const std::int64_t amount_units, const std::uint64_t numerator_units,
-        const std::uint64_t divisor, const bool negative_quantity,
-        const RoundingMode rounding) noexcept {
+            // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): signed amount and unsigned ratio have distinct documented roles.
+            const std::int64_t amount_units, const std::uint64_t numerator_units,
+            const std::uint64_t divisor, const bool negative_quantity,
+            const RoundingMode rounding) noexcept {
         if (divisor == 0 ||
             (rounding != RoundingMode::TowardZero && rounding != RoundingMode::AwayFromZero &&
              rounding != RoundingMode::HalfUp && rounding != RoundingMode::HalfEven)) {
             return std::nullopt;
         }
         const auto amount_magnitude = amount_units < 0
-            ? static_cast<std::uint64_t>(-(amount_units + 1)) + 1
-            : static_cast<std::uint64_t>(amount_units);
+                                              ? static_cast<std::uint64_t>(-(amount_units + 1)) + 1
+                                              : static_cast<std::uint64_t>(amount_units);
         auto divided = detail::checked_unsigned_product_divide(
-            amount_magnitude, numerator_units, divisor);
+                amount_magnitude, numerator_units, divisor);
         if (!divided) {
             return std::nullopt;
         }
@@ -96,21 +98,21 @@ namespace orvyquant {
         bool round_up = false;
         if (divided->remainder != 0) {
             switch (rounding) {
-                case RoundingMode::TowardZero:
-                    break;
-                case RoundingMode::AwayFromZero:
-                    round_up = true;
-                    break;
-                case RoundingMode::HalfUp:
-                    round_up = divided->remainder >= divisor - divided->remainder;
-                    break;
-                case RoundingMode::HalfEven:
-                    round_up = divided->remainder > divisor - divided->remainder ||
-                        (divided->remainder == divisor - divided->remainder &&
-                         (divided->quotient & 1U) != 0);
-                    break;
-                default:
-                    return std::nullopt;
+            case RoundingMode::TowardZero:
+                break;
+            case RoundingMode::AwayFromZero:
+                round_up = true;
+                break;
+            case RoundingMode::HalfUp:
+                round_up = divided->remainder >= divisor - divided->remainder;
+                break;
+            case RoundingMode::HalfEven:
+                round_up = divided->remainder > divisor - divided->remainder ||
+                           (divided->remainder == divisor - divided->remainder &&
+                            (divided->quotient & 1U) != 0);
+                break;
+            default:
+                return std::nullopt;
             }
         }
         if (round_up) {
@@ -122,7 +124,7 @@ namespace orvyquant {
 
         const bool negative = (amount_units < 0) != negative_quantity;
         constexpr auto positive_limit = static_cast<std::uint64_t>(
-            std::numeric_limits<std::int64_t>::max());
+                std::numeric_limits<std::int64_t>::max());
         constexpr auto negative_limit = positive_limit + 1;
         if ((!negative && divided->quotient > positive_limit) ||
             (negative && divided->quotient > negative_limit)) {
@@ -145,9 +147,10 @@ namespace orvyquant {
      * @return Signed result in `amount_units` scale, or empty on invalid scale or overflow.
      */
     [[nodiscard]] constexpr std::optional<std::int64_t> checked_amount_for_quantity(
-        const std::int64_t amount_units, const std::uint64_t quantity_units,
-        const std::uint8_t quantity_decimal_places, const bool negative_quantity,
-        const RoundingMode rounding) noexcept {
+            // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): signed unit amount precedes unsigned quantity by contract.
+            const std::int64_t amount_units, const std::uint64_t quantity_units,
+            const std::uint8_t quantity_decimal_places, const bool negative_quantity,
+            const RoundingMode rounding) noexcept {
         if (quantity_decimal_places > max_quantity_decimal_places) {
             return std::nullopt;
         }
@@ -159,6 +162,6 @@ namespace orvyquant {
                                         negative_quantity, rounding);
     }
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

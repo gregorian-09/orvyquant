@@ -20,9 +20,9 @@ namespace orvyquant {
     /// Identifies one historical book within a replay run.
     struct DepthBookKey {
         InstrumentId instrument_id{}; ///< Instrument using the replay catalog identity.
-        BookId book_id{};              ///< Book using the adapter's mapping.
+        BookId book_id{};             ///< Book using the adapter's mapping.
 
-        friend constexpr auto operator<=>(const DepthBookKey&, const DepthBookKey&) = default;
+        friend constexpr auto operator<=>(const DepthBookKey &, const DepthBookKey &) = default;
     };
 
     /**
@@ -36,8 +36,8 @@ namespace orvyquant {
      */
     struct DepthFrame {
         std::variant<DepthSnapshotView, std::span<const DepthUpdate>> observation;
-        MarketTimestamp timestamp{}; ///< Source observation time in Unix epoch nanoseconds.
-        DepthBookKey book{};          ///< Instrument and book to update.
+        MarketTimestamp timestamp; ///< Source observation time in Unix epoch nanoseconds.
+        DepthBookKey book{};       ///< Instrument and book to update.
     };
 
     static_assert(sizeof(DepthBookKey) == 8);
@@ -45,6 +45,6 @@ namespace orvyquant {
     static_assert(std::is_trivially_copyable_v<DepthBookKey>);
     static_assert(std::is_trivially_copyable_v<DepthFrame>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

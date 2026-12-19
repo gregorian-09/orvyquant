@@ -13,8 +13,8 @@ namespace orvyquant {
 
     /// A price observation for an instrument in the replay's catalog.
     struct MarketEvent {
-        MarketTimestamp timestamp{}; ///< Time of the observation.
-        Price price{}; ///< Observed price in the instrument's configured scale.
+        MarketTimestamp timestamp;    ///< Time of the observation.
+        Price price;                  ///< Observed price in the instrument's configured scale.
         InstrumentId instrument_id{}; ///< Instrument whose price was observed.
     };
 
@@ -30,9 +30,9 @@ namespace orvyquant {
      * represented so the selected quote-quality behavior can inspect them.
      */
     struct QuoteEvent {
-        TopOfBook top_of_book;           ///< Best bid and ask observed at this time.
-        MarketTimestamp timestamp{};     ///< Source observation time.
-        InstrumentId instrument_id{};    ///< Instrument whose quote was observed.
+        TopOfBook top_of_book;        ///< Best bid and ask observed at this time.
+        MarketTimestamp timestamp;    ///< Source observation time.
+        InstrumentId instrument_id{}; ///< Instrument whose quote was observed.
     };
 
     static_assert(sizeof(QuoteEvent) <= 80, "QuoteEvent exceeded its size budget");
@@ -40,14 +40,14 @@ namespace orvyquant {
 
     /// A reported trade with its source time and replay catalog identity.
     struct TradePrintEvent {
-        Trade trade{};                   ///< Observed price and optional reported size.
-        MarketTimestamp timestamp{};     ///< Source trade time in Unix epoch nanoseconds.
-        InstrumentId instrument_id{};    ///< Instrument whose trade was reported.
+        Trade trade{};                ///< Observed price and optional reported size.
+        MarketTimestamp timestamp;    ///< Source trade time in Unix epoch nanoseconds.
+        InstrumentId instrument_id{}; ///< Instrument whose trade was reported.
     };
 
     static_assert(sizeof(TradePrintEvent) <= 40, "TradePrintEvent exceeded its size budget");
     static_assert(std::is_trivially_copyable_v<TradePrintEvent>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

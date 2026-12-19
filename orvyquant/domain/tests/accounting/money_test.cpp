@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -25,16 +26,24 @@ namespace {
     constexpr CurrencyId eur{2};
     using Limits = std::numeric_limits<std::int64_t>;
 
+    template <typename Outcome>
+    constexpr auto must_value(Outcome &&outcome) {
+        if (!outcome.has_value()) {
+            throw "test fixture expected a valid value";
+        }
+        return std::forward<Outcome>(outcome).value();
+    }
+
     constexpr Money usd_cents(const std::int64_t units) {
-        return *Money::from_scaled_units(usd, units, 2);
+        return must_value(Money::from_scaled_units(usd, units, 2));
     }
 
     constexpr auto charge = usd_cents(125);
     constexpr auto rebate = usd_cents(-25);
     static_assert(charge.currency_id() == usd && charge.decimal_places() == 2);
     static_assert(charge.scaled_units() == 125 && rebate.scaled_units() == -25);
-    static_assert(Money::from_scaled_units(usd, 1u, 0u)->decimal_places() == 0);
-    static_assert(Money::from_scaled_units(usd, 1u, 18u)->decimal_places() == 18);
+    static_assert(Money::from_scaled_units(usd, 1U, 0U)->decimal_places() == 0);
+    static_assert(Money::from_scaled_units(usd, 1U, 18U)->decimal_places() == 18);
     static_assert(!Money::from_scaled_units(usd, 1, -1));
     static_assert(!Money::from_scaled_units(usd, 1, 19));
     static_assert(!Money::from_scaled_units(usd, 1, 256));
@@ -49,8 +58,8 @@ namespace {
     static_assert(difference && difference->scaled_units() == 150);
     static_assert(difference->currency_id() == usd && difference->decimal_places() == 2);
 
-    constexpr auto other_currency = *Money::from_scaled_units(eur, 125, 2);
-    constexpr auto other_scale = *Money::from_scaled_units(usd, 1250, 3);
+    constexpr auto other_currency = must_value(Money::from_scaled_units(eur, 125, 2));
+    constexpr auto other_scale = must_value(Money::from_scaled_units(usd, 1250, 3));
     static_assert(!charge.checked_add(other_currency));
     static_assert(!charge.checked_add(other_scale));
     static_assert(!charge.checked_subtract(other_currency));
@@ -71,6 +80,6 @@ namespace {
     static_assert(usd_cents(Limits::max() - 1).checked_add(one)->scaled_units() == Limits::max());
     static_assert(usd_cents(Limits::min() + 1).checked_subtract(one)->scaled_units() == Limits::min());
 
-}  // namespace
+} // namespace
 
 int main() {}

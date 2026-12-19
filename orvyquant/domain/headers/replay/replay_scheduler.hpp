@@ -38,8 +38,10 @@ namespace orvyquant {
     public:
         ReplayScheduler() = default;
         ~ReplayScheduler() noexcept;
-        ReplayScheduler(const ReplayScheduler&) = delete;
-        ReplayScheduler& operator=(const ReplayScheduler&) = delete;
+        ReplayScheduler(const ReplayScheduler &) = delete;
+        ReplayScheduler &operator=(const ReplayScheduler &) = delete;
+        ReplayScheduler(ReplayScheduler &&) = delete;
+        ReplayScheduler &operator=(ReplayScheduler &&) = delete;
 
         /**
          * @brief Reserves storage for at least `capacity` pending events.
@@ -54,6 +56,16 @@ namespace orvyquant {
         [[nodiscard]] Result<void, ReplayScheduleError> reserve_pending(std::size_t capacity);
 
         /**
+         * @brief Reserves room for additional events while preserving the current queue.
+         * @param additional Number of new events to fit without reallocation.
+         * @return Success, or `MutationInProgress` for a reentrant call.
+         * @throws std::bad_alloc If pending storage cannot be allocated.
+         * @throws std::length_error If the resulting capacity exceeds the storage limit.
+         */
+        [[nodiscard]] Result<void, ReplayScheduleError> reserve_pending_additional(
+                std::size_t additional);
+
+        /**
          * @brief Copies an event into the pending sequence.
          * @param event Validated event to enqueue. Keep it alive and unchanged
          *              until this call returns, including during allocation callbacks.
@@ -66,7 +78,7 @@ namespace orvyquant {
          * Scheduling allocates only when the queue must grow. It leaves simulated
          * time unchanged. Failure leaves the pending sequence unchanged.
          */
-        [[nodiscard]] Result<void, ReplayScheduleError> schedule(const ReplayEvent& event);
+        [[nodiscard]] Result<void, ReplayScheduleError> schedule(const ReplayEvent &event);
 
         /**
          * @brief Copies a historical feed event with its source row metadata.
@@ -77,7 +89,7 @@ namespace orvyquant {
          * @throws std::length_error If pending storage cannot grow beyond its limit.
          */
         [[nodiscard]] Result<void, ReplayScheduleError> schedule(
-            const ReplayEvent& event, ReplayFeedPosition source);
+                const ReplayEvent &event, ReplayFeedPosition source);
 
         /// Returns the next availability time, or `std::nullopt` if empty or mutating.
         [[nodiscard]] std::optional<MarketTimestamp> next_available_at() const noexcept {
@@ -105,7 +117,7 @@ namespace orvyquant {
 
     private:
         [[nodiscard]] Result<void, ReplayScheduleError> schedule_impl(
-            const ReplayEvent& event, std::optional<ReplayFeedPosition> source);
+                const ReplayEvent &event, std::optional<ReplayFeedPosition> source);
 
         struct PendingEvent {
             ReplayEvent event;
@@ -114,9 +126,9 @@ namespace orvyquant {
         };
 
         struct Later {
-            bool operator()(const PendingEvent& left, const PendingEvent& right) const noexcept {
-                const auto& [left_event, left_source, left_sequence] = left;
-                const auto& [right_event, right_source, right_sequence] = right;
+            bool operator()(const PendingEvent &left, const PendingEvent &right) const noexcept {
+                const auto &[left_event, left_source, left_sequence] = left;
+                const auto &[right_event, right_source, right_sequence] = right;
                 static_cast<void>(left_source);
                 static_cast<void>(right_source);
                 if (left_event.available_at() == right_event.available_at()) {
@@ -135,6 +147,6 @@ namespace orvyquant {
         volatile bool mutation_active_{false};
     };
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

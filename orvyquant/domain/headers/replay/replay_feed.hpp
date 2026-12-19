@@ -28,9 +28,9 @@ namespace orvyquant {
 
     /// Identifies the source row that supplied one merged historical event.
     struct ReplayFeedPosition {
-        ReplayFeedId feed{};
+        ReplayFeedId feed;
         std::uint64_t row{}; ///< Zero-based row position within the feed.
-        friend constexpr auto operator<=>(const ReplayFeedPosition&, const ReplayFeedPosition&) noexcept = default;
+        friend constexpr auto operator<=>(const ReplayFeedPosition &, const ReplayFeedPosition &) noexcept = default;
     };
 
     /// Feed identity and source row offered to a custom same-time ordering policy.
@@ -40,17 +40,17 @@ namespace orvyquant {
 
     /// Why a declared multi-feed merge stopped.
     enum class ReplayFeedMergeIssue : std::uint8_t {
-        AvailabilityRegression, ///< A feed's next event precedes its previous row.
-        AmbiguousTie, ///< The selected policy rejected equal-time feed heads.
-        InvalidPolicyChoice, ///< A custom policy selected a feed outside the tied heads.
-        RowSequenceExhausted, ///< A feed contains more rows than its row index can represent.
+        AvailabilityRegression,      ///< A feed's next event precedes its previous row.
+        AmbiguousTie,                ///< The selected policy rejected equal-time feed heads.
+        InvalidPolicyChoice,         ///< A custom policy selected a feed outside the tied heads.
+        RowSequenceExhausted,        ///< A feed contains more rows than its row index can represent.
         ProcessingSequenceExhausted, ///< The run-local delivery counter cannot represent another event.
     };
 
     /// Identifies an invalid feed ordering decision or input row.
     struct ReplayFeedMergeDiagnostic {
         ReplayFeedMergeIssue issue{};
-        MarketTimestamp available_at{};
+        MarketTimestamp available_at;
         std::optional<ReplayFeedPosition> source;
         std::size_t competing_feeds{};
     };
@@ -71,6 +71,6 @@ namespace orvyquant {
         std::uint64_t processing_sequence{};
     };
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

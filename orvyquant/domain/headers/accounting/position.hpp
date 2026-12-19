@@ -13,13 +13,15 @@
 namespace orvyquant {
 
     /// Direction of a net holding.
-    enum class PositionSide : std::uint8_t { Flat, Long, Short };
+    enum class PositionSide : std::uint8_t { Flat,
+                                             Long,
+                                             Short };
 
     /// Reasons a fill could not be applied to a position.
     enum class PositionError : std::uint8_t {
-        InstrumentMismatch,  ///< The fill belongs to another instrument.
-        InvalidOrderSide,    ///< The fill side is neither buy nor sell.
-        QuantityOverflow,    ///< The resulting magnitude exceeds the unsigned 64-bit range.
+        InstrumentMismatch,    ///< The fill belongs to another instrument.
+        InvalidOrderSide,      ///< The fill side is neither buy nor sell.
+        QuantityOverflow,      ///< The resulting magnitude exceeds the unsigned 64-bit range.
         InvalidAdjustmentSide, ///< A lifecycle adjustment must have a long or short direction.
     };
 
@@ -57,16 +59,16 @@ namespace orvyquant {
          * @pre The caller delivers each accepted execution once, in ledger order.
          * @return Success or an error that leaves the holding unchanged.
          */
-        [[nodiscard]] constexpr Result<void, PositionError> apply_fill(const Fill& fill) noexcept {
+        [[nodiscard]] constexpr Result<void, PositionError> apply_fill(const Fill &fill) noexcept {
             using Outcome = Result<void, PositionError>;
             if (fill.instrument_id() != instrument_id_) {
                 return Outcome::failure(PositionError::InstrumentMismatch);
             }
             switch (fill.side()) {
-                case OrderSide::Buy:
-                    return apply_quantity(PositionSide::Long, fill.quantity());
-                case OrderSide::Sell:
-                    return apply_quantity(PositionSide::Short, fill.quantity());
+            case OrderSide::Buy:
+                return apply_quantity(PositionSide::Long, fill.quantity());
+            case OrderSide::Sell:
+                return apply_quantity(PositionSide::Short, fill.quantity());
             }
             return Outcome::failure(PositionError::InvalidOrderSide);
         }
@@ -82,7 +84,7 @@ namespace orvyquant {
          * postings. The caller validates the quantity scale and business terms.
          */
         [[nodiscard]] constexpr Result<void, PositionError> apply_adjustment(
-            const PositionSide direction, const Quantity quantity) noexcept {
+                const PositionSide direction, const Quantity quantity) noexcept {
             if (direction != PositionSide::Long && direction != PositionSide::Short) {
                 return Result<void, PositionError>::failure(PositionError::InvalidAdjustmentSide);
             }
@@ -91,7 +93,7 @@ namespace orvyquant {
 
     private:
         [[nodiscard]] constexpr Result<void, PositionError> apply_quantity(
-            const PositionSide side, const Quantity quantity) noexcept {
+                const PositionSide side, const Quantity quantity) noexcept {
             using Outcome = Result<void, PositionError>;
             if (side_ == side) {
                 const auto total = quantity_.checked_add(quantity);
@@ -108,13 +110,13 @@ namespace orvyquant {
                 }
             } else {
                 // The fill exceeds the old holding and opens the opposite side.
-                quantity_ = *quantity.checked_subtract(quantity_);
+                quantity_ = quantity.checked_subtract(quantity_).value_or(Quantity{});
                 side_ = side;
             }
             return Outcome::success();
         }
 
-        Quantity quantity_{};
+        Quantity quantity_;
         InstrumentId instrument_id_;
         PositionSide side_{PositionSide::Flat};
     };
@@ -122,6 +124,6 @@ namespace orvyquant {
     static_assert(sizeof(Position) <= 16);
     static_assert(std::is_trivially_copyable_v<Position>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif

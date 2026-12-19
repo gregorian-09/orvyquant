@@ -1,6 +1,24 @@
+#include <algorithm>
+#include <utility>
+
 #include "orvyquant/engine/headers/engine.hpp"
 
 namespace orvyquant {
+
+    namespace detail {
+        class BooleanFlagReset {
+        public:
+            explicit BooleanFlagReset(bool &active) noexcept : active_{&active} { *active_ = true; }
+            BooleanFlagReset(const BooleanFlagReset &) = delete;
+            BooleanFlagReset &operator=(const BooleanFlagReset &) = delete;
+            BooleanFlagReset(BooleanFlagReset &&) = delete;
+            BooleanFlagReset &operator=(BooleanFlagReset &&) = delete;
+            ~BooleanFlagReset() noexcept { *active_ = false; }
+
+        private:
+            bool *active_;
+        };
+    } // namespace detail
 
     std::optional<DepthSnapshotView> DepthBooksView::find(const DepthBookKey key) const {
         const auto book = books_.find(key);
@@ -11,8 +29,23 @@ namespace orvyquant {
     }
 
     Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayContext::submit(
-        const OrderSubmissionId key, const OrderRequest& request) const {
-        return state_.submit(key, request, now_);
+            const OrderSubmissionId key, const OrderRequest &request) const {
+        return state_.submit(key, request, now_, replay_);
+    }
+
+    Result<void, OrderGroupError> ExecutionReplayContext::create_oco_group(
+            const OcoGroupDefinition definition) const {
+        return state_.create_oco_group(definition);
+    }
+
+    Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayContext::submit_oco_member(
+            const OrderGroupId group_id, const OrderSubmissionId key, const OrderRequest &request) const {
+        return state_.submit_oco_member(group_id, key, request, now_, replay_);
+    }
+
+    Result<void, OrderBracketError> ExecutionReplayContext::create_bracket(
+            const BracketDefinition &definition) const {
+        return state_.create_bracket(definition, now_, replay_);
     }
 
     Result<OrderCancelReceipt, OrderCancelError> ExecutionReplayContext::cancel(
@@ -20,12 +53,11 @@ namespace orvyquant {
         return state_.cancel(request_id, order_id, now_, replay_);
     }
 
-
     Result<OrderReplaceReceipt, OrderReplaceError> ExecutionReplayContext::replace(
             const OrderCancelRequestId cancel_id, const OrderSubmissionId submission_id,
             const OrderId old_order_id, const OrderRequest &requested_total) const {
         using Outcome = Result<OrderReplaceReceipt, OrderReplaceError>;
-        const auto previous = state_.order(old_order_id);
+        const auto previous = state_.registered_order(old_order_id);
         if (!previous) {
             return Outcome::failure(OrderCancelError::UnknownOrder);
         }
@@ -37,7 +69,8 @@ namespace orvyquant {
             return Outcome::failure(OrderReplaceFailure::SideMismatch);
         }
 
-        const auto canceled = cancel(cancel_id, old_order_id);
+        const auto canceled = state_.cancel(
+                cancel_id, old_order_id, now_, replay_, OrderClosureReason::Replacement);
         if (!canceled) {
             return Outcome::failure(canceled.error());
         }
@@ -56,7 +89,10 @@ namespace orvyquant {
             if (!adjusted) {
                 return Outcome::failure(OrderReplaceFailure::InvalidQuantity);
             }
-            const auto submitted = submit(submission_id, *adjusted);
+            const auto lifecycle_before = state_.registered_order(old_order_id);
+            const auto submitted = state_.submit(submission_id, *adjusted, now_, replay_, std::nullopt,
+                                                 OrderLifecycleFeeKind::Replaced,
+                                                 lifecycle_before ? std::addressof(*lifecycle_before) : nullptr);
             if (!submitted) {
                 return Outcome::failure(submitted.error());
             }
@@ -74,6 +110,10 @@ namespace orvyquant {
         return state_.order(id);
     }
 
+    std::optional<OrderRequest> ExecutionReplayContext::original_request(const OrderId id) const noexcept {
+        return state_.original_request(id);
+    }
+
     std::optional<Money> ExecutionReplayContext::cash(const CurrencyId currency_id) const noexcept {
         return state_.cash(currency_id);
     }
@@ -84,10 +124,10 @@ namespace orvyquant {
 
     namespace detail {
 
-        Result<void, DepthReplayError> DepthReplayState::deliver(const ReplayEvent& event) {
+        Result<void, DepthReplayError> DepthReplayState::deliver(const ReplayEvent &event) {
             using Outcome = Result<void, DepthReplayError>;
-            const auto* frame = std::get_if<DepthFrame>(&event.payload());
-            if (!frame) {
+            const auto *frame = std::get_if<DepthFrame>(&event.payload());
+            if (frame == nullptr) {
                 return Outcome::success();
             }
 
@@ -95,9 +135,9 @@ namespace orvyquant {
                 return Outcome::failure(DepthReplayDiagnostic{event.available_at(), frame->book, issue});
             };
             const auto found = books_.find(frame->book);
-            if (const auto* snapshot = std::get_if<DepthSnapshotView>(&frame->observation)) {
+            if (const auto *snapshot = std::get_if<DepthSnapshotView>(&frame->observation)) {
                 DepthBook initial;
-                auto& book = found == books_.end() ? initial : found->second;
+                auto &book = found == books_.end() ? initial : found->second;
                 if (const auto applied = book.replace_snapshot(*snapshot); !applied) {
                     return reject(applied.error());
                 }
@@ -117,65 +157,862 @@ namespace orvyquant {
         }
 
         Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayState::submit(
-                const OrderSubmissionId key, const OrderRequest &request, const MarketTimestamp now) {
+                const OrderSubmissionId key, const OrderRequest &original_request, const MarketTimestamp now,
+                const ReplayContext &replay, const std::optional<OrderGroupId> group_id,
+                const OrderLifecycleFeeKind lifecycle_kind, const WorkingOrder *lifecycle_before,
+                const bool defer_lifecycle_fee) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
-            if (submitting_ || canceling_) {
+            if (const auto prior = orders_.retry_decision(key, original_request)) {
+                return *prior;
+            }
+            if (submitting_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
-            struct SubmissionGuard {
-                volatile bool& active;
-                ~SubmissionGuard() { active = false; }
+            const BooleanFlagReset guard{submitting_};
+
+            const auto reject_submission = [&](const OrderRequest &request,
+                                               const OrderSubmissionError reason) -> Outcome {
+                const auto rejected = orders_.reject(key, request, reason);
+                if (!rejected && rejected.error() == reason) {
+                    const OrderLifecycleFeeEvent transition{
+                            .id = {.kind = OrderLifecycleFeeKind::Rejected, .source = key, .order_id = std::nullopt},
+                            .request = request,
+                            .before = nullptr,
+                            .after = nullptr,
+                            .requested_at = now,
+                            .effective_at = now,
+                            .closure_reason = OrderClosureReason::None,
+                    };
+                    const auto finalize = [] noexcept {};
+                    if (const auto fees = commit_lifecycle_transition(transition, replay, finalize);
+                        !fees) {
+                        static_cast<void>(orders_.rollback_latest_submission(key));
+                        return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
+                    }
+                }
+                return rejected;
             };
-            submitting_ = true;
-            const SubmissionGuard guard{submitting_};
-            const auto admit = [](const OrderRequest&) { return true; };
 
-            if (!queue_working_orders_) {
-                return orders_.submit(key, request, admit, now);
+            const InstrumentTermsRevision *revision = nullptr;
+            if (terms_catalog_ != nullptr) {
+                const auto found = terms_catalog_->find(original_request.instrument_id(), now, now);
+                if (!found) {
+                    return reject_submission(original_request,
+                                             OrderSubmissionError::MissingInstrumentTerms);
+                }
+                revision = found.value();
             }
-
-            // Allocate tracking storage before accepting the order in the registry.
-            auto& pending = pending_[request.instrument_id()];
-            pending.push_back({.accepted_at = now, .id = OrderId{}});
-            try {
-                const auto receipt = orders_.submit(key, request, admit, now);
-                if (receipt && receipt.value().is_new && receipt.value().order_id) {
-                    pending.back().id = *receipt.value().order_id;
+            auto effective = original_request;
+            if (validate_order_ != nullptr) {
+                const auto validated = validate_order_(validation_policy_, original_request, revision, now);
+                if (!validated) {
+                    const auto reason = [&] {
+                        switch (validated.error()) {
+                        case OrderValidationError::PriceOffTick:
+                            return OrderSubmissionError::PriceOffTick;
+                        case OrderValidationError::QuantityOffIncrement:
+                            return OrderSubmissionError::QuantityOffIncrement;
+                        case OrderValidationError::MissingInstrumentTerms:
+                            return OrderSubmissionError::MissingInstrumentTerms;
+                        case OrderValidationError::InvalidEffectiveRequest:
+                            return OrderSubmissionError::InvalidEffectiveRequest;
+                        case OrderValidationError::PolicyRejected:
+                            return OrderSubmissionError::OrderValidationRejected;
+                        }
+                        return OrderSubmissionError::OrderValidationRejected;
+                    }();
+                    return reject_submission(original_request, reason);
+                }
+                effective = validated.value();
+            }
+            const auto invalid_adjustment = [&] {
+                return effective.instrument_id() != original_request.instrument_id() ||
+                       effective.side() != original_request.side() ||
+                       effective.type() != original_request.type() ||
+                       effective.stop_trigger_source() != original_request.stop_trigger_source() ||
+                       effective.trailing_offset() != original_request.trailing_offset() ||
+                       effective.validity() != original_request.validity() ||
+                       effective.reduce_only() != original_request.reduce_only();
+            };
+            if (invalid_adjustment()) {
+                return reject_submission(original_request,
+                                         OrderSubmissionError::InvalidEffectiveRequest);
+            }
+            const auto &request = effective;
+            const auto admit = [](const OrderRequest &) { return true; };
+            bool contingent = false;
+            if (group_id) {
+                const auto group = oco_groups_.find(*group_id);
+                if (group == oco_groups_.end()) {
+                    return reject_submission(request, OrderSubmissionError::UnknownOrderGroup);
+                }
+                const auto &definition = group->second.definition;
+                contingent = definition.deferred_activation;
+                if (request.instrument_id() != definition.instrument_id || request.side() != definition.side ||
+                    request.reduce_only() != definition.reduce_only ||
+                    request.quantity().scaled_units() > definition.maximum_fill.scaled_units()) {
+                    return reject_submission(request, OrderSubmissionError::InvalidOrderGroupMember);
+                }
+                if (group->second.filled.scaled_units() >= definition.maximum_fill.scaled_units()) {
+                    return reject_submission(request, OrderSubmissionError::OrderGroupCapacityReached);
+                }
+            } else if (request.reduce_only()) {
+                if (const auto reason = reduce_only_admission_error(request)) {
+                    return reject_submission(request, *reason);
+                }
+            }
+            if (request.time_in_force() == TimeInForce::Unresolved) {
+                return reject_submission(request, OrderSubmissionError::UnresolvedTimeInForce);
+            }
+            std::optional<MarketTimestamp> resolved_expiry;
+            if (request.time_in_force() == TimeInForce::GoodTillDate) {
+                const auto expiry = request.expires_at();
+                if (!expiry || *expiry <= now) {
+                    return reject_submission(request, OrderSubmissionError::InvalidExpiry);
+                }
+            } else if (request.time_in_force() == TimeInForce::Day) {
+                if (!session_calendar_) {
+                    return reject_submission(request, OrderSubmissionError::MissingSessionCalendar);
+                }
+                const auto session = session_calendar_.session_at(request.instrument_id(), now);
+                if (!session || session->session_key == 0 || session->opens_at > now ||
+                    now >= session->closes_at || session->closes_at <= session->opens_at) {
+                    return reject_submission(request, OrderSubmissionError::OutsideActiveSession);
+                }
+                resolved_expiry = session->closes_at;
+            }
+            if (is_one_shot(request.time_in_force()) &&
+                ((time_in_force_support_ == nullptr) ||
+                 !time_in_force_support_(execution_policy_, request) ||
+                 (queue_working_orders_ && (execution_attempt_ == nullptr)))) {
+                return reject_submission(request, OrderSubmissionError::UnsupportedTimeInForce);
+            }
+            if (!orders_.before_instrument_cutoff(request.instrument_id(), now)) {
+                return reject_submission(request, OrderSubmissionError::InstrumentClosed);
+            }
+            if (request.is_stop()) {
+                const auto source = request.stop_trigger_source();
+                std::optional<ReplayDataCapability> capability;
+                if (source.has_value()) {
+                    switch (source.value()) {
+                    case StopTriggerSource::TradePrice:
+                        capability = ReplayDataCapability::TradePrints;
+                        break;
+                    case StopTriggerSource::ExecutableQuote:
+                        capability = ReplayDataCapability::TopOfBookQuotes;
+                        break;
+                    case StopTriggerSource::CompletedBarRange:
+                        capability = ReplayDataCapability::CompletedBars;
+                        break;
+                    case StopTriggerSource::Custom:
+                        break;
+                    }
+                }
+                if (source == StopTriggerSource::Custom && (custom_trigger_policy_ != nullptr) &&
+                    (custom_trigger_capabilities_ != nullptr)) {
+                    capability = custom_trigger_capabilities_(custom_trigger_policy_, request);
+                }
+                if (!capability || *capability == ReplayDataCapability::None ||
+                    !capabilities_.includes(request.instrument_id(), *capability)) {
+                    return reject_submission(request, OrderSubmissionError::MissingTriggerCapability);
+                }
+                if (!queue_working_orders_) {
+                    return reject_submission(request, OrderSubmissionError::UnsupportedOrderType);
+                }
+            }
+            const auto expiry = resolved_expiry ? resolved_expiry : request.expires_at();
+            auto pending_entry = pending_.end();
+            bool pending_reserved = false;
+            bool expiry_reserved = false;
+            bool eligibility_reserved = false;
+            std::optional<OrderId> admitted_id;
+            const auto rollback_admission = [&] noexcept {
+                if (admitted_id) {
+                    const auto ordinal = std::to_underlying(*admitted_id);
+                    if (ordinal != 0 && ordinal == eligibility_barriers_.size()) {
+                        eligibility_barriers_.pop_back();
+                    }
+                    if (auto pending = pending_.find(request.instrument_id()); pending != pending_.end()) {
+                        const auto found = std::ranges::find(pending->second, *admitted_id, &PendingOrder::id);
+                        if (found != pending->second.end()) {
+                            pending->second.erase(found);
+                        }
+                        if (pending->second.empty()) {
+                            pending_.erase(pending);
+                        }
+                    }
+                    const auto expiring = std::ranges::find(expiry_heap_, *admitted_id, &ExpiringOrder::id);
+                    if (expiring != expiry_heap_.end()) {
+                        *expiring = expiry_heap_.back();
+                        expiry_heap_.pop_back();
+                        std::ranges::make_heap(expiry_heap_, EarlierExpiry{});
+                    }
+                    static_cast<void>(orders_.rollback_latest_submission(key));
+                    admitted_id.reset();
+                    pending_reserved = false;
+                    expiry_reserved = false;
+                    eligibility_reserved = false;
                 } else {
-                    pending.pop_back();
+                    if (eligibility_reserved) {
+                        eligibility_barriers_.pop_back();
+                        eligibility_reserved = false;
+                    }
+                    if (pending_reserved) {
+                        pending_entry->second.pop_back();
+                        pending_reserved = false;
+                        if (pending_entry->second.empty()) {
+                            pending_.erase(pending_entry);
+                        }
+                    } else if (pending_entry != pending_.end() && pending_entry->second.empty()) {
+                        pending_.erase(pending_entry);
+                    }
+                    if (expiry_reserved) {
+                        expiry_heap_.pop_back();
+                        expiry_reserved = false;
+                    }
+                }
+            };
+            try {
+                if (std::to_underlying(orders_.last_accepted_id()) != eligibility_barriers_.size()) {
+                    return Outcome::failure(OrderSubmissionError::InProgress);
+                }
+                eligibility_barriers_.push_back(std::numeric_limits<std::uint64_t>::max());
+                eligibility_reserved = true;
+                // Allocate replay tracking before the registry publishes an accepted ID.
+                if (queue_working_orders_) {
+                    pending_entry = pending_.try_emplace(request.instrument_id()).first;
+                    pending_entry->second.push_back({.accepted_at = now, .id = OrderId{}});
+                    pending_reserved = true;
+                }
+                if (expiry) {
+                    expiry_heap_.push_back({.expires_at = *expiry, .id = OrderId{}});
+                    expiry_reserved = true;
+                }
+
+                const auto receipt = orders_.submit(key, request, admit, now, resolved_expiry,
+                                                    contingent, &original_request);
+                if (receipt && receipt.value().is_new && receipt.value().order_id) {
+                    eligibility_reserved = false;
+                    admitted_id = receipt.value().order_id;
+                    if (pending_reserved) {
+                        pending_entry->second.back().id = *receipt.value().order_id;
+                    }
+                    if (expiry_reserved) {
+                        expiry_heap_.back().id = *receipt.value().order_id;
+                        std::ranges::push_heap(expiry_heap_, EarlierExpiry{});
+                    }
+
+                    const auto after = orders_.find(*receipt.value().order_id);
+                    if (!after) {
+                        rollback_admission();
+                        return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
+                    }
+                    if (!defer_lifecycle_fee) {
+                        const OrderLifecycleFeeEvent transition{
+                                .id = {.kind = lifecycle_kind, .source = key, .order_id = receipt.value().order_id},
+                                .request = after->request(),
+                                .before = lifecycle_before,
+                                .after = std::addressof(*after),
+                                .requested_at = now,
+                                .effective_at = now,
+                                .closure_reason = lifecycle_kind == OrderLifecycleFeeKind::Replaced
+                                                          ? OrderClosureReason::Replacement
+                                                          : OrderClosureReason::None,
+                        };
+                        const auto finalize = [] noexcept {};
+                        if (const auto fees = commit_lifecycle_transition(transition, replay, finalize);
+                            !fees) {
+                            rollback_admission();
+                            return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
+                        }
+                    }
+                    if (expiry_reserved) {
+                        ++active_expiring_orders_;
+                    }
+                    admitted_id.reset();
+                    pending_reserved = false;
+                    expiry_reserved = false;
+                } else {
+                    eligibility_barriers_.pop_back();
+                    eligibility_reserved = false;
+                    if (pending_reserved) {
+                        pending_entry->second.pop_back();
+                        pending_reserved = false;
+                    }
+                    if (expiry_reserved) {
+                        expiry_heap_.pop_back();
+                        expiry_reserved = false;
+                    }
+                    if (pending_entry != pending_.end() && pending_entry->second.empty()) {
+                        pending_.erase(pending_entry);
+                    }
                 }
                 return receipt;
             } catch (...) {
-                pending.pop_back();
+                rollback_admission();
                 throw;
             }
         }
 
+        Result<void, OrderGroupError> ExecutionReplayState::create_oco_group(
+                const OcoGroupDefinition definition) {
+            using Outcome = Result<void, OrderGroupError>;
+            if (definition.id == OrderGroupId{}) {
+                return Outcome::failure(OrderGroupError::InvalidId);
+            }
+            if (definition.maximum_fill.scaled_units() == 0 ||
+                (definition.side != OrderSide::Buy && definition.side != OrderSide::Sell)) {
+                return Outcome::failure(OrderGroupError::InvalidCapacity);
+            }
+            if (const auto existing = oco_groups_.find(definition.id); existing != oco_groups_.end()) {
+                return existing->second.definition == definition
+                               ? Outcome::success()
+                               : Outcome::failure(OrderGroupError::ConflictingDefinition);
+            }
+            if (definition.reduce_only && !definition.deferred_activation) {
+                const auto market_request = OrderRequest::market(
+                        definition.instrument_id, definition.side, definition.maximum_fill);
+                if (!market_request) {
+                    return Outcome::failure(OrderGroupError::InvalidCapacity);
+                }
+                const auto request = market_request->with_reduce_only();
+                if (const auto error = reduce_only_admission_error(request)) {
+                    switch (*error) {
+                    case OrderSubmissionError::ReduceOnlyRequiresAccounting:
+                    case OrderSubmissionError::ReduceOnlyPositionUnavailable:
+                        return Outcome::failure(OrderGroupError::PositionUnavailable);
+                    case OrderSubmissionError::ReduceOnlyWrongSide:
+                        return Outcome::failure(OrderGroupError::WrongExitDirection);
+                    case OrderSubmissionError::ReduceOnlyExceedsAvailable:
+                        return Outcome::failure(OrderGroupError::InsufficientPosition);
+                    default:
+                        return Outcome::failure(OrderGroupError::MutationInProgress);
+                    }
+                }
+            }
+            const auto active_capacity = definition.deferred_activation ? Quantity{} : definition.maximum_fill;
+            oco_groups_.emplace(definition.id,
+                                OcoGroupState{.definition = definition, .filled = Quantity{}, .active_capacity = active_capacity, .members = {}, .first_member = OrderId{}});
+            return Outcome::success();
+        }
+
+        Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayState::submit_oco_member(
+                const OrderGroupId group_id, const OrderSubmissionId key, const OrderRequest &request,
+                const MarketTimestamp now, const ReplayContext &replay,
+                const bool defer_lifecycle_fee) {
+            using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            if (const auto accepted = orders_.accepted_order(key)) {
+                const auto membership = order_groups_.find(*accepted);
+                if (membership == order_groups_.end() || membership->second != group_id) {
+                    return Outcome::failure(OrderSubmissionError::InvalidOrderGroupMember);
+                }
+                return submit(key, request, now, replay, group_id,
+                              OrderLifecycleFeeKind::Accepted, nullptr, defer_lifecycle_fee);
+            }
+            if (const auto prior = orders_.retry_decision(key, request)) {
+                return *prior;
+            }
+            const auto reject_submission = [&](const OrderSubmissionError reason) -> Outcome {
+                const auto rejected = orders_.reject(key, request, reason);
+                if (!rejected && rejected.error() == reason) {
+                    const OrderLifecycleFeeEvent transition{
+                            .id = {.kind = OrderLifecycleFeeKind::Rejected, .source = key, .order_id = std::nullopt},
+                            .request = request,
+                            .before = nullptr,
+                            .after = nullptr,
+                            .requested_at = now,
+                            .effective_at = now,
+                            .closure_reason = OrderClosureReason::None,
+                    };
+                    const auto finalize = [] noexcept {};
+                    if (const auto fees = commit_lifecycle_transition(transition, replay, finalize);
+                        !fees) {
+                        static_cast<void>(orders_.rollback_latest_submission(key));
+                        return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
+                    }
+                }
+                return rejected;
+            };
+            const auto group = oco_groups_.find(group_id);
+            if (group == oco_groups_.end()) {
+                return reject_submission(OrderSubmissionError::UnknownOrderGroup);
+            }
+            const auto &definition = group->second.definition;
+            if (request.instrument_id() != definition.instrument_id || request.side() != definition.side ||
+                request.reduce_only() != definition.reduce_only ||
+                request.quantity().scaled_units() > definition.maximum_fill.scaled_units()) {
+                return reject_submission(OrderSubmissionError::InvalidOrderGroupMember);
+            }
+            if (group->second.filled.scaled_units() >= definition.maximum_fill.scaled_units()) {
+                return reject_submission(OrderSubmissionError::OrderGroupCapacityReached);
+            }
+
+            if (definition.reduce_only && !definition.deferred_activation) {
+                Quantity open_members{};
+                for (const auto member : group->second.members) {
+                    const auto existing = orders_.find(member);
+                    if (!existing || is_terminal(existing->status())) {
+                        continue;
+                    }
+                    const auto total = open_members.checked_add(existing->open_quantity());
+                    if (!total) {
+                        return reject_submission(OrderSubmissionError::ReduceOnlyExceedsAvailable);
+                    }
+                    open_members = *total;
+                }
+                const auto remaining = definition.maximum_fill.checked_subtract(group->second.filled);
+                if (!remaining) {
+                    return reject_submission(OrderSubmissionError::OrderGroupCapacityReached);
+                }
+                const auto current_units = open_members.scaled_units() < remaining->scaled_units()
+                                                   ? open_members.scaled_units()
+                                                   : remaining->scaled_units();
+                const auto possible_total = open_members.checked_add(request.quantity());
+                if (!possible_total) {
+                    return reject_submission(OrderSubmissionError::ReduceOnlyExceedsAvailable);
+                }
+                const auto next_units = possible_total->scaled_units() < remaining->scaled_units()
+                                                ? possible_total->scaled_units()
+                                                : remaining->scaled_units();
+                const auto additional = next_units - current_units;
+                if (additional != 0) {
+                    const auto additional_quantity = Quantity::from_scaled_units(additional);
+                    if (!additional_quantity) {
+                        return reject_submission(OrderSubmissionError::OrderGroupCapacityReached);
+                    }
+                    const auto market_request = OrderRequest::market(
+                            definition.instrument_id, definition.side, *additional_quantity);
+                    if (!market_request) {
+                        return reject_submission(OrderSubmissionError::OrderGroupCapacityReached);
+                    }
+                    const auto additional_request = market_request->with_reduce_only();
+                    if (const auto error = reduce_only_admission_error(additional_request)) {
+                        return reject_submission(*error);
+                    }
+                }
+            }
+
+            if (group->second.members.size() == group->second.members.max_size()) {
+                return reject_submission(OrderSubmissionError::OrderIdsExhausted);
+            }
+            group->second.members.reserve(group->second.members.size() + 1);
+            const auto last = std::to_underlying(orders_.last_accepted_id());
+            if (last == std::numeric_limits<std::uint64_t>::max()) {
+                return reject_submission(OrderSubmissionError::OrderIdsExhausted);
+            }
+            const auto expected_id = OrderId{last + 1};
+            const auto [membership, inserted] = order_groups_.try_emplace(expected_id, group_id);
+            if (!inserted) {
+                return Outcome::failure(OrderSubmissionError::InProgress);
+            }
+            try {
+                const auto receipt = submit(key, request, now, replay, group_id,
+                                            OrderLifecycleFeeKind::Accepted, nullptr, defer_lifecycle_fee);
+                if (!receipt.has_value()) {
+                    order_groups_.erase(membership);
+                    return receipt;
+                }
+                const auto &receipt_value = receipt.value();
+                if (!receipt_value.is_new || !receipt_value.order_id.has_value()) {
+                    order_groups_.erase(membership);
+                    if (receipt_value.order_id.has_value()) {
+                        const auto existing = order_groups_.find(receipt_value.order_id.value());
+                        if (existing == order_groups_.end() || existing->second != group_id) {
+                            return Outcome::failure(OrderSubmissionError::InvalidOrderGroupMember);
+                        }
+                    }
+                    return receipt;
+                }
+                const auto accepted_id = receipt_value.order_id.value();
+                if (accepted_id != expected_id) {
+                    order_groups_.erase(membership);
+                    return Outcome::failure(OrderSubmissionError::InvalidOrderGroupMember);
+                }
+                group->second.members.push_back(expected_id);
+                if (group->second.first_member == OrderId{}) {
+                    group->second.first_member = expected_id;
+                }
+                return receipt;
+            } catch (...) {
+                order_groups_.erase(expected_id);
+                throw;
+            }
+        }
+
+        Result<void, OrderBracketError> ExecutionReplayState::create_bracket(
+                const BracketDefinition &definition, const MarketTimestamp now,
+                const ReplayContext &replay) {
+            using Outcome = Result<void, OrderBracketError>;
+            if (const auto existing = bracket_definitions_.find(definition.id);
+                existing != bracket_definitions_.end()) {
+                return existing->second == definition
+                               ? Outcome::success()
+                               : Outcome::failure(OrderBracketIssue::ConflictingDefinition);
+            }
+            if (ledger_ == nullptr) {
+                return Outcome::failure(OrderGroupError::PositionUnavailable);
+            }
+            const auto parent = orders_.find(definition.parent_order_id);
+            if (!parent || is_terminal(parent->status()) || parent->status() == OrderStatus::Contingent ||
+                parent->request().reduce_only() || parent->filled_quantity().scaled_units() != 0 ||
+                bracket_groups_by_parent_.contains(definition.parent_order_id)) {
+                return Outcome::failure(bracket_groups_by_parent_.contains(definition.parent_order_id)
+                                                ? OrderBracketIssue::ParentAlreadyBracketed
+                                                : OrderBracketIssue::InvalidParent);
+            }
+            const auto parent_key = orders_.submission_id(definition.parent_order_id);
+            const auto &parent_request = parent->request();
+            const auto expected_exit_side = parent_request.side() == OrderSide::Buy
+                                                    ? OrderSide::Sell
+                                                    : OrderSide::Buy;
+            const auto valid_exit = [&](const OrderRequest &request) noexcept {
+                return request.instrument_id() == parent_request.instrument_id() &&
+                       request.side() == expected_exit_side && request.reduce_only() &&
+                       request.quantity() == parent_request.quantity();
+            };
+            if (!parent_key || *parent_key == definition.first_exit_key ||
+                *parent_key == definition.second_exit_key ||
+                definition.first_exit_key == definition.second_exit_key ||
+                !valid_exit(definition.first_exit) || !valid_exit(definition.second_exit)) {
+                return Outcome::failure(OrderBracketIssue::InvalidChildren);
+            }
+            if (bracket_parents_by_group_.contains(definition.id)) {
+                return Outcome::failure(OrderBracketIssue::ConflictingDefinition);
+            }
+            if (orders_.retry_decision(definition.first_exit_key, definition.first_exit) ||
+                orders_.retry_decision(definition.second_exit_key, definition.second_exit)) {
+                return Outcome::failure(OrderBracketIssue::InvalidChildren);
+            }
+
+            // Allocate the final relationship nodes before accepting either child.
+            std::map<OrderId, OrderGroupId> staged_parent_link;
+            std::map<OrderGroupId, OrderId> staged_group_link;
+            std::map<OrderGroupId, BracketDefinition> staged_definition;
+            staged_parent_link.emplace(definition.parent_order_id, definition.id);
+            staged_group_link.emplace(definition.id, definition.parent_order_id);
+            staged_definition.emplace(definition.id, definition);
+
+            const OcoGroupDefinition group_definition{
+                    .id = definition.id,
+                    .instrument_id = parent_request.instrument_id(),
+                    .side = expected_exit_side,
+                    .maximum_fill = parent_request.quantity(),
+                    .reduce_only = true,
+                    .deferred_activation = true,
+            };
+            if (const auto declared = create_oco_group(group_definition); !declared) {
+                return Outcome::failure(declared.error());
+            }
+            const auto rollback_child = [&](const OrderSubmissionId key,
+                                            const std::optional<OrderId> id) noexcept {
+                if (id) {
+                    const auto order = orders_.find(*id);
+                    if (!order) {
+                        return false;
+                    }
+                    const auto ordinal = std::to_underlying(*id);
+                    if (ordinal == eligibility_barriers_.size()) {
+                        eligibility_barriers_.pop_back();
+                    }
+                    if (const auto pending = pending_.find(order->request().instrument_id());
+                        pending != pending_.end()) {
+                        const auto position = std::ranges::find(pending->second, *id, &PendingOrder::id);
+                        if (position != pending->second.end()) {
+                            pending->second.erase(position);
+                        }
+                        if (pending->second.empty()) {
+                            pending_.erase(pending);
+                        }
+                    }
+                    const auto expiry = std::ranges::find(expiry_heap_, *id, &ExpiringOrder::id);
+                    if (expiry != expiry_heap_.end()) {
+                        *expiry = expiry_heap_.back();
+                        expiry_heap_.pop_back();
+                        std::ranges::make_heap(expiry_heap_, EarlierExpiry{});
+                    }
+                    order_groups_.erase(*id);
+                }
+                return orders_.rollback_latest_submission(key);
+            };
+            const auto first = submit_oco_member(
+                    definition.id, definition.first_exit_key, definition.first_exit, now, replay, true);
+            if (!first) {
+                static_cast<void>(rollback_child(definition.first_exit_key, std::nullopt));
+                oco_groups_.erase(definition.id);
+                return Outcome::failure(first.error());
+            }
+            const auto first_id = first.value().order_id;
+            const auto second = submit_oco_member(
+                    definition.id, definition.second_exit_key, definition.second_exit, now, replay, true);
+            if (!second) {
+                static_cast<void>(rollback_child(definition.second_exit_key, std::nullopt));
+                static_cast<void>(rollback_child(definition.first_exit_key, first_id));
+                oco_groups_.erase(definition.id);
+                return Outcome::failure(second.error());
+            }
+            const auto second_id = second.value().order_id;
+            const auto first_order = first_id ? orders_.find(*first_id) : std::nullopt;
+            const auto second_order = second_id ? orders_.find(*second_id) : std::nullopt;
+            if (!first_id || !second_id || !first_order || !second_order) {
+                static_cast<void>(rollback_child(definition.second_exit_key, second_id));
+                static_cast<void>(rollback_child(definition.first_exit_key, first_id));
+                oco_groups_.erase(definition.id);
+                return Outcome::failure(OrderBracketIssue::InvalidChildren);
+            }
+            const std::array transitions{
+                    OrderLifecycleFeeEvent{
+                            .id = {.kind = OrderLifecycleFeeKind::Accepted, .source = definition.first_exit_key, .order_id = first_id},
+                            .request = first_order->request(),
+                            .before = nullptr,
+                            .after = std::addressof(*first_order),
+                            .requested_at = now,
+                            .effective_at = now,
+                            .closure_reason = OrderClosureReason::None,
+                    },
+                    OrderLifecycleFeeEvent{
+                            .id = {.kind = OrderLifecycleFeeKind::Accepted, .source = definition.second_exit_key, .order_id = second_id},
+                            .request = second_order->request(),
+                            .before = nullptr,
+                            .after = std::addressof(*second_order),
+                            .requested_at = now,
+                            .effective_at = now,
+                            .closure_reason = OrderClosureReason::None,
+                    },
+            };
+            const auto finalize = [&] noexcept {
+                static_cast<void>(bracket_groups_by_parent_.insert(
+                        staged_parent_link.extract(staged_parent_link.begin())));
+                static_cast<void>(bracket_parents_by_group_.insert(
+                        staged_group_link.extract(staged_group_link.begin())));
+                static_cast<void>(bracket_definitions_.insert(
+                        staged_definition.extract(staged_definition.begin())));
+            };
+            try {
+                if (const auto fees = commit_lifecycle_transitions(transitions, replay, finalize);
+                    !fees) {
+                    static_cast<void>(rollback_child(definition.second_exit_key, second_id));
+                    static_cast<void>(rollback_child(definition.first_exit_key, first_id));
+                    oco_groups_.erase(definition.id);
+                    return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
+                }
+            } catch (...) {
+                static_cast<void>(rollback_child(definition.second_exit_key, second_id));
+                static_cast<void>(rollback_child(definition.first_exit_key, first_id));
+                oco_groups_.erase(definition.id);
+                throw;
+            }
+            return Outcome::success();
+        }
+
+        std::optional<OrderSubmissionError> ExecutionReplayState::reduce_only_admission_error(
+                const OrderRequest &request) const noexcept {
+            if (ledger_ == nullptr) {
+                return OrderSubmissionError::ReduceOnlyRequiresAccounting;
+            }
+            const auto current = ledger_->position(request.instrument_id());
+            if (!current || current->side() == PositionSide::Flat) {
+                return OrderSubmissionError::ReduceOnlyPositionUnavailable;
+            }
+            const bool closes_position =
+                    (current->side() == PositionSide::Long && request.side() == OrderSide::Sell) ||
+                    (current->side() == PositionSide::Short && request.side() == OrderSide::Buy);
+            if (!closes_position) {
+                return OrderSubmissionError::ReduceOnlyWrongSide;
+            }
+
+            Quantity reserved{};
+            bool reservation_overflow = false;
+            orders_.visit_live_reduce_only_orders(
+                    request.instrument_id(), request.side(), std::nullopt,
+                    [&](const WorkingOrder &order) {
+                        if (reservation_overflow || order_groups_.contains(order.id())) {
+                            return;
+                        }
+                        const auto total = reserved.checked_add(order.open_quantity());
+                        if (!total) {
+                            reservation_overflow = true;
+                            return;
+                        }
+                        reserved = *total;
+                    });
+            if (reservation_overflow) {
+                return OrderSubmissionError::ReduceOnlyExceedsAvailable;
+            }
+            for (const auto &[id, group] : oco_groups_) {
+                static_cast<void>(id);
+                const auto &definition = group.definition;
+                if (!definition.reduce_only || definition.instrument_id != request.instrument_id() ||
+                    definition.side != request.side()) {
+                    continue;
+                }
+                if (group.active_capacity.scaled_units() == 0) {
+                    continue;
+                }
+                Quantity open_members{};
+                bool active = false;
+                for (const auto member : group.members) {
+                    const auto order = orders_.find(member);
+                    if (!order || is_terminal(order->status())) {
+                        continue;
+                    }
+                    active = true;
+                    const auto total_open = open_members.checked_add(order->open_quantity());
+                    if (!total_open) {
+                        return OrderSubmissionError::ReduceOnlyExceedsAvailable;
+                    }
+                    open_members = *total_open;
+                }
+                if (!active) {
+                    continue;
+                }
+                const auto remaining = group.active_capacity.checked_subtract(group.filled);
+                if (!remaining) {
+                    return OrderSubmissionError::ReduceOnlyExceedsAvailable;
+                }
+                const auto group_reservation = open_members.scaled_units() < remaining->scaled_units()
+                                                       ? open_members
+                                                       : *remaining;
+                const auto total = reserved.checked_add(group_reservation);
+                if (!total) {
+                    return OrderSubmissionError::ReduceOnlyExceedsAvailable;
+                }
+                reserved = *total;
+            }
+            const auto available = current->quantity().checked_subtract(reserved);
+            if (!available || request.quantity().scaled_units() > available->scaled_units()) {
+                return OrderSubmissionError::ReduceOnlyExceedsAvailable;
+            }
+            return std::nullopt;
+        }
+
+        ExecutionReplayState::ReduceOnlyCapacity ExecutionReplayState::reduce_only_capacity(
+                const WorkingOrder &order) const noexcept {
+            const auto &request = order.request();
+            if (!request.reduce_only()) {
+                if (const auto membership = order_groups_.find(order.id()); membership != order_groups_.end()) {
+                    const auto group = oco_groups_.find(membership->second);
+                    if (group == oco_groups_.end()) {
+                        return {.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+                    }
+                    const auto remaining = group->second.active_capacity.checked_subtract(
+                            group->second.filled);
+                    if (!remaining) {
+                        return {.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+                    }
+                    const auto units = remaining->scaled_units() < order.open_quantity().scaled_units()
+                                               ? remaining->scaled_units()
+                                               : order.open_quantity().scaled_units();
+                    const auto capacity = Quantity::from_scaled_units(units);
+                    return capacity ? ReduceOnlyCapacity{.position_can_be_reduced = true, .valid = true, .quantity = *capacity}
+                                    : ReduceOnlyCapacity{.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+                }
+                return {.position_can_be_reduced = true, .valid = true, .quantity = order.open_quantity()};
+            }
+            if (ledger_ == nullptr) {
+                return {.position_can_be_reduced = false, .valid = true, .quantity = Quantity{}};
+            }
+            const auto current = ledger_->position(request.instrument_id());
+            if (!current || current->side() == PositionSide::Flat) {
+                return {.position_can_be_reduced = false, .valid = true, .quantity = Quantity{}};
+            }
+            const bool closes_position =
+                    (current->side() == PositionSide::Long && request.side() == OrderSide::Sell) ||
+                    (current->side() == PositionSide::Short && request.side() == OrderSide::Buy);
+            if (!closes_position) {
+                return {.position_can_be_reduced = false, .valid = true, .quantity = Quantity{}};
+            }
+
+            Quantity reserved{};
+            const auto order_group = order_groups_.find(order.id());
+            bool reservation_overflow = false;
+            orders_.visit_live_reduce_only_orders(
+                    request.instrument_id(), request.side(), order.id(),
+                    [&](const WorkingOrder &earlier) {
+                        if (reservation_overflow || order_groups_.contains(earlier.id())) {
+                            return;
+                        }
+                        const auto total = reserved.checked_add(earlier.open_quantity());
+                        if (!total) {
+                            reservation_overflow = true;
+                            return;
+                        }
+                        reserved = *total;
+                    });
+            if (reservation_overflow) {
+                return {.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+            }
+            for (const auto &[group_id, group] : oco_groups_) {
+                if ((order_group != order_groups_.end() && order_group->second == group_id) ||
+                    !group.definition.reduce_only || group.definition.instrument_id != request.instrument_id() ||
+                    group.definition.side != request.side() || group.first_member == OrderId{} ||
+                    group.first_member >= order.id()) {
+                    continue;
+                }
+                Quantity open_members{};
+                bool active = false;
+                for (const auto member : group.members) {
+                    const auto earlier = orders_.find(member);
+                    if (!earlier || is_terminal(earlier->status())) {
+                        continue;
+                    }
+                    active = true;
+                    const auto total_open = open_members.checked_add(earlier->open_quantity());
+                    if (!total_open) {
+                        return {.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+                    }
+                    open_members = *total_open;
+                }
+                if (!active) {
+                    continue;
+                }
+                const auto remaining = group.active_capacity.checked_subtract(group.filled);
+                if (!remaining) {
+                    return {.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+                }
+                const auto group_reservation = open_members.scaled_units() < remaining->scaled_units()
+                                                       ? open_members
+                                                       : *remaining;
+                const auto total = reserved.checked_add(group_reservation);
+                if (!total) {
+                    return {.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+                }
+                reserved = *total;
+            }
+            const auto available = current->quantity().checked_subtract(reserved);
+            if (!available) {
+                return {.position_can_be_reduced = true, .valid = true, .quantity = Quantity{}};
+            }
+            auto available_units = available->scaled_units();
+            if (order_group != order_groups_.end()) {
+                const auto group = oco_groups_.find(order_group->second);
+                if (group == oco_groups_.end()) {
+                    return {.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+                }
+                const auto group_remaining = group->second.active_capacity.checked_subtract(
+                        group->second.filled);
+                if (!group_remaining) {
+                    return {.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+                }
+                available_units = std::min(group_remaining->scaled_units(), available_units);
+            }
+            const auto open_units = order.open_quantity().scaled_units();
+            const auto units = available_units < open_units ? available_units : open_units;
+            const auto capped = Quantity::from_scaled_units(units);
+            return capped ? ReduceOnlyCapacity{.position_can_be_reduced = true, .valid = true, .quantity = *capped}
+                          : ReduceOnlyCapacity{.position_can_be_reduced = true, .valid = false, .quantity = Quantity{}};
+        }
+
         Result<OrderCancelReceipt, OrderCancelError> ExecutionReplayState::cancel(
                 const OrderCancelRequestId request_id, const OrderId order_id,
-                const MarketTimestamp now, const ReplayContext &replay) {
+                const MarketTimestamp now, const ReplayContext &replay,
+                const OrderClosureReason closure_reason) {
             using Outcome = Result<OrderCancelReceipt, OrderCancelError>;
-            if (canceling_ || submitting_) {
+            if (canceling_) {
                 return Outcome::failure(OrderCancelError::MutationInProgress);
             }
-            struct CancellationGuard {
-                explicit CancellationGuard(bool &active) noexcept : active_{&active} {}
+            const BooleanFlagReset guard{canceling_};
 
-                CancellationGuard(const CancellationGuard &) = delete;
-                CancellationGuard &operator=(const CancellationGuard &) = delete;
-                CancellationGuard(CancellationGuard &&) = delete;
-                CancellationGuard &operator=(CancellationGuard &&) = delete;
-
-                ~CancellationGuard() noexcept { *active_ = false; }
-
-            private:
-                bool *active_;
-            };
-            canceling_ = true;
-            const CancellationGuard guard{canceling_};
-
-            if (const auto existing = cancel_requests_.find(request_id);
-                existing != cancel_requests_.end()) {
+            if (const auto existing = cancel_requests_.find(request_id); existing != cancel_requests_.end()) {
                 if (existing->second.order_id != order_id) {
                     return Outcome::failure(OrderCancelError::ConflictingRequest);
                 }
@@ -191,12 +1028,7 @@ namespace orvyquant {
             auto result = is_terminal(before->status())
                                   ? OrderCancelResult::TooLateToCancel
                                   : OrderCancelResult::Canceled;
-            auto receipt = OrderCancelReceipt{
-                    .request_id = request_id,
-                    .order_id = order_id,
-                    .result = result,
-                    .is_new = true,
-            };
+            OrderCancelReceipt receipt{.request_id = request_id, .order_id = order_id, .result = result, .is_new = true};
             const auto decision = cancel_requests_.emplace(
                                                           request_id, CancelDecision{.order_id = order_id, .receipt = receipt})
                                           .first;
@@ -204,7 +1036,7 @@ namespace orvyquant {
                 std::optional<OrderSubmissions::PreparedOrderClosure> prepared;
                 if (result == OrderCancelResult::Canceled) {
                     auto staged = orders_.prepare_close_order(
-                            order_id, false, OrderClosureReason::UserRequest, now);
+                            order_id, false, closure_reason, now);
                     if (!staged) {
                         cancel_requests_.erase(decision);
                         return Outcome::failure(OrderCancelError::MutationInProgress);
@@ -212,7 +1044,7 @@ namespace orvyquant {
                     prepared.emplace(std::move(staged).value());
                     if (!prepared->update()) {
                         result = OrderCancelResult::TooLateToCancel;
-                        receipt.result = result;
+                        receipt = OrderCancelReceipt{.request_id = request_id, .order_id = order_id, .result = result, .is_new = true};
                         decision->second.receipt = receipt;
                     }
                 }
@@ -224,12 +1056,44 @@ namespace orvyquant {
                     cancel_requests_.erase(decision);
                     return Outcome::failure(OrderCancelError::SchedulingRejected);
                 }
-                if (!replay.schedule(*report_event)) {
+                const OrderLifecycleFeeEvent requested{
+                        .id = {.kind = OrderLifecycleFeeKind::CancellationRequested, .source = request_id, .order_id = order_id},
+                        .request = before->request(),
+                        .before = std::addressof(*before),
+                        .after = std::addressof(*before),
+                        .requested_at = now,
+                        .effective_at = now,
+                        .closure_reason = closure_reason,
+                };
+                const OrderLifecycleFeeEvent effective{
+                        .id = {.kind = OrderLifecycleFeeKind::CancellationEffective, .source = request_id, .order_id = order_id},
+                        .request = before->request(),
+                        .before = std::addressof(*before),
+                        .after = std::addressof(prepared ? prepared->after() : *before),
+                        .requested_at = now,
+                        .effective_at = now,
+                        .closure_reason = prepared ? prepared->after().closure_reason()
+                                                   : before->closure_reason(),
+                };
+                const std::array transitions{requested, effective};
+                const auto finalize = [&] noexcept {
+                    if (!replay.schedule(*report_event)) {
+                        std::terminate();
+                    }
+                    if (result == OrderCancelResult::Canceled && prepared) {
+                        prepared->commit();
+                        retire_expiry_order(order_id);
+                    }
+                };
+                const auto committed = result == OrderCancelResult::Canceled
+                                               ? commit_lifecycle_transitions(transitions, replay, finalize, 1)
+                                               : commit_lifecycle_transition(requested, replay, finalize, 1);
+                if (!committed) {
                     cancel_requests_.erase(decision);
-                    return Outcome::failure(OrderCancelError::SchedulingRejected);
-                }
-                if (result == OrderCancelResult::Canceled && prepared) {
-                    prepared->commit();
+                    return Outcome::failure(
+                            std::holds_alternative<ReplayScheduleError>(committed.error())
+                                    ? OrderCancelError::SchedulingRejected
+                                    : OrderCancelError::LifecycleFeePostingFailed);
                 }
                 return Outcome::success(receipt);
             } catch (...) {
@@ -239,36 +1103,47 @@ namespace orvyquant {
         }
 
         void ExecutionReplayState::expire_standing_quotes(const MarketTimestamp now) {
+            if (!standing_quote_age_.has_value() || !standing_quotes_.has_value()) {
+                return;
+            }
             while (!standing_by_observation_.empty()) {
                 const auto oldest = standing_by_observation_.begin();
-                const auto& [observed, instrument] = *oldest;
-                if (quote_age_within(observed, now, *standing_quote_age_)) {
+                const auto &[observed, instrument] = *oldest;
+                if (quote_age_within(observed, now, standing_quote_age_.value())) {
                     return;
                 }
-                standing_quotes_->erase(instrument);
+                standing_quotes_.value().erase(instrument);
                 standing_by_observation_.erase(oldest);
             }
         }
 
         void ExecutionReplayState::update_standing_quote(
-            const QuoteEvent& quote, const MarketTimestamp now, const bool usable) {
-            auto& cache = *standing_quotes_;
+                const QuoteEvent &quote, const MarketTimestamp now, const bool usable) {
+            if (!standing_quotes_.has_value()) {
+                return;
+            }
+            auto &cache = standing_quotes_.value();
             const auto instrument = quote.instrument_id;
             const auto previous = cache.find(instrument);
-            if (!usable || (standing_quote_age_ && !quote_age_within(quote.timestamp, now, *standing_quote_age_))) {
+            if (!usable || (standing_quote_age_.has_value() &&
+                            !quote_age_within(quote.timestamp, now, standing_quote_age_.value()))) {
                 if (previous != cache.end()) {
                     standing_by_observation_.erase({previous->second.timestamp, instrument});
                     cache.erase(previous);
                 }
                 return;
             }
-            if (standing_quote_age_ && previous != cache.end() && previous->second.timestamp != quote.timestamp) {
+            if (standing_quote_age_.has_value() && previous != cache.end() &&
+                previous->second.timestamp != quote.timestamp) {
                 // Reuse the index node when an instrument receives a new observation.
                 auto entry = standing_by_observation_.extract({previous->second.timestamp, instrument});
+                if (entry.empty()) {
+                    return;
+                }
                 entry.value().first = quote.timestamp;
                 standing_by_observation_.insert(std::move(entry));
             }
-            if (!standing_quote_age_ || previous != cache.end()) {
+            if (!standing_quote_age_.has_value() || previous != cache.end()) {
                 cache.insert_or_assign(instrument, quote);
                 return;
             }
@@ -281,8 +1156,8 @@ namespace orvyquant {
             }
         }
 
-        std::optional<InstrumentId> ExecutionReplayState::observed_instrument(const ReplayEvent& event) {
-            return std::visit([]<typename Payload>(const Payload& payload) -> std::optional<InstrumentId> {
+        std::optional<InstrumentId> ExecutionReplayState::observed_instrument(const ReplayEvent &event) {
+            return std::visit([]<typename Payload>(const Payload &payload) -> std::optional<InstrumentId> {
                 if constexpr (std::same_as<Payload, BarEvent>) {
                     return payload.instrument_id();
                 } else if constexpr (std::same_as<Payload, MarketEvent> ||
@@ -293,45 +1168,117 @@ namespace orvyquant {
                 } else {
                     return std::nullopt;
                 }
-            }, event.payload());
+            },
+                              event.payload());
         }
 
         Result<void, ExecutionReplayError> ExecutionReplayState::apply(
-            const Fill& fill, const WorkingOrder& order, const ExecutionId execution,
-            const MarketTimestamp now, const ReplayContext& replay) {
+                const Fill &fill, const WorkingOrder &order, const ExecutionId execution,
+                const MarketTimestamp now, const ReplayContext &replay,
+                const OrderClosureReason cancel_reason) {
             using Outcome = Result<void, ExecutionReplayError>;
+            auto effective_cancel_reason = cancel_reason;
             const auto request = order.request();
             const auto limit = request.limit_price();
             const auto price = fill.price().scaled_units();
             if (fill.execution_id() != execution || fill.executed_at() != now ||
                 fill.order_id() != order.id() || fill.instrument_id() != request.instrument_id() ||
                 fill.side() != request.side() ||
+                (request.is_stop() && !order.is_triggered()) ||
                 fill.quantity().scaled_units() > order.open_quantity().scaled_units() ||
                 (limit && (request.side() == OrderSide::Buy ? price > limit->scaled_units()
-                                                           : price < limit->scaled_units()))) {
+                                                            : price < limit->scaled_units()))) {
                 return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+            }
+            if (request.reduce_only()) {
+                const auto capacity = reduce_only_capacity(order);
+                if (!capacity.position_can_be_reduced || !capacity.valid ||
+                    fill.quantity().scaled_units() > capacity.quantity.scaled_units()) {
+                    return Outcome::failure(ApplyFillError::ReduceOnlyViolation);
+                }
+            }
+            auto *group_state = static_cast<OcoGroupState *>(nullptr);
+            auto group_filled_after = Quantity{};
+            std::span<const OrderId> group_members;
+            if (const auto membership = order_groups_.find(order.id()); membership != order_groups_.end()) {
+                const auto group = oco_groups_.find(membership->second);
+                if (group == oco_groups_.end()) {
+                    return Outcome::failure(ApplyFillError::OrderGroupCapacityExceeded);
+                }
+                group_state = &group->second;
+                const auto total = group_state->filled.checked_add(fill.quantity());
+                if (!total || total->scaled_units() >
+                                      group_state->definition.maximum_fill.scaled_units()) {
+                    return Outcome::failure(ApplyFillError::OrderGroupCapacityExceeded);
+                }
+                group_filled_after = *total;
+                if (total->scaled_units() == group_state->definition.maximum_fill.scaled_units()) {
+                    group_members = group_state->members;
+                    if (order.open_quantity().scaled_units() > fill.quantity().scaled_units()) {
+                        effective_cancel_reason = OrderClosureReason::OcoGroup;
+                    }
+                }
             }
 
             // Queue first so successful application cannot lose its report to an allocation
             // failure. If application fails, replay stops before delivering the report.
-            const auto report = ReplayEvent::from_payload(fill, now).value();
-            if (const auto queued = replay.schedule(report); !queued) {
+            const auto report = ReplayEvent::from_payload(fill, now);
+            if (!report.has_value()) {
+                return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+            }
+            if (const auto queued = replay.schedule(report.value()); !queued) {
                 return Outcome::failure(queued.error());
             }
-            auto prepared = orders_.prepare_fill(fill);
+            auto prepared = orders_.prepare_fill(
+                    fill, effective_cancel_reason != OrderClosureReason::None, effective_cancel_reason,
+                    group_members, OrderClosureReason::OcoGroup);
             if (!prepared) {
                 return Outcome::failure(prepared.error());
             }
-            auto& staged = prepared.value();
+            auto &staged = prepared.value();
             if (staged.application() == FillApplication::AlreadyApplied) {
                 return Outcome::success();
             }
+            auto order_visibility = stage_order_update_visibility(
+                    staged.closure_reports(),
+                    [&staged](const OrderUpdate &update) -> const WorkingOrder & {
+                        const auto id = update.order_id();
+                        const auto *after = id ? staged.after_order(*id) : nullptr;
+                        if (after == nullptr) {
+                            throw std::logic_error(
+                                    "Staged order report has no post-transition state");
+                        }
+                        return *after;
+                    });
+            for (const auto &update : staged.closure_reports()) {
+                const auto lifecycle_report = ReplayEvent::from_payload(update, now);
+                if (!lifecycle_report.has_value()) {
+                    return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                }
+                if (const auto queued = replay.schedule(lifecycle_report.value()); !queued) {
+                    return Outcome::failure(queued.error());
+                }
+            }
             auto visibility = stage_visibility(fill, staged.before(), staged.after());
             staged.commit();
+            if (is_terminal(staged.after().status())) {
+                retire_expiry_order(staged.after().id());
+            }
+            for (const auto &update : staged.closure_reports()) {
+                if (const auto id = update.order_id()) {
+                    if (*id != staged.after().id()) {
+                        retire_expiry_order(*id);
+                    }
+                }
+            }
+            if (group_state != nullptr) {
+                group_state->filled = group_filled_after;
+            }
+            order_visibility.commit();
             visibility.commit();
             return Outcome::success();
         }
 
-    }  // namespace detail
+    } // namespace detail
 
-}  // namespace orvyquant
+} // namespace orvyquant

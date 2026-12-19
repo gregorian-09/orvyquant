@@ -10,6 +10,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -25,7 +26,7 @@ namespace orvyquant {
     /// Selects the first feed in the declared order for otherwise ambiguous ties.
     struct DeclaredReplayFeedPriority {
         [[nodiscard]] std::optional<ReplayFeedId> operator()(
-            const std::span<const ReplayFeedHead> tied_heads) const noexcept {
+                const std::span<const ReplayFeedHead> tied_heads) const noexcept {
             if (tied_heads.empty()) {
                 return std::nullopt;
             }
@@ -36,7 +37,7 @@ namespace orvyquant {
     /// Stops when two or more feeds have indistinguishable availability times.
     struct RejectAmbiguousReplayFeedOrder {
         [[nodiscard]] std::optional<ReplayFeedId> operator()(
-            const std::span<const ReplayFeedHead> tied_heads) const noexcept {
+                const std::span<const ReplayFeedHead> tied_heads) const noexcept {
             if (tied_heads.size() != 1) {
                 return std::nullopt;
             }
@@ -46,7 +47,7 @@ namespace orvyquant {
 
     /// A custom policy chooses one of the currently tied feed heads, or rejects the tie.
     template <typename Policy>
-    concept ReplayFeedOrderingPolicy = requires(Policy& policy, std::span<const ReplayFeedHead> tied_heads) {
+    concept ReplayFeedOrderingPolicy = requires(Policy &policy, std::span<const ReplayFeedHead> tied_heads) {
         { std::invoke(policy, tied_heads) } -> std::same_as<std::optional<ReplayFeedId>>;
     };
 
@@ -58,20 +59,20 @@ namespace orvyquant {
          * @param event Event owned by the merge cursor.
          * @param position Feed ID and zero-based source row.
          */
-        ReplayFeedEventProxy(const ReplayEvent& event, const ReplayFeedPosition position) noexcept
+        ReplayFeedEventProxy(const ReplayEvent &event, const ReplayFeedPosition position) noexcept
             : event_{&event}, position_{position} {}
 
         /// Returns the borrowed event; it remains valid until the merge iterator advances.
-        [[nodiscard]] const ReplayEvent& get() const noexcept { return *event_; }
+        [[nodiscard]] const ReplayEvent &get() const noexcept { return *event_; }
 
         /// Returns the source row associated with the borrowed event.
         [[nodiscard]] ReplayFeedPosition source_position() const noexcept { return position_; }
 
-        operator const ReplayEvent&() const & noexcept { return *event_; }
-        operator const ReplayEvent&() const && noexcept { return *event_; }
+        operator const ReplayEvent &() const & noexcept { return *event_; }
+        operator const ReplayEvent &() const && noexcept { return *event_; }
 
     private:
-        const ReplayEvent* event_;
+        const ReplayEvent *event_;
         ReplayFeedPosition position_;
     };
 
@@ -83,17 +84,25 @@ namespace orvyquant {
             using Iterator = std::ranges::iterator_t<Range>;
             using Sentinel = std::ranges::sentinel_t<Range>;
 
-            ReplayFeedCursor(Range& range, const ReplayFeedId id)
+            ReplayFeedCursor(Range &range, const ReplayFeedId id)
                 : iterator_{std::ranges::begin(range)}, sentinel_{std::ranges::end(range)}, id_{id} {}
 
-            [[nodiscard]] bool initialize(std::optional<ReplayFeedMergeDiagnostic>& error) {
+            [[nodiscard]] bool initialize(std::optional<ReplayFeedMergeDiagnostic> &error) {
                 if (iterator_ == sentinel_) {
                     return true;
                 }
                 return load_next(std::nullopt, error);
             }
 
-            [[nodiscard]] bool advance(std::optional<ReplayFeedMergeDiagnostic>& error) {
+            [[nodiscard]] bool advance(std::optional<ReplayFeedMergeDiagnostic> &error) {
+                if (!current_) {
+                    error = ReplayFeedMergeDiagnostic{
+                            .issue = ReplayFeedMergeIssue::AvailabilityRegression,
+                            .available_at = MarketTimestamp{},
+                            .source = position(),
+                            .competing_feeds = 0};
+                    return false;
+                }
                 const auto previous_time = current_->available_at();
                 ++iterator_;
                 if (iterator_ == sentinel_) {
@@ -102,8 +111,7 @@ namespace orvyquant {
                 }
                 if (row_ == std::numeric_limits<std::uint64_t>::max()) {
                     error = ReplayFeedMergeDiagnostic{
-                        ReplayFeedMergeIssue::RowSequenceExhausted, previous_time,
-                        ReplayFeedPosition{id_, row_}, 0};
+                            .issue = ReplayFeedMergeIssue::RowSequenceExhausted, .available_at = previous_time, .source = ReplayFeedPosition{.feed = id_, .row = row_}, .competing_feeds = 0};
                     current_.reset();
                     return false;
                 }
@@ -112,17 +120,22 @@ namespace orvyquant {
             }
 
             [[nodiscard]] bool has_event() const noexcept { return current_.has_value(); }
-            [[nodiscard]] const ReplayEvent& event() const noexcept { return *current_; }
-            [[nodiscard]] ReplayFeedPosition position() const noexcept { return ReplayFeedPosition{id_, row_}; }
+            [[nodiscard]] const ReplayEvent &event() const noexcept {
+                if (!current_) {
+                    std::terminate();
+                }
+                return *current_;
+            }
+            [[nodiscard]] ReplayFeedPosition position() const noexcept { return ReplayFeedPosition{.feed = id_, .row = row_}; }
 
         private:
             [[nodiscard]] bool load_next(const std::optional<MarketTimestamp> previous_time,
-                                         std::optional<ReplayFeedMergeDiagnostic>& error) {
-                auto&& entry = *iterator_;
-                const ReplayEvent& event = std::forward<decltype(entry)>(entry);
+                                         std::optional<ReplayFeedMergeDiagnostic> &error) {
+                auto &&entry = *iterator_;
+                const ReplayEvent &event = std::forward<decltype(entry)>(entry);
                 if (previous_time && event.available_at() < *previous_time) {
                     error = ReplayFeedMergeDiagnostic{
-                        ReplayFeedMergeIssue::AvailabilityRegression, event.available_at(), position(), 0};
+                            ReplayFeedMergeIssue::AvailabilityRegression, event.available_at(), position(), 0};
                     return false;
                 }
                 current_ = event;
@@ -136,7 +149,7 @@ namespace orvyquant {
             std::optional<ReplayEvent> current_;
         };
 
-    }  // namespace detail
+    } // namespace detail
 
     /**
      * @brief Lazily merges several ordered feeds by availability time.
@@ -170,38 +183,39 @@ namespace orvyquant {
             using difference_type = std::ptrdiff_t;
 
             Iterator() = default;
-            explicit Iterator(ReplayFeedMerge& owner) noexcept : owner_{&owner} {}
+            explicit Iterator(ReplayFeedMerge &owner) noexcept : owner_{&owner} {}
 
             [[nodiscard]] ReplayFeedEventProxy operator*() const noexcept {
                 return owner_->current_proxy();
             }
 
-            Iterator& operator++() {
+            Iterator &operator++() {
                 owner_->advance();
                 return *this;
             }
 
             void operator++(int) { ++*this; }
 
-            friend bool operator==(const Iterator& iterator, Sentinel) noexcept {
+            friend bool operator==(const Iterator &iterator, Sentinel /*unused*/) noexcept {
                 return !iterator.owner_ || iterator.owner_->at_end();
             }
 
-            friend bool operator==(Sentinel sentinel, const Iterator& iterator) noexcept {
+            friend bool operator==(Sentinel sentinel, const Iterator &iterator) noexcept {
                 return iterator == sentinel;
             }
 
         private:
-            ReplayFeedMerge* owner_{};
+            ReplayFeedMerge *owner_{};
         };
 
-        explicit ReplayFeedMerge(Policy policy, Ranges&... ranges)
+        explicit ReplayFeedMerge(Policy policy, Ranges &...ranges)
             : ReplayFeedMerge(std::move(policy), std::index_sequence_for<Ranges...>{}, ranges...) {}
 
-        ReplayFeedMerge(const ReplayFeedMerge&) = delete;
-        ReplayFeedMerge& operator=(const ReplayFeedMerge&) = delete;
-        ReplayFeedMerge(ReplayFeedMerge&&) = delete;
-        ReplayFeedMerge& operator=(ReplayFeedMerge&&) = delete;
+        ReplayFeedMerge(const ReplayFeedMerge &) = delete;
+        ReplayFeedMerge &operator=(const ReplayFeedMerge &) = delete;
+        ReplayFeedMerge(ReplayFeedMerge &&) = delete;
+        ReplayFeedMerge &operator=(ReplayFeedMerge &&) = delete;
+        ~ReplayFeedMerge() = default;
 
         /// Initializes the feed heads and returns the single-pass merge iterator.
         [[nodiscard]] Iterator begin() {
@@ -221,7 +235,7 @@ namespace orvyquant {
         }
 
         /// Returns the first feed-order error encountered, if any.
-        [[nodiscard]] const std::optional<ReplayFeedMergeDiagnostic>& merge_error() const noexcept {
+        [[nodiscard]] const std::optional<ReplayFeedMergeDiagnostic> &merge_error() const noexcept {
             return error_;
         }
 
@@ -229,7 +243,7 @@ namespace orvyquant {
 
     private:
         template <std::size_t... Indices>
-        ReplayFeedMerge(Policy policy, std::index_sequence<Indices...>, Ranges&... ranges)
+        ReplayFeedMerge(Policy policy, std::index_sequence<Indices...> /*unused*/, Ranges &...ranges)
             : policy_{std::move(policy)},
               cursors_{detail::ReplayFeedCursor<Ranges>{ranges, ReplayFeedId{static_cast<std::uint32_t>(Indices)}}...},
               feed_order_{ReplayFeedId{static_cast<std::uint32_t>(Indices)}...} {}
@@ -242,7 +256,7 @@ namespace orvyquant {
         }
 
         template <std::size_t... Indices>
-        void initialize_cursors(std::index_sequence<Indices...>) {
+        void initialize_cursors(std::index_sequence<Indices...> /*unused*/) {
             bool valid = true;
             ((valid = valid && std::get<Indices>(cursors_).initialize(error_)), ...);
             if (!valid) {
@@ -262,8 +276,8 @@ namespace orvyquant {
         }
 
         template <std::size_t Index>
-        void consider_head(std::optional<MarketTimestamp>& next_time) {
-            const auto& cursor = std::get<Index>(cursors_);
+        void consider_head(std::optional<MarketTimestamp> &next_time) {
+            const auto &cursor = std::get<Index>(cursors_);
             if (!cursor.has_event()) {
                 return;
             }
@@ -273,12 +287,12 @@ namespace orvyquant {
                 tied_count_ = 0;
             }
             if (at == *next_time) {
-                tied_heads_[tied_count_++] = ReplayFeedHead{cursor.position()};
+                tied_heads_.at(tied_count_++) = ReplayFeedHead{cursor.position()};
             }
         }
 
         template <std::size_t... Indices>
-        void collect_heads(std::optional<MarketTimestamp>& next_time, std::index_sequence<Indices...>) {
+        void collect_heads(std::optional<MarketTimestamp> &next_time, std::index_sequence<Indices...> /*unused*/) {
             (consider_head<Indices>(next_time), ...);
         }
 
@@ -300,27 +314,26 @@ namespace orvyquant {
             }
             if (!choice) {
                 error_ = ReplayFeedMergeDiagnostic{
-                    ReplayFeedMergeIssue::AmbiguousTie, *next_time,
-                    tied_heads_[0].position, tied_count_};
+                        ReplayFeedMergeIssue::AmbiguousTie, *next_time,
+                        tied_heads_[0].position, tied_count_};
                 return;
             }
             const std::span<const ReplayFeedHead> tied_span{tied_heads_.data(), tied_count_};
             const auto chosen = std::ranges::find_if(
-                tied_span,
-                [choice](const ReplayFeedHead& head) { return head.position.feed == *choice; });
+                    tied_span,
+                    [choice](const ReplayFeedHead &head) { return head.position.feed == *choice; });
             if (chosen == tied_span.end()) {
                 error_ = ReplayFeedMergeDiagnostic{
-                    ReplayFeedMergeIssue::InvalidPolicyChoice, *next_time,
-                    tied_heads_[0].position, tied_count_};
+                        ReplayFeedMergeIssue::InvalidPolicyChoice, *next_time,
+                        tied_heads_[0].position, tied_count_};
                 return;
             }
             selected_ = *choice;
             selected_position_ = chosen->position;
             selected_event_ = event_for_feed(choice->value());
-            if (!selected_event_) {
+            if (selected_event_ == nullptr) {
                 error_ = ReplayFeedMergeDiagnostic{
-                    ReplayFeedMergeIssue::InvalidPolicyChoice, *next_time,
-                    selected_position_, tied_count_};
+                        .issue = ReplayFeedMergeIssue::InvalidPolicyChoice, .available_at = *next_time, .source = selected_position_, .competing_feeds = tied_count_};
                 selected_.reset();
             }
         }
@@ -329,12 +342,16 @@ namespace orvyquant {
             if (at_end()) {
                 return;
             }
+            if (!selected_) {
+                return;
+            }
             if (!advance_cursor(selected_->value())) {
                 if (!error_) {
                     error_ = ReplayFeedMergeDiagnostic{
-                        ReplayFeedMergeIssue::AvailabilityRegression,
-                        selected_event_ ? selected_event_->available_at() : MarketTimestamp{},
-                        selected_position_, 0};
+                            .issue = ReplayFeedMergeIssue::AvailabilityRegression,
+                            .available_at = (selected_event_ != nullptr) ? selected_event_->available_at() : MarketTimestamp{},
+                            .source = selected_position_,
+                            .competing_feeds = 0};
                 }
                 selected_.reset();
                 selected_event_ = nullptr;
@@ -350,11 +367,11 @@ namespace orvyquant {
         }
 
         template <std::size_t Index = 0>
-        [[nodiscard]] const ReplayEvent* event_for_feed(const std::uint32_t feed) const noexcept {
+        [[nodiscard]] const ReplayEvent *event_for_feed(const std::uint32_t feed) const noexcept {
             if constexpr (Index == feed_count_) {
                 return nullptr;
             } else if (feed == Index) {
-                const auto& cursor = std::get<Index>(cursors_);
+                const auto &cursor = std::get<Index>(cursors_);
                 return cursor.has_event() ? &cursor.event() : nullptr;
             } else {
                 return event_for_feed<Index + 1>(feed);
@@ -366,7 +383,7 @@ namespace orvyquant {
         std::array<ReplayFeedId, feed_count_> feed_order_;
         std::array<ReplayFeedHead, feed_count_> tied_heads_{};
         ReplayFeedPosition selected_position_{};
-        const ReplayEvent* selected_event_{};
+        const ReplayEvent *selected_event_{};
         std::size_t tied_count_{};
         std::optional<ReplayFeedId> selected_;
         std::optional<ReplayFeedMergeDiagnostic> error_;
@@ -380,7 +397,7 @@ namespace orvyquant {
      */
     template <ReplayEventRange... Ranges>
         requires(sizeof...(Ranges) > 0)
-    [[nodiscard]] auto merge_replay_feeds(Ranges&... ranges) {
+    [[nodiscard]] auto merge_replay_feeds(Ranges &...ranges) {
         return ReplayFeedMerge<DeclaredReplayFeedPriority, Ranges...>{DeclaredReplayFeedPriority{}, ranges...};
     }
 
@@ -392,16 +409,16 @@ namespace orvyquant {
      */
     template <ReplayFeedOrderingPolicy Policy, ReplayEventRange... Ranges>
         requires(sizeof...(Ranges) > 0)
-    [[nodiscard]] auto merge_replay_feeds(Policy policy, Ranges&... ranges) {
+    [[nodiscard]] auto merge_replay_feeds(Policy policy, Ranges &...ranges) {
         return ReplayFeedMerge<Policy, Ranges...>{std::move(policy), ranges...};
     }
 
     template <typename Range>
-    concept ReplayFeedMergeRange = requires(Range& range) {
+    concept ReplayFeedMergeRange = requires(Range &range) {
         { range.declared_feed_order() } -> std::same_as<std::span<const ReplayFeedId>>;
-        { range.merge_error() } -> std::same_as<const std::optional<ReplayFeedMergeDiagnostic>&>;
+        { range.merge_error() } -> std::same_as<const std::optional<ReplayFeedMergeDiagnostic> &>;
     };
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif
