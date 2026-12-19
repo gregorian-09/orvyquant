@@ -4,6 +4,7 @@
 #include "orvyquant/domain/headers/accounting/cash_balance.hpp"
 #include "orvyquant/domain/headers/accounting/cash_posting.hpp"
 #include "orvyquant/domain/headers/accounting/fee_posting.hpp"
+#include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
 #include "orvyquant/domain/headers/accounting/money.hpp"
 #include "orvyquant/domain/headers/accounting/lifecycle_posting.hpp"
 #include "orvyquant/domain/headers/accounting/position.hpp"
@@ -31,20 +32,33 @@
 namespace orvyquant {
 
     /// Outcome of recording a trade in the ledger.
-    enum class TradePostingStatus : std::uint8_t { Applied, AlreadyApplied };
+    enum class TradePostingStatus : std::uint8_t { Applied,
+                                                   AlreadyApplied };
+    /// Result of recording the postings for one order lifecycle fee event.
+    enum class OrderLifecycleFeePostingStatus : std::uint8_t { Applied,
+                                                               AlreadyApplied };
+
+    /// Fees prepared for one lifecycle event within a larger atomic transition.
+    struct OrderLifecycleFeePostingBatch {
+        OrderLifecycleFeeEventId id;  ///< Stable identity for this lifecycle event.
+        MarketTimestamp effective_at; ///< Simulated time when the transition takes effect.
+        std::vector<FeePosting> fees; ///< Proposals attributed to this event.
+    };
 
     /// Errors in linking a trade to its cash movement or portfolio.
     enum class LedgerError : std::uint8_t {
-        WrongThread,           ///< The caller is outside the ledger's owner thread.
-        MutationInProgress,    ///< Another mutation is active on this ledger.
-        ConflictingExecution,  ///< The execution ID already has different trade details.
-        CashSourceMismatch,    ///< The cash movement does not identify the supplied fill.
-        CashBeforeExecution,   ///< The cash movement predates its execution.
-        CashPostingTimeMismatch, ///< Atomic execution accounting requires cash at execution time.
-        FeeOrderMismatch,      ///< A fee posting identifies a different order than the fill.
-        FeePostingTimeMismatch, ///< The fee is not posted at its declared effective time.
-        CashBalanceMissing,    ///< The ledger has no balance in the posting currency.
-        ConflictingLifecycleRevision, ///< A lifecycle identity was reused with different event or postings.
+        WrongThread,                       ///< The caller is outside the ledger's owner thread.
+        MutationInProgress,                ///< Another mutation is active on this ledger.
+        ConflictingExecution,              ///< The execution ID already has different trade details.
+        CashSourceMismatch,                ///< The cash movement does not identify the supplied fill.
+        CashBeforeExecution,               ///< The cash movement predates its execution.
+        CashPostingTimeMismatch,           ///< Atomic execution accounting requires cash at execution time.
+        FeeOrderMismatch,                  ///< A fee posting identifies a different order than the fill.
+        FeePostingTimeMismatch,            ///< The fee is not posted at its declared effective time.
+        CashBalanceMissing,                ///< The ledger has no balance in the posting currency.
+        ConflictingLifecycleRevision,      ///< A lifecycle identity was reused with different event or postings.
+        ConflictingOrderLifecycleFeeEvent, ///< A fee event identity was reused with different postings.
+        FeeAttributionMismatch,            ///< A fee posting does not identify its lifecycle event's order or submission.
     };
 
     /// Reports the failing ledger, cash, or position check.
@@ -61,8 +75,11 @@ namespace orvyquant {
     class PortfolioLedger {
     public:
         PortfolioLedger() = default;
-        PortfolioLedger(const PortfolioLedger&) = delete;
-        PortfolioLedger& operator=(const PortfolioLedger&) = delete;
+        PortfolioLedger(const PortfolioLedger &) = delete;
+        PortfolioLedger &operator=(const PortfolioLedger &) = delete;
+        PortfolioLedger(PortfolioLedger &&) = delete;
+        PortfolioLedger &operator=(PortfolioLedger &&) = delete;
+        ~PortfolioLedger() = default;
 
         /**
          * @brief Opens a cash balance with the supplied currency and decimal scale.
@@ -80,26 +97,26 @@ namespace orvyquant {
         [[nodiscard]] std::optional<Position> position(InstrumentId instrument_id) const noexcept;
 
         /// Borrows a committed fill by execution ID, or returns empty outside the owner thread.
-        [[nodiscard]] const Fill* execution_fill(ExecutionId id) const & noexcept;
-        const Fill* execution_fill(ExecutionId) const && = delete;
+        [[nodiscard]] const Fill *execution_fill(ExecutionId id) const & noexcept;
+        [[nodiscard]] const Fill *execution_fill(ExecutionId) const && = delete;
 
         /// Returns a copy of an unsettled receivable or payable, if one remains open.
         [[nodiscard]] std::optional<LifecycleReceivableBalance> receivable(
-            const LifecycleEventKey& id) const;
+                const LifecycleEventKey &id) const;
 
         /// Returns a copy of an unsettled delivery or currency obligation, if still open.
         [[nodiscard]] std::optional<LifecycleDueObligation> obligation(
-            const LifecycleEventKey& id) const;
+                const LifecycleEventKey &id) const;
 
         /// Borrows an applied lifecycle event for exact audit or correction preparation.
-        [[nodiscard]] const InstrumentLifecycleEvent* lifecycle_event(
-            const LifecycleEventKey& id) const & noexcept;
-        const InstrumentLifecycleEvent* lifecycle_event(LifecycleEventKey) const && = delete;
+        [[nodiscard]] const InstrumentLifecycleEvent *lifecycle_event(
+                const LifecycleEventKey &id) const & noexcept;
+        [[nodiscard]] const InstrumentLifecycleEvent *lifecycle_event(LifecycleEventKey) const && = delete;
 
         /// Borrows the immutable posting plan committed for a lifecycle revision.
-        [[nodiscard]] const LifecyclePostingPlan* lifecycle_plan(
-            const LifecycleEventKey& id) const & noexcept;
-        const LifecyclePostingPlan* lifecycle_plan(LifecycleEventKey) const && = delete;
+        [[nodiscard]] const LifecyclePostingPlan *lifecycle_plan(
+                const LifecycleEventKey &id) const & noexcept;
+        [[nodiscard]] const LifecyclePostingPlan *lifecycle_plan(LifecycleEventKey) const && = delete;
 
         /**
          * @brief Atomically applies a prepared instrument lifecycle event.
@@ -113,13 +130,13 @@ namespace orvyquant {
          * A failure leaves cash, positions, due balances, and event history unchanged.
          */
         [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
-            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
-                                  const LifecyclePostingPlan& plan);
+        apply_lifecycle_event(const InstrumentLifecycleEvent &event,
+                              const LifecyclePostingPlan &plan);
 
         [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
-            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
-                                  const LifecyclePostingPlan& plan,
-                                  MarketTimestamp applied_at);
+        apply_lifecycle_event(const InstrumentLifecycleEvent &event,
+                              const LifecyclePostingPlan &plan,
+                              MarketTimestamp applied_at);
 
         /**
          * @brief Commits prepared model state inside the lifecycle transaction.
@@ -133,16 +150,13 @@ namespace orvyquant {
          * applied event commits. Exact retries do not commit a second proposal.
          */
         template <typename Finalize>
-            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize>&>
+            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize> &>
         [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
-            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
-                                  const LifecyclePostingPlan& plan, const MarketTimestamp applied_at,
-                                  Finalize&& finalize) {
+        apply_lifecycle_event(const InstrumentLifecycleEvent &event,
+                              const LifecyclePostingPlan &plan, const MarketTimestamp applied_at,
+                              const Finalize &finalize) {
             using Callback = std::remove_cvref_t<Finalize>;
-            return apply_lifecycle_transaction(event, plan, applied_at, nullptr,
-                [](const void* context) noexcept {
-                    std::invoke(*static_cast<const Callback*>(context));
-                }, std::addressof(finalize));
+            return apply_lifecycle_transaction(event, plan, applied_at, nullptr, [](const void *context) noexcept { std::invoke(*static_cast<const Callback *>(context)); }, std::addressof(finalize));
         }
 
         /**
@@ -154,9 +168,9 @@ namespace orvyquant {
          * @return Applied, AlreadyApplied, or an unchanged-state validation error.
          */
         [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
-            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
-                                  const LifecyclePostingPlan& plan, MarketTimestamp applied_at,
-                                  const InstrumentTermsCatalog& terms) {
+        apply_lifecycle_event(const InstrumentLifecycleEvent &event,
+                              const LifecyclePostingPlan &plan, MarketTimestamp applied_at,
+                              const InstrumentTermsCatalog &terms) {
             return apply_lifecycle_transaction(event, plan, applied_at, &terms);
         }
 
@@ -173,16 +187,13 @@ namespace orvyquant {
          * instrument's terms visible at this event's effective time.
          */
         template <typename Finalize>
-            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize>&>
+            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize> &>
         [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
-            apply_lifecycle_event(const InstrumentLifecycleEvent& event,
-                                  const LifecyclePostingPlan& plan, const MarketTimestamp applied_at,
-                                  const InstrumentTermsCatalog& terms, Finalize&& finalize) {
+        apply_lifecycle_event(const InstrumentLifecycleEvent &event,
+                              const LifecyclePostingPlan &plan, const MarketTimestamp applied_at,
+                              const InstrumentTermsCatalog &terms, const Finalize &finalize) {
             using Callback = std::remove_cvref_t<Finalize>;
-            return apply_lifecycle_transaction(event, plan, applied_at, &terms,
-                [](const void* context) noexcept {
-                    std::invoke(*static_cast<const Callback*>(context));
-                }, std::addressof(finalize));
+            return apply_lifecycle_transaction(event, plan, applied_at, &terms, [](const void *context) noexcept { std::invoke(*static_cast<const Callback *>(context)); }, std::addressof(finalize));
         }
 
         /**
@@ -194,7 +205,69 @@ namespace orvyquant {
          * The cash balance is unchanged if validation fails. Replay applies
          * delayed fees before delivering their `FeePosting` event to strategy code.
          */
-        [[nodiscard]] Result<void, TradePostingError> apply_fee(const FeePosting& fee) noexcept;
+        [[nodiscard]] Result<void, TradePostingError> apply_fee(const FeePosting &fee) noexcept;
+
+        /**
+         * @brief Atomically posts fees for one order lifecycle event and finalizes its transition.
+         * @param id Stable event identity used to make retries idempotent.
+         * @param fees Charges or rebates attributed to the accepted order or rejected submission.
+         * @param finalize No-throw callback that commits order and fee-model state.
+         * @return Applied, AlreadyApplied for identical event data, or the first validation failure.
+         * @throws std::bad_alloc If staging or audit history cannot be allocated.
+         *
+         * All cash changes, event history, and `finalize` commit under one
+         * ledger mutation guard. A rejected transaction leaves cash and history
+         * unchanged. An exact retry does not invoke `finalize` a second time.
+         */
+        template <std::ranges::input_range FeeRange, typename Finalize>
+            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize> &> &&
+                     std::same_as<std::ranges::range_value_t<FeeRange>, FeePosting>
+        [[nodiscard]] Result<OrderLifecycleFeePostingStatus, TradePostingError>
+        apply_order_lifecycle_fees(const OrderLifecycleFeeEventId id, const MarketTimestamp effective_at,
+                                   const MarketTimestamp applied_at,
+                                   FeeRange &&fees,
+                                   const Finalize &finalize) {
+            std::vector<FeePosting> retained;
+            if constexpr (std::same_as<std::remove_cvref_t<FeeRange>, std::vector<FeePosting>> &&
+                          !std::is_lvalue_reference_v<FeeRange>) {
+                retained = std::forward<FeeRange>(fees);
+            } else {
+                if constexpr (std::ranges::sized_range<FeeRange>) {
+                    retained.reserve(std::ranges::size(fees));
+                }
+                for (const auto &fee : fees) {
+                    retained.push_back(fee);
+                }
+            }
+            using Callback = std::remove_cvref_t<Finalize>;
+            return apply_order_lifecycle_fee_transaction(id, effective_at, applied_at, std::move(retained), [](const void *context) noexcept { std::invoke(*static_cast<const Callback *>(context)); }, std::addressof(finalize));
+        }
+
+        [[nodiscard]] Result<OrderLifecycleFeePostingStatus, TradePostingError>
+        apply_order_lifecycle_fees(OrderLifecycleFeeEventId id, MarketTimestamp effective_at,
+                                   MarketTimestamp applied_at,
+                                   std::span<const FeePosting> fees);
+
+        /**
+         * @brief Atomically posts multiple lifecycle-fee events with one state transition.
+         * @param events Stable event identities and their associated proposals.
+         * @param applied_at Current simulated time for due postings.
+         * @param finalize No-throw callback committing all related model and order state.
+         * @return Applied, AlreadyApplied for an exact full-batch retry, or the first validation error.
+         * @throws std::bad_alloc If event history or cash staging cannot be allocated.
+         *
+         * Either every event, due cash posting, and the finalizer commits, or none do.
+         * A partially repeated batch is rejected to prevent split lifecycle transactions.
+         */
+        template <typename Finalize>
+            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize> &>
+        [[nodiscard]] Result<OrderLifecycleFeePostingStatus, TradePostingError>
+        apply_order_lifecycle_fee_batches(std::vector<OrderLifecycleFeePostingBatch> events,
+                                          const MarketTimestamp applied_at,
+                                          const Finalize &finalize) {
+            using Callback = std::remove_cvref_t<Finalize>;
+            return apply_order_lifecycle_fee_batch_transaction(std::move(events), applied_at, [](const void *context) noexcept { std::invoke(*static_cast<const Callback *>(context)); }, std::addressof(finalize));
+        }
 
         /**
          * @brief Records one fill and its cash movement as a single transaction.
@@ -210,7 +283,7 @@ namespace orvyquant {
          * Each execution has one cash movement in this operation.
          */
         [[nodiscard]] Result<TradePostingStatus, TradePostingError> apply_trade(
-            const Fill& fill, const CashPosting& posting);
+                const Fill &fill, const CashPosting &posting);
 
         /**
          * @brief Atomically applies a fill, trade cash, and fees due at execution time.
@@ -226,7 +299,30 @@ namespace orvyquant {
          * allocation failure leaves all ledger state unchanged.
          */
         [[nodiscard]] Result<TradePostingStatus, TradePostingError> apply_trade_with_fees(
-            const Fill& fill, const CashPosting& posting, std::span<const FeePosting> fees);
+                const Fill &fill, const CashPosting &posting, std::span<const FeePosting> fees);
+
+        /**
+         * @brief Atomically applies a fill, its fees, and lifecycle fees caused by that fill.
+         * @param fill Accepted execution to record.
+         * @param posting Signed trade cash linked to this execution.
+         * @param fees Fees due at this execution and attributed to the filled order.
+         * @param lifecycle_fees Fee batches for orders closed by this fill.
+         * @param finalize Commits staged orders and fee-model state under the ledger guard.
+         * @return Applied, AlreadyApplied for an identical full transaction, or the first failure.
+         * @throws std::bad_alloc If cash staging or transaction history cannot be allocated.
+         *
+         * Trade cash, position, execution fees, lifecycle fees, order snapshots,
+         * and model proposals share one commit boundary.
+         */
+        template <typename Finalize>
+            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize> &>
+        [[nodiscard]] Result<TradePostingStatus, TradePostingError>
+        apply_trade_with_lifecycle_fees(
+                const Fill &fill, const CashPosting &posting, std::vector<FeePosting> fees,
+                std::vector<OrderLifecycleFeePostingBatch> lifecycle_fees, const Finalize &finalize) {
+            using Callback = std::remove_cvref_t<Finalize>;
+            return apply_trade_transaction(fill, posting, std::move(fees), std::move(lifecycle_fees), true, [](const void *context) noexcept { std::invoke(*static_cast<const Callback *>(context)); }, std::addressof(finalize));
+        }
 
         /**
          * @brief Applies the transaction and runs a no-throw finalizer under the mutation guard.
@@ -240,11 +336,10 @@ namespace orvyquant {
          * before same-ledger reentrant mutations become possible.
          */
         template <std::ranges::input_range FeeRange, typename Finalize>
-            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize>&>
-                  && std::same_as<std::ranges::range_value_t<FeeRange>, FeePosting>
+            requires std::is_nothrow_invocable_v<const std::remove_cvref_t<Finalize> &> && std::same_as<std::ranges::range_value_t<FeeRange>, FeePosting>
         [[nodiscard]] Result<TradePostingStatus, TradePostingError> apply_trade_with_fees(
-            const Fill& fill, const CashPosting& posting, FeeRange&& fees,
-            Finalize&& finalize) {
+                const Fill &fill, const CashPosting &posting, FeeRange &&fees,
+                const Finalize &finalize) {
             std::vector<FeePosting> retained;
             if constexpr (std::same_as<std::remove_cvref_t<FeeRange>, std::vector<FeePosting>> &&
                           !std::is_lvalue_reference_v<FeeRange>) {
@@ -253,15 +348,12 @@ namespace orvyquant {
                 if constexpr (std::ranges::sized_range<FeeRange>) {
                     retained.reserve(std::ranges::size(fees));
                 }
-                for (const auto& fee : fees) {
+                for (const auto &fee : fees) {
                     retained.push_back(fee);
                 }
             }
             using Callback = std::remove_cvref_t<Finalize>;
-            return apply_trade_transaction(fill, posting, std::move(retained), true,
-                [](const void* context) noexcept {
-                    std::invoke(*static_cast<const Callback*>(context));
-                }, std::addressof(finalize));
+            return apply_trade_transaction(fill, posting, std::move(retained), {}, true, [](const void *context) noexcept { std::invoke(*static_cast<const Callback *>(context)); }, std::addressof(finalize));
         }
 
     private:
@@ -269,6 +361,7 @@ namespace orvyquant {
             Fill fill;
             CashPosting posting;
             std::vector<FeePosting> fees;
+            std::vector<OrderLifecycleFeeEventId> lifecycle_fee_ids;
         };
 
         struct PostedLifecycleEvent {
@@ -276,17 +369,33 @@ namespace orvyquant {
             LifecyclePostingPlan plan;
         };
 
+        struct PostedOrderLifecycleFees {
+            MarketTimestamp effective_at;
+            std::vector<FeePosting> fees;
+        };
+
         [[nodiscard]] Result<TradePostingStatus, TradePostingError> apply_trade_transaction(
-            const Fill& fill, const CashPosting& posting, std::vector<FeePosting> fees,
-            bool require_execution_time,
-            void (*finalize)(const void*) noexcept = nullptr, const void* finalize_context = nullptr);
+                const Fill &fill, const CashPosting &posting, std::vector<FeePosting> fees,
+                std::vector<OrderLifecycleFeePostingBatch> lifecycle_fees, bool require_execution_time,
+                void (*finalize)(const void *) noexcept = nullptr, const void *finalize_context = nullptr);
 
         [[nodiscard]] Result<LifecyclePostingStatus, LifecycleTransactionError>
-            apply_lifecycle_transaction(const InstrumentLifecycleEvent& event,
-                const LifecyclePostingPlan& plan, MarketTimestamp applied_at,
-                const InstrumentTermsCatalog* terms,
-                void (*finalize)(const void*) noexcept = nullptr,
-                const void* finalize_context = nullptr);
+        apply_lifecycle_transaction(const InstrumentLifecycleEvent &event,
+                                    const LifecyclePostingPlan &plan, MarketTimestamp applied_at,
+                                    const InstrumentTermsCatalog *terms,
+                                    void (*finalize)(const void *) noexcept = nullptr,
+                                    const void *finalize_context = nullptr);
+
+        [[nodiscard]] Result<OrderLifecycleFeePostingStatus, TradePostingError>
+        apply_order_lifecycle_fee_transaction(OrderLifecycleFeeEventId id,
+                                              MarketTimestamp effective_at, MarketTimestamp applied_at,
+                                              std::vector<FeePosting> fees, void (*finalize)(const void *) noexcept = nullptr,
+                                              const void *finalize_context = nullptr);
+
+        [[nodiscard]] Result<OrderLifecycleFeePostingStatus, TradePostingError>
+        apply_order_lifecycle_fee_batch_transaction(
+                std::vector<OrderLifecycleFeePostingBatch> events, MarketTimestamp applied_at,
+                void (*finalize)(const void *) noexcept = nullptr, const void *finalize_context = nullptr);
 
         const std::thread::id owner_{std::this_thread::get_id()};
         std::map<CurrencyId, CashBalance> cash_;
@@ -295,10 +404,11 @@ namespace orvyquant {
         std::map<LifecycleEventKey, LifecycleReceivableBalance> receivables_;
         std::map<LifecycleEventKey, LifecycleDueObligation> obligations_;
         std::map<LifecycleEventKey, PostedLifecycleEvent> lifecycle_history_;
+        std::map<OrderLifecycleFeeEventId, PostedOrderLifecycleFees> order_lifecycle_fee_history_;
         std::map<ExecutionId, LifecycleEventKey> fx_spot_execution_history_;
         bool mutation_active_{false};
     };
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif
