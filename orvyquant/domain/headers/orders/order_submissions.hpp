@@ -291,7 +291,16 @@ namespace orvyquant {
                         return Outcome::failure(OrderSubmissionError::OrderIdsExhausted);
                     }
                     const auto next_id = OrderId{static_cast<std::uint64_t>(orders_.size()) + 1};
+                    if (orders_.size() == orders_.max_size() ||
+                        order_submission_ids_.size() == order_submission_ids_.max_size()) {
+                        active_key_.reset();
+                        submissions_.erase(entry);
+                        return Outcome::failure(OrderSubmissionError::OrderIdsExhausted);
+                    }
+                    orders_.reserve(orders_.size() + 1);
+                    order_submission_ids_.reserve(order_submission_ids_.size() + 1);
                     orders_.push_back(WorkingOrder::from_accepted(next_id, submission.request));
+                    order_submission_ids_.push_back(id);
                     submission.order_id = next_id;
                 }
                 active_key_.reset();
@@ -466,6 +475,7 @@ namespace orvyquant {
         std::map<OrderSubmissionId, Submission> submissions_;
         std::map<InstrumentId, MarketTimestamp> instrument_cutoffs_;
         std::vector<WorkingOrder> orders_;
+        std::vector<OrderSubmissionId> order_submission_ids_;
         std::unordered_map<ExecutionId, Fill> executions_;
         std::optional<OrderSubmissionId> active_key_;
         bool fill_active_{false};

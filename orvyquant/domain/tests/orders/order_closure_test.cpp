@@ -42,7 +42,8 @@ namespace {
             const auto &transition = prepared.value();
             const auto update = transition.update();
             if (!update || transition.after().status() != OrderStatus::Canceled ||
-                update->effective_at() != closed_at) {
+                update->effective_at() != closed_at ||
+                update->submission_id() != submission_id) {
                 return false;
             }
             const auto visible = submissions.find(id);
