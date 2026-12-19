@@ -5,7 +5,9 @@
 
 #include <array>
 #include <chrono>
+#include <exception>
 #include <span>
+#include <utility>
 
 namespace {
 
@@ -21,9 +23,10 @@ namespace {
     using orvyquant::MarketTimestamp;
     using orvyquant::Money;
     using orvyquant::OrderId;
+    using orvyquant::OrderLifecycleFeeModel;
+    using orvyquant::OrderRequest;
     using orvyquant::OrderSide;
     using orvyquant::OrderStatus;
-    using orvyquant::OrderRequest;
     using orvyquant::Price;
     using orvyquant::Quantity;
     using orvyquant::WorkingOrder;
@@ -32,53 +35,77 @@ namespace {
     constexpr InstrumentId stock{1};
     constexpr OrderId order_id{7};
     constexpr FeeCategoryId commission{1};
-    constexpr auto fee_amount = Money::from_scaled_units(usd, 100, 2).value();
-    constexpr auto price = Price::from_scaled_units(5'000).value();
-    constexpr auto five_shares = Quantity::from_scaled_units(5).value();
-    constexpr auto ten_shares = Quantity::from_scaled_units(10).value();
+    template <typename Outcome>
+    constexpr auto must_value(Outcome &&outcome) {
+        if (!outcome.has_value()) {
+            throw "test fixture expected a valid value";
+        }
+        return std::forward<Outcome>(outcome).value();
+    }
+
+    constexpr auto fee_amount = must_value(Money::from_scaled_units(usd, 100, 2));
+    constexpr auto price = must_value(Price::from_scaled_units(5'000));
+    constexpr auto five_shares = must_value(Quantity::from_scaled_units(5));
+    constexpr auto ten_shares = must_value(Quantity::from_scaled_units(10));
     constexpr MarketTimestamp first_time{std::chrono::seconds{10}};
     constexpr MarketTimestamp second_time{std::chrono::seconds{20}};
 
     struct MutablePreparationModel {
         using Proposal = FlatPerOrderFeeModel::Proposal;
-        [[nodiscard]] Proposal prepare(const FeeModelEvent&) { return {}; }
-        void commit(Proposal&&) noexcept {}
+        std::size_t preparations{};
+
+        [[nodiscard]] Proposal prepare(const FeeModelEvent &event) {
+            static_cast<void>(event);
+            ++preparations;
+            return {};
+        }
+
+        void commit([[maybe_unused]] Proposal proposal) noexcept {}
     };
 
     struct ThrowingCommitModel {
         using Proposal = FlatPerOrderFeeModel::Proposal;
-        [[nodiscard]] Proposal prepare(const FeeModelEvent&) const { return {}; }
-        void commit(Proposal&&) {}
+        [[nodiscard]] static Proposal prepare(const FeeModelEvent & /*unused*/) {
+            return {};
+        }
+        void commit([[maybe_unused]] Proposal proposal) {}
     };
 
     struct WrongPostingModel {
         struct WrongProposal {
-            [[nodiscard]] std::span<const int> postings() const noexcept { return values; }
+            [[nodiscard]] std::span<const int> postings() const noexcept {
+                return values;
+            }
             std::array<int, 1> values{};
         };
         using Proposal = WrongProposal;
-        [[nodiscard]] Proposal prepare(const FeeModelEvent&) const { return {}; }
-        void commit(Proposal&&) noexcept {}
+        [[nodiscard]] static Proposal prepare(const FeeModelEvent & /*unused*/) {
+            return {};
+        }
+        void commit([[maybe_unused]] Proposal proposal) noexcept {}
     };
 
     static_assert(FeeModel<FlatPerOrderFeeModel>);
+    static_assert(OrderLifecycleFeeModel<FlatPerOrderFeeModel>);
     static_assert(!FeeModel<MutablePreparationModel>);
     static_assert(!FeeModel<ThrowingCommitModel>);
     static_assert(!FeeModel<WrongPostingModel>);
 
-    [[nodiscard]] bool apply_fill(WorkingOrder& order, const Fill& fill) noexcept {
+    [[nodiscard]] bool apply_fill(WorkingOrder &order, const Fill &fill) noexcept {
         return order.apply_fill(fill).has_value();
     }
 
-    [[nodiscard]] Fill make_fill(const ExecutionId execution_id, const MarketTimestamp time) {
-        return Fill::from_execution(execution_id, order_id, stock, OrderSide::Buy,
-                                    price, five_shares, time).value();
+    [[nodiscard]] Fill make_fill(const ExecutionId execution_id,
+                                 const MarketTimestamp time) {
+        return must_value(Fill::from_execution(
+                execution_id, order_id, stock, OrderSide::Buy, price, five_shares, time));
     }
 
-}  // namespace
+} // namespace
 
-int main() {
-    constexpr auto request = OrderRequest::market(stock, OrderSide::Buy, ten_shares).value();
+int main() noexcept try {
+    constexpr auto request =
+            must_value(OrderRequest::market(stock, OrderSide::Buy, ten_shares));
     const auto first_fill = make_fill(ExecutionId{1}, first_time);
     const auto second_fill = make_fill(ExecutionId{2}, second_time);
     constexpr auto initial = WorkingOrder::from_accepted(order_id, request);
@@ -89,19 +116,20 @@ int main() {
         return 1;
     }
     const FeeModelEvent first_event{
-        .fill = first_fill,
-        .order_before = initial,
-        .order_after = after_first,
+            .fill = first_fill,
+            .order_before = initial,
+            .order_after = after_first,
     };
 
     auto after_second = after_first;
-    if (!apply_fill(after_second, second_fill) || after_second.status() != OrderStatus::Filled) {
+    if (!apply_fill(after_second, second_fill) ||
+        after_second.status() != OrderStatus::Filled) {
         return 2;
     }
     const FeeModelEvent second_event{
-        .fill = second_fill,
-        .order_before = after_first,
-        .order_after = after_second,
+            .fill = second_fill,
+            .order_before = after_first,
+            .order_after = after_second,
     };
 
     FlatPerOrderFeeModel first_fill_fee{fee_amount, commission};
@@ -110,20 +138,21 @@ int main() {
         first_proposal.postings().front().amount.scaled_units() != 100 ||
         first_proposal.postings().front().amount.currency_id() != usd ||
         first_proposal.postings().front().amount.decimal_places() != 2 ||
-        first_proposal.postings().front().order_id != order_id ||
+        first_proposal.postings().front().order_id() != order_id ||
         first_proposal.postings().front().category_id != commission ||
         first_proposal.postings().front().posting_time != first_time) {
         return 3;
     }
-    first_fill_fee.commit(std::move(first_proposal));
-    if (!first_proposal.postings().empty()) {
+    orvyquant::FlatPerOrderFeeModel::commit(std::move(first_proposal));
+    if (!first_proposal.postings().empty()) { // NOLINT(bugprone-use-after-move):
+                                              // proposal guarantees an empty moved-from range.
         return 4;
     }
     auto second_proposal = first_fill_fee.prepare(second_event);
     if (!second_proposal.postings().empty()) {
         return 5;
     }
-    first_fill_fee.commit(std::move(second_proposal));
+    orvyquant::FlatPerOrderFeeModel::commit(std::move(second_proposal));
 
     FlatPerOrderFeeModel completion_fee{fee_amount, commission,
                                         FlatPerOrderFeeTiming::OrderFilled};
@@ -131,21 +160,24 @@ int main() {
     if (!partial_proposal.postings().empty()) {
         return 6;
     }
-    completion_fee.commit(std::move(partial_proposal));
+    orvyquant::FlatPerOrderFeeModel::commit(std::move(partial_proposal));
     auto completed_proposal = completion_fee.prepare(second_event);
     if (completed_proposal.postings().size() != 1 ||
         completed_proposal.postings().front().amount.scaled_units() != 100 ||
         completed_proposal.postings().front().amount.currency_id() != usd ||
         completed_proposal.postings().front().amount.decimal_places() != 2 ||
-        completed_proposal.postings().front().order_id != order_id ||
+        completed_proposal.postings().front().order_id() != order_id ||
         completed_proposal.postings().front().category_id != commission ||
         completed_proposal.postings().front().posting_time != second_time) {
         return 8;
     }
-    completion_fee.commit(std::move(completed_proposal));
-    if (!completed_proposal.postings().empty()) {
+    orvyquant::FlatPerOrderFeeModel::commit(std::move(completed_proposal));
+    if (!completed_proposal.postings().empty()) { // NOLINT(bugprone-use-after-move):
+                                                  // proposal guarantees an empty moved-from range.
         return 9;
     }
 
     return 0;
+} catch (...) {
+    return 1;
 }

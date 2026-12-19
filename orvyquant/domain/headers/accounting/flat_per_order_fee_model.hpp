@@ -32,16 +32,18 @@ namespace orvyquant {
         /// A prepared fee result; an empty posting range means no fee is due.
         struct Proposal {
             Proposal() noexcept = default;
-            explicit Proposal(const FeePosting& posting) noexcept : posting_{posting} {}
+            explicit Proposal(const FeePosting &posting) noexcept : posting_{posting} {}
 
-            Proposal(const Proposal&) = delete;
-            Proposal& operator=(const Proposal&) = delete;
+            Proposal(const Proposal &) = delete;
+            Proposal &operator=(const Proposal &) = delete;
 
-            Proposal(Proposal&& other) noexcept : posting_{other.posting_} {
+            Proposal(Proposal &&other) noexcept : posting_{other.posting_} {
                 other.posting_.reset();
             }
 
-            Proposal& operator=(Proposal&& other) noexcept {
+            ~Proposal() = default;
+
+            Proposal &operator=(Proposal &&other) noexcept {
                 if (this != &other) {
                     posting_ = other.posting_;
                     other.posting_.reset();
@@ -71,8 +73,8 @@ namespace orvyquant {
          * @param timing Trigger, defaulting to the first fill of the order.
          */
         constexpr FlatPerOrderFeeModel(
-            const Money amount, const FeeCategoryId category_id,
-            const FlatPerOrderFeeTiming timing = FlatPerOrderFeeTiming::FirstFill) noexcept
+                const Money amount, const FeeCategoryId category_id,
+                const FlatPerOrderFeeTiming timing = FlatPerOrderFeeTiming::FirstFill) noexcept
             : amount_{amount}, category_id_{category_id}, timing_{timing} {}
 
         /**
@@ -82,29 +84,40 @@ namespace orvyquant {
          * @note Preparation does not mutate the model. The proposal is committed
          *       by the engine only after the associated accounting transaction succeeds.
          */
-        [[nodiscard]] Proposal prepare(const FeeModelEvent& event) const noexcept {
+        [[nodiscard]] Proposal prepare(const FeeModelEvent &event) const noexcept {
             bool due = false;
             switch (timing_) {
-                case FlatPerOrderFeeTiming::FirstFill:
-                    due = event.order_before.filled_quantity().scaled_units() == 0;
-                    break;
-                case FlatPerOrderFeeTiming::OrderFilled:
-                    due = event.order_after.status() == OrderStatus::Filled;
-                    break;
+            case FlatPerOrderFeeTiming::FirstFill:
+                due = event.order_before.filled_quantity().scaled_units() == 0;
+                break;
+            case FlatPerOrderFeeTiming::OrderFilled:
+                due = event.order_after.status() == OrderStatus::Filled;
+                break;
             }
             if (!due) {
                 return {};
             }
             return Proposal{FeePosting{
-                .amount = amount_,
-                .posting_time = event.fill.executed_at(),
-                .order_id = event.fill.order_id(),
-                .category_id = category_id_,
+                    .amount = amount_,
+                    .posting_time = event.fill.executed_at(),
+                    .attribution = event.fill.order_id(),
+                    .category_id = category_id_,
             }};
         }
 
+        /**
+         * @brief Leaves order lifecycle transitions uncharged by this fill-only model.
+         * @param event Accepted, rejected, or terminal order transition.
+         * @return An empty proposal; the configured flat amount is posted on fills only.
+         */
+        [[nodiscard]] static Proposal prepare_lifecycle(const OrderLifecycleFeeEvent &event) noexcept {
+            static_cast<void>(event);
+            return {};
+        }
+
         /// Completes the model protocol; this stateless model has no state to update.
-        void commit(Proposal&& proposal) noexcept { proposal.consume(); }
+        // NOLINTNEXTLINE(cppcoreguidelines-rvalue-reference-param-not-moved): commit consumes the proposal in place; moving it would not alter its contract.
+        static void commit(Proposal &&proposal) noexcept { proposal.consume(); }
 
     private:
         Money amount_;
@@ -118,6 +131,6 @@ namespace orvyquant {
     static_assert(!std::is_copy_constructible_v<FlatPerOrderFeeModel::Proposal>);
     static_assert(std::is_nothrow_move_constructible_v<FlatPerOrderFeeModel::Proposal>);
 
-}  // namespace orvyquant
+} // namespace orvyquant
 
 #endif
