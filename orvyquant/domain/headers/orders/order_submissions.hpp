@@ -35,9 +35,13 @@ namespace orvyquant {
     static_assert(std::is_trivially_copyable_v<OrderSubmissionReceipt>);
 
     enum class OrderSubmissionError : std::uint8_t {
-        ConflictingRequest,  ///< The key already identifies different order instructions.
-        InProgress,          ///< Admission is running and this key has no completed outcome.
-        OrderIdsExhausted,    ///< No further accepted order IDs can be issued.
+        ConflictingRequest,       ///< The key already identifies different order instructions.
+        InProgress,               ///< Admission is running and this key has no completed outcome.
+        OrderIdsExhausted,         ///< No further accepted order IDs can be issued.
+        UnresolvedTimeInForce,     ///< No explicit validity instruction was selected.
+        InvalidExpiry,             ///< The expiry is missing or not later than acceptance.
+        MissingSessionCalendar,    ///< A DAY order has no resolved session close.
+        OutsideActiveSession,      ///< A DAY order does not expire after acceptance.
     };
 
     /// Indicates whether an execution changed the registered order.
@@ -252,24 +256,28 @@ namespace orvyquant {
          * `OrderSubmissionError::InProgress`. A rejection uses no `OrderId`.
          */
         template <typename Check>
-            requires requires(Check& check, const OrderRequest& request) {
+            requires requires(Check &check, const OrderRequest &request) {
                 { std::invoke(check, request) } -> std::same_as<bool>;
             }
         [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> submit(
-            const OrderSubmissionId id, const OrderRequest& request, Check&& check,
-            const std::optional<MarketTimestamp> accepted_at = std::nullopt) {
+                const OrderSubmissionId id, const OrderRequest &request, Check &&check,
+                const std::optional<MarketTimestamp> accepted_at = std::nullopt,
+                const std::optional<MarketTimestamp> resolved_expiry = std::nullopt) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
             if (fill_active_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
             const auto position = submissions_.lower_bound(id);
             if (position != submissions_.end() && position->first == id) {
-                const auto& submission = position->second;
-                if (!same_request(submission.request, request)) {
+                const auto &submission = position->second;
+                if (!same_request(submission.original_request, request)) {
                     return Outcome::failure(OrderSubmissionError::ConflictingRequest);
                 }
                 if (active_key_ == id) {
                     return Outcome::failure(OrderSubmissionError::InProgress);
+                }
+                if (submission.rejection_error) {
+                    return Outcome::failure(*submission.rejection_error);
                 }
                 return Outcome::success({submission.order_id, false});
             }
@@ -277,13 +285,38 @@ namespace orvyquant {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
 
-            const auto entry = submissions_.emplace_hint(position, id, Submission{request});
-            auto& submission = entry->second;
+            if (request.time_in_force() == TimeInForce::Unresolved) {
+                return reject(id, request, OrderSubmissionError::UnresolvedTimeInForce);
+            }
+            if (request.time_in_force() == TimeInForce::GoodTillDate) {
+                const auto expiry = request.expires_at();
+                if (!expiry || (accepted_at && *expiry <= *accepted_at)) {
+                    return reject(id, request, OrderSubmissionError::InvalidExpiry);
+                }
+            }
+            if (request.time_in_force() == TimeInForce::Day) {
+                if (!resolved_expiry) {
+                    return reject(id, request, OrderSubmissionError::MissingSessionCalendar);
+                }
+                if (accepted_at && *resolved_expiry <= *accepted_at) {
+                    return reject(id, request, OrderSubmissionError::OutsideActiveSession);
+                }
+            } else if (resolved_expiry) {
+                return reject(id, request, OrderSubmissionError::InvalidExpiry);
+            }
+
+            const auto entry = submissions_.emplace_hint(
+                    position, id,
+                    Submission{.request = request,
+                               .original_request = request,
+                               .order_id = std::nullopt,
+                               .rejection_error = std::nullopt});
+            auto &submission = entry->second;
             active_key_ = id;
             try {
                 const auto cutoff = instrument_cutoffs_.find(submission.request.instrument_id());
                 const bool before_cutoff = cutoff == instrument_cutoffs_.end() ||
-                    (accepted_at && *accepted_at < cutoff->second);
+                                           (accepted_at && *accepted_at < cutoff->second);
                 if (before_cutoff && std::invoke(check, std::as_const(submission.request))) {
                     if (std::cmp_greater_equal(orders_.size(), std::numeric_limits<std::uint64_t>::max())) {
                         active_key_.reset();
@@ -299,7 +332,11 @@ namespace orvyquant {
                     }
                     orders_.reserve(orders_.size() + 1);
                     order_submission_ids_.reserve(order_submission_ids_.size() + 1);
-                    orders_.push_back(WorkingOrder::from_accepted(next_id, submission.request));
+                    const auto accepted_request = resolved_expiry
+                                                          ? submission.request.with_resolved_day_expiry(
+                                                                    *resolved_expiry)
+                                                          : submission.request;
+                    orders_.push_back(WorkingOrder::from_accepted(next_id, accepted_request));
                     order_submission_ids_.push_back(id);
                     submission.order_id = next_id;
                 }
@@ -310,6 +347,41 @@ namespace orvyquant {
                 submissions_.erase(entry);
                 throw;
             }
+        }
+
+        /**
+         * @brief Records a deterministic pre-admission rejection for exact retries.
+         * @param id Caller-assigned submission key.
+         * @param request Instructions associated with the key.
+         * @param reason Stable preflight diagnostic to retain for this key.
+         * @return The rejection error or an idempotency conflict.
+         * @throws std::bad_alloc If the rejection record cannot be allocated.
+         */
+        [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> reject(
+                const OrderSubmissionId id, const OrderRequest &request,
+                const OrderSubmissionError reason) {
+            using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            if (fill_active_ || active_key_) {
+                return Outcome::failure(OrderSubmissionError::InProgress);
+            }
+            const auto position = submissions_.lower_bound(id);
+            if (position != submissions_.end() && position->first == id) {
+                const auto &submission = position->second;
+                if (!same_request(submission.original_request, request)) {
+                    return Outcome::failure(OrderSubmissionError::ConflictingRequest);
+                }
+                if (submission.rejection_error) {
+                    return Outcome::failure(*submission.rejection_error);
+                }
+                return Outcome::success({submission.order_id, false});
+            }
+            submissions_.emplace_hint(
+                    position, id,
+                    Submission{.request = request,
+                               .original_request = request,
+                               .order_id = std::nullopt,
+                               .rejection_error = reason});
+            return Outcome::failure(reason);
         }
 
         /**
@@ -458,18 +530,14 @@ namespace orvyquant {
 
         struct Submission {
             OrderRequest request;
-            std::optional<OrderId> order_id{};
+            OrderRequest original_request;
+            std::optional<OrderId> order_id;
+            std::optional<OrderSubmissionError> rejection_error;
         };
 
-        [[nodiscard]] static bool same_request(const OrderRequest& left,
-                                               const OrderRequest& right) noexcept {
-            if (left.instrument_id() != right.instrument_id() || left.side() != right.side() ||
-                left.quantity().scaled_units() != right.quantity().scaled_units() ||
-                left.type() != right.type()) {
-                return false;
-            }
-            const auto left_limit = left.limit_price();
-            return !left_limit || left_limit->scaled_units() == right.limit_price()->scaled_units();
+        [[nodiscard]] static bool same_request(const OrderRequest &left,
+                                               const OrderRequest &right) noexcept {
+            return left == right;
         }
 
         std::map<OrderSubmissionId, Submission> submissions_;

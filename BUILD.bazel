@@ -238,6 +238,15 @@ cc_test(
 )
 
 cc_test(
+    name = "order_validity_test",
+    srcs = [
+        "orvyquant/domain/tests/test_support.hpp",
+        "orvyquant/domain/tests/orders/order_validity_test.cpp",
+    ],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "order_cancel_replay_test",
     srcs = [
         "orvyquant/domain/tests/test_support.hpp",
