@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <ranges>
+#include <stdexcept>
 
 namespace orvyquant {
 
@@ -10,37 +11,53 @@ namespace orvyquant {
 
         class MutationGuard {
         public:
-            explicit MutationGuard(bool& active) noexcept : active_{active} {
+            explicit MutationGuard(bool &active) noexcept : active_{active} {
                 active_ = true;
             }
 
-            MutationGuard(const MutationGuard&) = delete;
-            MutationGuard& operator=(const MutationGuard&) = delete;
+            MutationGuard(const MutationGuard &) = delete;
+            MutationGuard &operator=(const MutationGuard &) = delete;
+            MutationGuard(MutationGuard &&) = delete;
+            MutationGuard &operator=(MutationGuard &&) = delete;
 
             ~MutationGuard() {
                 active_ = false;
             }
 
         private:
-            bool& active_;
+            bool &active_;
         };
 
-        bool same_posting(const CashPosting& left, const CashPosting& right) noexcept {
-            return left.source == right.source && left.posting_time == right.posting_time &&
+        template <typename Alternative, typename Variant>
+        bool same_variant_alternative(
+                const Variant &left, const Variant &right) noexcept { // NOLINT(bugprone-easily-swappable-parameters): exact comparison needs two same-typed variant operands.
+            const auto *const left_value = std::get_if<Alternative>(&left);
+            const auto *const right_value = std::get_if<Alternative>(&right);
+            return left_value != nullptr && right_value != nullptr && *left_value == *right_value;
+        }
+
+        bool same_posting(const CashPosting &left, const CashPosting &right) noexcept {
+            const bool same_source =
+                    same_variant_alternative<CashTransferId>(left.source, right.source) ||
+                    same_variant_alternative<ExecutionId>(left.source, right.source);
+            return same_source && left.posting_time == right.posting_time &&
                    left.amount.currency_id() == right.amount.currency_id() &&
                    left.amount.decimal_places() == right.amount.decimal_places() &&
                    left.amount.scaled_units() == right.amount.scaled_units();
         }
 
-        bool same_fee(const FeePosting& left, const FeePosting& right) noexcept {
+        bool same_fee(const FeePosting &left, const FeePosting &right) noexcept {
+            const bool same_attribution =
+                    same_variant_alternative<OrderId>(left.attribution, right.attribution) ||
+                    same_variant_alternative<OrderSubmissionId>(left.attribution, right.attribution);
             return left.amount.currency_id() == right.amount.currency_id() &&
                    left.amount.decimal_places() == right.amount.decimal_places() &&
                    left.amount.scaled_units() == right.amount.scaled_units() &&
-                   left.posting_time == right.posting_time && left.order_id == right.order_id &&
+                   left.posting_time == right.posting_time && same_attribution &&
                    left.category_id == right.category_id;
         }
 
-    }  // namespace
+    } // namespace
 
     bool PortfolioLedger::open_cash_balance(const Money opening) {
         if (std::this_thread::get_id() != owner_ || mutation_active_) {
@@ -72,7 +89,7 @@ namespace orvyquant {
         return std::nullopt;
     }
 
-    const Fill* PortfolioLedger::execution_fill(const ExecutionId id) const & noexcept {
+    const Fill *PortfolioLedger::execution_fill(const ExecutionId id) const & noexcept {
         if (std::this_thread::get_id() != owner_) {
             return nullptr;
         }
@@ -81,27 +98,29 @@ namespace orvyquant {
     }
 
     std::optional<LifecycleReceivableBalance> PortfolioLedger::receivable(
-        const LifecycleEventKey& id) const {
+            const LifecycleEventKey &id) const {
         if (std::this_thread::get_id() != owner_) {
             return std::nullopt;
         }
         const auto entry = receivables_.find(id);
         return entry == receivables_.end()
-            ? std::nullopt : std::optional<LifecycleReceivableBalance>{entry->second};
+                       ? std::nullopt
+                       : std::optional<LifecycleReceivableBalance>{entry->second};
     }
 
     std::optional<LifecycleDueObligation> PortfolioLedger::obligation(
-        const LifecycleEventKey& id) const {
+            const LifecycleEventKey &id) const {
         if (std::this_thread::get_id() != owner_) {
             return std::nullopt;
         }
         const auto entry = obligations_.find(id);
         return entry == obligations_.end()
-            ? std::nullopt : std::optional<LifecycleDueObligation>{entry->second};
+                       ? std::nullopt
+                       : std::optional<LifecycleDueObligation>{entry->second};
     }
 
-    const InstrumentLifecycleEvent* PortfolioLedger::lifecycle_event(
-        const LifecycleEventKey& id) const & noexcept {
+    const InstrumentLifecycleEvent *PortfolioLedger::lifecycle_event(
+            const LifecycleEventKey &id) const & noexcept {
         if (std::this_thread::get_id() != owner_) {
             return nullptr;
         }
@@ -109,8 +128,8 @@ namespace orvyquant {
         return entry == lifecycle_history_.end() ? nullptr : &entry->second.event;
     }
 
-    const LifecyclePostingPlan* PortfolioLedger::lifecycle_plan(
-        const LifecycleEventKey& id) const & noexcept {
+    const LifecyclePostingPlan *PortfolioLedger::lifecycle_plan(
+            const LifecycleEventKey &id) const & noexcept {
         if (std::this_thread::get_id() != owner_) {
             return nullptr;
         }
@@ -119,22 +138,22 @@ namespace orvyquant {
     }
 
     Result<LifecyclePostingStatus, LifecycleTransactionError> PortfolioLedger::apply_lifecycle_event(
-        const InstrumentLifecycleEvent& event, const LifecyclePostingPlan& plan) {
+            const InstrumentLifecycleEvent &event, const LifecyclePostingPlan &plan) {
         return apply_lifecycle_transaction(event, plan, event.envelope.effective_at, nullptr);
     }
 
     Result<LifecyclePostingStatus, LifecycleTransactionError> PortfolioLedger::apply_lifecycle_event(
-        const InstrumentLifecycleEvent& event, const LifecyclePostingPlan& plan,
-        const MarketTimestamp applied_at) {
+            const InstrumentLifecycleEvent &event, const LifecyclePostingPlan &plan,
+            const MarketTimestamp applied_at) {
         return apply_lifecycle_transaction(event, plan, applied_at, nullptr);
     }
 
     Result<LifecyclePostingStatus, LifecycleTransactionError>
-    PortfolioLedger::apply_lifecycle_transaction(const InstrumentLifecycleEvent& event,
-        const LifecyclePostingPlan& plan, const MarketTimestamp applied_at,
-        const InstrumentTermsCatalog* terms,
-        void (*finalize)(const void*) noexcept,
-        const void* finalize_context) {
+    PortfolioLedger::apply_lifecycle_transaction(const InstrumentLifecycleEvent &event,
+                                                 const LifecyclePostingPlan &plan, const MarketTimestamp applied_at,
+                                                 const InstrumentTermsCatalog *terms,
+                                                 void (*finalize)(const void *) noexcept,
+                                                 const void *finalize_context) {
         using Outcome = Result<LifecyclePostingStatus, LifecycleTransactionError>;
         if (std::this_thread::get_id() != owner_) {
             return Outcome::failure(LifecyclePostingError::WrongThread);
@@ -148,14 +167,14 @@ namespace orvyquant {
             event.envelope.key.revision == 0 || event.envelope.affected_instruments.empty() ||
             std::ranges::find(event.envelope.affected_instruments,
                               event.envelope.terms_instrument_id) ==
-                event.envelope.affected_instruments.end() ||
+                    event.envelope.affected_instruments.end() ||
             std::ranges::any_of(event.envelope.affected_instruments,
-                [&]<typename Instrument>(const Instrument instrument) {
-                return std::ranges::count(event.envelope.affected_instruments, instrument) != 1;
-            })) {
+                                [&]<typename Instrument>(const Instrument instrument) {
+                                    return std::ranges::count(event.envelope.affected_instruments, instrument) != 1;
+                                })) {
             return Outcome::failure(LifecyclePostingError::InvalidPostingPlan);
         }
-        const auto& key = event.envelope.key;
+        const auto &key = event.envelope.key;
         const auto prior = lifecycle_history_.find(key);
         if (prior != lifecycle_history_.end()) {
             if (prior->second.event != event || prior->second.plan != plan) {
@@ -165,12 +184,12 @@ namespace orvyquant {
         }
 
         std::map<ExecutionId, LifecycleEventKey> staged_fx_execution;
-        if (const auto* spot = std::get_if<FxDeliverableSpotTradeEvent>(&event.payload)) {
+        if (const auto *spot = std::get_if<FxDeliverableSpotTradeEvent>(&event.payload)) {
             const auto trade = trades_.find(spot->execution_id);
             if (trade == trades_.end() ||
                 std::ranges::find(event.envelope.affected_instruments,
                                   trade->second.fill.instrument_id()) ==
-                    event.envelope.affected_instruments.end()) {
+                        event.envelope.affected_instruments.end()) {
                 return Outcome::failure(LifecyclePostingError::MissingExecutionReference);
             }
             if (fx_spot_execution_history_.contains(spot->execution_id)) {
@@ -200,7 +219,8 @@ namespace orvyquant {
                 return std::nullopt;
             }
             return applied.error() == CashBalanceError::AmountOutOfRange
-                ? LifecyclePostingError::CashOutOfRange : LifecyclePostingError::CashMismatch;
+                           ? LifecyclePostingError::CashOutOfRange
+                           : LifecyclePostingError::CashMismatch;
         };
 
         const auto stage_position = [&](const InstrumentId instrument_id,
@@ -208,26 +228,27 @@ namespace orvyquant {
                                         const Quantity quantity) -> std::optional<LifecyclePostingError> {
             if (direction == PositionSide::Flat || quantity.scaled_units() == 0 ||
                 std::ranges::find(event.envelope.affected_instruments, instrument_id) ==
-                    event.envelope.affected_instruments.end()) {
+                        event.envelope.affected_instruments.end()) {
                 return LifecyclePostingError::InvalidPositionAdjustment;
             }
             auto staged = staged_positions.find(instrument_id);
             if (staged == staged_positions.end()) {
                 const auto existing = positions_.find(instrument_id);
                 staged = staged_positions.try_emplace(instrument_id,
-                    existing == positions_.end() ? Position{instrument_id} : existing->second).first;
+                                                      existing == positions_.end() ? Position{instrument_id} : existing->second)
+                                 .first;
             }
             const auto applied = staged->second.apply_adjustment(direction, quantity);
             if (applied) {
                 return std::nullopt;
             }
             return applied.error() == PositionError::QuantityOverflow
-                ? LifecyclePostingError::PositionOverflow
-                : LifecyclePostingError::InvalidPositionAdjustment;
+                           ? LifecyclePostingError::PositionOverflow
+                           : LifecyclePostingError::InvalidPositionAdjustment;
         };
 
-        const auto validate_asset_scale = [&](const LifecycleAssetLeg& asset)
-            -> std::optional<LifecyclePostingError> {
+        const auto validate_asset_scale = [&](const LifecycleAssetLeg &asset)
+                -> std::optional<LifecyclePostingError> {
             if (asset.quantity.decimal_places > max_quantity_decimal_places || !terms) {
                 return LifecyclePostingError::InstrumentTermsUnavailable;
             }
@@ -242,21 +263,21 @@ namespace orvyquant {
             return std::nullopt;
         };
 
-        for (const auto& adjustment : plan.positions) {
+        for (const auto &adjustment : plan.positions) {
             if (const auto error = stage_position(adjustment.instrument_id,
-                    adjustment.direction, adjustment.quantity)) {
+                                                  adjustment.direction, adjustment.quantity)) {
                 return Outcome::failure(*error);
             }
         }
-        for (const auto& adjustment : plan.cash) {
+        for (const auto &adjustment : plan.cash) {
             if (const auto error = stage_cash(adjustment.amount)) {
                 return Outcome::failure(*error);
             }
         }
 
-        for (const auto& mutation : plan.receivables) {
-            const auto applied = std::visit([&]<typename Mutation>(const Mutation& change)
-                -> std::optional<LifecyclePostingError> {
+        for (const auto &mutation : plan.receivables) {
+            const auto applied = std::visit([&]<typename Mutation>(const Mutation &change)
+                                                    -> std::optional<LifecyclePostingError> {
                 using Change = Mutation;
                 if constexpr (std::is_same_v<Change, CreateLifecycleReceivable>) {
                     if (change.id != key || receivables_.contains(change.id) ||
@@ -265,7 +286,7 @@ namespace orvyquant {
                                                 : LifecyclePostingError::InvalidPostingPlan;
                     }
                     staged_receivables.emplace(change.id,
-                        LifecycleReceivableBalance{change.amount, change.due_at});
+                                               LifecycleReceivableBalance{change.amount, change.due_at});
                     return std::nullopt;
                 } else if constexpr (std::is_same_v<Change, AdjustLifecycleReceivable>) {
                     if (staged_receivables.contains(change.id) ||
@@ -279,12 +300,12 @@ namespace orvyquant {
                     const auto updated = existing->second.amount.checked_add(change.delta);
                     if (!updated) {
                         return existing->second.amount.currency_id() != change.delta.currency_id() ||
-                               existing->second.amount.decimal_places() != change.delta.decimal_places()
-                            ? LifecyclePostingError::ReceivableMismatch
-                            : LifecyclePostingError::ReceivableOutOfRange;
+                                               existing->second.amount.decimal_places() != change.delta.decimal_places()
+                                       ? LifecyclePostingError::ReceivableMismatch
+                                       : LifecyclePostingError::ReceivableOutOfRange;
                     }
                     staged_receivables.emplace(change.id,
-                        LifecycleReceivableBalance{*updated, existing->second.due_at});
+                                               LifecycleReceivableBalance{*updated, existing->second.due_at});
                     return std::nullopt;
                 } else if constexpr (std::is_same_v<Change, CancelLifecycleReceivable>) {
                     if (staged_receivables.contains(change.id) ||
@@ -309,20 +330,21 @@ namespace orvyquant {
                         return LifecyclePostingError::InvalidPostingPlan;
                     }
                     if (const auto error = stage_cash(existing->second.amount)) {
-                        return *error;
+                        return error;
                     }
                     removed_receivables.push_back(change.id);
                     return std::nullopt;
                 }
-            }, mutation);
+            },
+                                            mutation);
             if (applied) {
                 return Outcome::failure(*applied);
             }
         }
 
-        for (const auto& mutation : plan.obligations) {
-            const auto applied = std::visit([&]<typename Mutation>(const Mutation& change)
-                -> std::optional<LifecyclePostingError> {
+        for (const auto &mutation : plan.obligations) {
+            const auto applied = std::visit([&]<typename Mutation>(const Mutation &change)
+                                                    -> std::optional<LifecyclePostingError> {
                 using Change = Mutation;
                 if constexpr (std::is_same_v<Change, CreateLifecycleObligation>) {
                     if (change.id != key || obligations_.contains(change.id) ||
@@ -333,31 +355,33 @@ namespace orvyquant {
                     if (change.legs.empty()) {
                         return LifecyclePostingError::InvalidPostingPlan;
                     }
-                    if (std::ranges::any_of(change.legs, [](const LifecycleSettlementLeg& leg) {
-                            return std::visit([]<typename Leg>(const Leg& item) {
+                    if (std::ranges::any_of(change.legs, [](const LifecycleSettlementLeg &leg) {
+                            return std::visit([]<typename Leg>(const Leg &item) {
                                 if constexpr (std::is_same_v<Leg, LifecycleCashLeg>) {
                                     return item.amount.scaled_units() == 0;
                                 } else {
                                     return item.quantity.scaled_units == 0 ||
                                            item.quantity.decimal_places > max_quantity_decimal_places;
                                 }
-                            }, leg);
-                        }) || std::ranges::any_of(change.legs, [&](const LifecycleSettlementLeg& leg) {
-                            const auto* asset = std::get_if<LifecycleAssetLeg>(&leg);
+                            },
+                                              leg);
+                        }) ||
+                        std::ranges::any_of(change.legs, [&](const LifecycleSettlementLeg &leg) {
+                            const auto *asset = std::get_if<LifecycleAssetLeg>(&leg);
                             return asset && std::ranges::find(event.envelope.affected_instruments,
-                                    asset->instrument_id) == event.envelope.affected_instruments.end();
+                                                              asset->instrument_id) == event.envelope.affected_instruments.end();
                         })) {
                         return LifecyclePostingError::InvalidPostingPlan;
                     }
-                    for (const auto& leg : change.legs) {
-                        if (const auto* asset = std::get_if<LifecycleAssetLeg>(&leg)) {
+                    for (const auto &leg : change.legs) {
+                        if (const auto *asset = std::get_if<LifecycleAssetLeg>(&leg)) {
                             if (const auto error = validate_asset_scale(*asset)) {
                                 return error;
                             }
                         }
                     }
                     staged_obligations.emplace(change.id,
-                        LifecycleDueObligation{change.due_at, change.legs});
+                                               LifecycleDueObligation{change.due_at, change.legs});
                     return std::nullopt;
                 } else if constexpr (std::is_same_v<Change, RollLifecycleObligation>) {
                     if (staged_obligations.contains(change.id) ||
@@ -373,7 +397,7 @@ namespace orvyquant {
                         return LifecyclePostingError::InvalidPostingPlan;
                     }
                     staged_obligations.emplace(change.id,
-                        LifecycleDueObligation{change.next_due_at, existing->second.legs});
+                                               LifecycleDueObligation{change.next_due_at, existing->second.legs});
                     return std::nullopt;
                 } else if constexpr (std::is_same_v<Change, AmendLifecycleObligation>) {
                     if (staged_obligations.contains(change.id) ||
@@ -392,25 +416,26 @@ namespace orvyquant {
                         return std::nullopt;
                     }
                     if (change.replacement->legs.empty() ||
-                        std::ranges::any_of(change.replacement->legs, [](const LifecycleSettlementLeg& leg) {
-                            return std::visit([]<typename Leg>(const Leg& item) {
+                        std::ranges::any_of(change.replacement->legs, [](const LifecycleSettlementLeg &leg) {
+                            return std::visit([]<typename Leg>(const Leg &item) {
                                 if constexpr (std::is_same_v<Leg, LifecycleCashLeg>) {
                                     return item.amount.scaled_units() == 0;
                                 } else {
                                     return item.quantity.scaled_units == 0 ||
                                            item.quantity.decimal_places > max_quantity_decimal_places;
                                 }
-                            }, leg);
-                        }) || std::ranges::any_of(change.replacement->legs,
-                            [&](const LifecycleSettlementLeg& leg) {
-                                const auto* asset = std::get_if<LifecycleAssetLeg>(&leg);
-                                return asset && std::ranges::find(event.envelope.affected_instruments,
-                                    asset->instrument_id) == event.envelope.affected_instruments.end();
-                            })) {
+                            },
+                                              leg);
+                        }) ||
+                        std::ranges::any_of(change.replacement->legs, [&](const LifecycleSettlementLeg &leg) {
+                            const auto *asset = std::get_if<LifecycleAssetLeg>(&leg);
+                            return asset && std::ranges::find(event.envelope.affected_instruments,
+                                                              asset->instrument_id) == event.envelope.affected_instruments.end();
+                        })) {
                         return LifecyclePostingError::InvalidPostingPlan;
                     }
-                    for (const auto& leg : change.replacement->legs) {
-                        if (const auto* asset = std::get_if<LifecycleAssetLeg>(&leg)) {
+                    for (const auto &leg : change.replacement->legs) {
+                        if (const auto *asset = std::get_if<LifecycleAssetLeg>(&leg)) {
                             if (const auto error = validate_asset_scale(*asset)) {
                                 return error;
                             }
@@ -430,12 +455,12 @@ namespace orvyquant {
                     if (existing->second.due_at > applied_at) {
                         return LifecyclePostingError::ObligationNotDue;
                     }
-                    for (const auto& leg : existing->second.legs) {
-                        const auto error = std::visit([&]<typename Leg>(const Leg& item)
-                            -> std::optional<LifecyclePostingError> {
+                    for (const auto &leg : existing->second.legs) {
+                        const auto error = std::visit([&]<typename Leg>(const Leg &item)
+                                                              -> std::optional<LifecyclePostingError> {
                             if constexpr (std::is_same_v<Leg, LifecycleCashLeg>) {
                                 if (const auto cash_error = stage_cash(item.amount)) {
-                                    return *cash_error;
+                                    return cash_error;
                                 }
                                 return std::nullopt;
                             } else {
@@ -451,10 +476,11 @@ namespace orvyquant {
                                     return LifecyclePostingError::PositionOverflow;
                                 }
                                 return stage_position(item.instrument_id,
-                                    item.quantity.negative ? PositionSide::Short : PositionSide::Long,
-                                    *quantity);
+                                                      item.quantity.negative ? PositionSide::Short : PositionSide::Long,
+                                                      *quantity);
                             }
-                        }, leg);
+                        },
+                                                      leg);
                         if (error) {
                             return error;
                         }
@@ -462,16 +488,17 @@ namespace orvyquant {
                     removed_obligations.push_back(change.id);
                     return std::nullopt;
                 }
-            }, mutation);
+            },
+                                            mutation);
             if (applied) {
                 return Outcome::failure(*applied);
             }
         }
 
         std::map<LifecycleEventKey, PostedLifecycleEvent> staged_history;
-        staged_history.emplace(key, PostedLifecycleEvent{event, plan});
+        staged_history.emplace(key, PostedLifecycleEvent{.event = event, .plan = plan});
 
-        for (const auto& [currency, balance] : staged_cash) {
+        for (const auto &[currency, balance] : staged_cash) {
             cash_.find(currency)->second = balance;
         }
         for (auto entry = staged_positions.begin(); entry != staged_positions.end();) {
@@ -494,7 +521,7 @@ namespace orvyquant {
                 receivables_.insert(std::move(node));
             }
         }
-        for (const auto& id : removed_receivables) {
+        for (const auto &id : removed_receivables) {
             receivables_.erase(id);
         }
         for (auto entry = staged_obligations.begin(); entry != staged_obligations.end();) {
@@ -507,20 +534,20 @@ namespace orvyquant {
                 obligations_.insert(std::move(node));
             }
         }
-        for (const auto& id : removed_obligations) {
+        for (const auto &id : removed_obligations) {
             obligations_.erase(id);
         }
         lifecycle_history_.insert(staged_history.extract(staged_history.begin()));
         if (!staged_fx_execution.empty()) {
             fx_spot_execution_history_.insert(staged_fx_execution.extract(staged_fx_execution.begin()));
         }
-        if (finalize) {
+        if (finalize != nullptr) {
             finalize(finalize_context);
         }
         return Outcome::success(LifecyclePostingStatus::Applied);
     }
 
-    Result<void, TradePostingError> PortfolioLedger::apply_fee(const FeePosting& fee) noexcept {
+    Result<void, TradePostingError> PortfolioLedger::apply_fee(const FeePosting &fee) noexcept {
         using Outcome = Result<void, TradePostingError>;
         if (std::this_thread::get_id() != owner_) {
             return Outcome::failure(LedgerError::WrongThread);
@@ -541,21 +568,152 @@ namespace orvyquant {
         return Outcome::success();
     }
 
+    Result<OrderLifecycleFeePostingStatus, TradePostingError>
+    PortfolioLedger::apply_order_lifecycle_fees(
+            const OrderLifecycleFeeEventId id, const MarketTimestamp effective_at,
+            const MarketTimestamp applied_at, const std::span<const FeePosting> fees) {
+        return apply_order_lifecycle_fee_transaction(
+                id, effective_at, applied_at, std::vector<FeePosting>{fees.begin(), fees.end()});
+    }
+
+    Result<OrderLifecycleFeePostingStatus, TradePostingError>
+    PortfolioLedger::apply_order_lifecycle_fee_transaction(
+            const OrderLifecycleFeeEventId id, const MarketTimestamp effective_at, // NOLINT(bugprone-easily-swappable-parameters): effective and applied times are distinct ordered lifecycle timestamps.
+            const MarketTimestamp applied_at, std::vector<FeePosting> fees,
+            void (*finalize)(const void *) noexcept, const void *finalize_context) {
+        std::vector<OrderLifecycleFeePostingBatch> events;
+        events.push_back({.id = id, .effective_at = effective_at, .fees = std::move(fees)});
+        return apply_order_lifecycle_fee_batch_transaction(
+                std::move(events), applied_at, finalize, finalize_context);
+    }
+
+    Result<OrderLifecycleFeePostingStatus, TradePostingError>
+    PortfolioLedger::apply_order_lifecycle_fee_batch_transaction(
+            std::vector<OrderLifecycleFeePostingBatch> events, const MarketTimestamp applied_at,
+            void (*finalize)(const void *) noexcept, const void *finalize_context) {
+        using Outcome = Result<OrderLifecycleFeePostingStatus, TradePostingError>;
+        if (std::this_thread::get_id() != owner_) {
+            return Outcome::failure(LedgerError::WrongThread);
+        }
+        if (mutation_active_) {
+            return Outcome::failure(LedgerError::MutationInProgress);
+        }
+        const MutationGuard guard{mutation_active_};
+
+        std::map<OrderLifecycleFeeEventId, PostedOrderLifecycleFees> staged_history;
+        std::vector<OrderLifecycleFeeEventId> event_order;
+        event_order.reserve(events.size());
+        for (auto &event : events) {
+            event_order.push_back(event.id);
+            const auto [entry, inserted] = staged_history.emplace(event.id,
+                                                                  PostedOrderLifecycleFees{.effective_at = event.effective_at,
+                                                                                           .fees = std::move(event.fees)});
+            static_cast<void>(entry);
+            if (!inserted) {
+                return Outcome::failure(LedgerError::ConflictingOrderLifecycleFeeEvent);
+            }
+        }
+        if (staged_history.empty()) {
+            if (finalize != nullptr) {
+                finalize(finalize_context);
+            }
+            return Outcome::success(OrderLifecycleFeePostingStatus::Applied);
+        }
+
+        std::size_t already_applied = 0;
+        for (const auto &id : event_order) {
+            const auto &event = staged_history.find(id)->second;
+            if (applied_at < event.effective_at) {
+                return Outcome::failure(LedgerError::FeePostingTimeMismatch);
+            }
+            const auto prior = order_lifecycle_fee_history_.find(id);
+            if (prior != order_lifecycle_fee_history_.end()) {
+                if (prior->second.effective_at != event.effective_at ||
+                    !std::ranges::equal(prior->second.fees, event.fees, same_fee)) {
+                    return Outcome::failure(LedgerError::ConflictingOrderLifecycleFeeEvent);
+                }
+                ++already_applied;
+            }
+        }
+        if (already_applied != 0) {
+            return already_applied == event_order.size()
+                           ? Outcome::success(OrderLifecycleFeePostingStatus::AlreadyApplied)
+                           : Outcome::failure(LedgerError::ConflictingOrderLifecycleFeeEvent);
+        }
+
+        struct StagedCash {
+            CurrencyId currency;
+            CashBalance balance;
+        };
+        std::vector<StagedCash> staged_cash;
+        std::size_t total_fees = 0;
+        for (const auto &id : event_order) {
+            const auto &event = staged_history.find(id)->second;
+            if (event.fees.size() > std::numeric_limits<std::size_t>::max() - total_fees) {
+                throw std::length_error("lifecycle fee batch exceeds addressable size");
+            }
+            total_fees += event.fees.size();
+        }
+        staged_cash.reserve(total_fees);
+        for (const auto &id : event_order) {
+            const auto &event = staged_history.find(id)->second;
+            const auto *submission_id = std::get_if<OrderSubmissionId>(&id.source);
+            for (const auto &fee : event.fees) {
+                if (fee.posting_time < event.effective_at) {
+                    return Outcome::failure(LedgerError::FeePostingTimeMismatch);
+                }
+                const auto fee_order = fee.order_id();
+                const auto fee_submission = fee.submission_id();
+                const bool valid_attribution = id.order_id
+                                                       ? fee_order == id.order_id && !fee_submission
+                                                       : !fee_order && (submission_id != nullptr) && fee_submission == *submission_id;
+                if (!valid_attribution) {
+                    return Outcome::failure(LedgerError::FeeAttributionMismatch);
+                }
+                if (fee.posting_time > applied_at) {
+                    continue;
+                }
+                auto staged = std::ranges::find(staged_cash, fee.amount.currency_id(), &StagedCash::currency);
+                if (staged == staged_cash.end()) {
+                    const auto balance = cash_.find(fee.amount.currency_id());
+                    if (balance == cash_.end()) {
+                        return Outcome::failure(LedgerError::CashBalanceMissing);
+                    }
+                    staged_cash.push_back({fee.amount.currency_id(), balance->second});
+                    staged = std::prev(staged_cash.end());
+                }
+                if (const auto applied = staged->balance.apply_fee(fee); !applied) {
+                    return Outcome::failure(applied.error());
+                }
+            }
+        }
+
+        order_lifecycle_fee_history_.merge(staged_history);
+        for (const auto &staged : staged_cash) {
+            cash_.find(staged.currency)->second = staged.balance;
+        }
+        if (finalize != nullptr) {
+            finalize(finalize_context);
+        }
+        return Outcome::success(OrderLifecycleFeePostingStatus::Applied);
+    }
+
     Result<TradePostingStatus, TradePostingError> PortfolioLedger::apply_trade(
-        const Fill& fill, const CashPosting& posting) {
-        return apply_trade_transaction(fill, posting, {}, false);
+            const Fill &fill, const CashPosting &posting) {
+        return apply_trade_transaction(fill, posting, {}, {}, false);
     }
 
     Result<TradePostingStatus, TradePostingError> PortfolioLedger::apply_trade_with_fees(
-        const Fill& fill, const CashPosting& posting, const std::span<const FeePosting> fees) {
+            const Fill &fill, const CashPosting &posting, const std::span<const FeePosting> fees) {
         return apply_trade_transaction(fill, posting,
-            std::vector<FeePosting>{fees.begin(), fees.end()}, true);
+                                       std::vector<FeePosting>{fees.begin(), fees.end()}, {}, true);
     }
 
     Result<TradePostingStatus, TradePostingError> PortfolioLedger::apply_trade_transaction(
-        const Fill& fill, const CashPosting& posting, std::vector<FeePosting> fees,
-        const bool require_execution_time, void (*finalize)(const void*) noexcept,
-        const void* finalize_context) {
+            const Fill &fill, const CashPosting &posting, std::vector<FeePosting> fees,
+            std::vector<OrderLifecycleFeePostingBatch> lifecycle_fees,
+            const bool require_execution_time, void (*finalize)(const void *) noexcept,
+            const void *finalize_context) {
         using Outcome = Result<TradePostingStatus, TradePostingError>;
         if (std::this_thread::get_id() != owner_) {
             return Outcome::failure(LedgerError::WrongThread);
@@ -568,16 +726,29 @@ namespace orvyquant {
         const auto prior = trades_.lower_bound(execution_id);
         if (prior != trades_.end() && prior->first == execution_id) {
             if (prior->second.fill != fill || !same_posting(prior->second.posting, posting) ||
-                !std::ranges::equal(prior->second.fees, fees, same_fee)) {
+                !std::ranges::equal(prior->second.fees, fees, same_fee) ||
+                prior->second.lifecycle_fee_ids.size() != lifecycle_fees.size()) {
                 return Outcome::failure(LedgerError::ConflictingExecution);
             }
-            if (finalize) {
+            for (std::size_t index = 0; index < lifecycle_fees.size(); ++index) {
+                const auto &incoming = lifecycle_fees[index];
+                if (prior->second.lifecycle_fee_ids[index] != incoming.id) {
+                    return Outcome::failure(LedgerError::ConflictingExecution);
+                }
+                const auto history = order_lifecycle_fee_history_.find(incoming.id);
+                if (history == order_lifecycle_fee_history_.end() ||
+                    history->second.effective_at != incoming.effective_at ||
+                    !std::ranges::equal(history->second.fees, incoming.fees, same_fee)) {
+                    return Outcome::failure(LedgerError::ConflictingExecution);
+                }
+            }
+            if (finalize != nullptr) {
                 finalize(finalize_context);
             }
             return Outcome::success(TradePostingStatus::AlreadyApplied);
         }
-        const auto source = std::get_if<ExecutionId>(&posting.source);
-        if (!source || *source != execution_id) {
+        const auto *const source = std::get_if<ExecutionId>(&posting.source);
+        if ((source == nullptr) || *source != execution_id) {
             return Outcome::failure(LedgerError::CashSourceMismatch);
         }
         if (posting.posting_time < fill.executed_at()) {
@@ -586,15 +757,52 @@ namespace orvyquant {
         if (require_execution_time && posting.posting_time != fill.executed_at()) {
             return Outcome::failure(LedgerError::CashPostingTimeMismatch);
         }
-        if (std::ranges::any_of(fees, [&](const FeePosting& fee) {
-                return fee.order_id != fill.order_id();
+        if (std::ranges::any_of(fees, [&](const FeePosting &fee) {
+                return fee.order_id() != fill.order_id() || fee.submission_id().has_value();
             })) {
             return Outcome::failure(LedgerError::FeeOrderMismatch);
         }
-        if (require_execution_time && std::ranges::any_of(fees, [&](const FeePosting& fee) {
+        if (require_execution_time && std::ranges::any_of(fees, [&](const FeePosting &fee) {
                 return fee.posting_time != fill.executed_at();
             })) {
             return Outcome::failure(LedgerError::FeePostingTimeMismatch);
+        }
+
+        std::map<OrderLifecycleFeeEventId, PostedOrderLifecycleFees> staged_lifecycle_history;
+        std::vector<OrderLifecycleFeeEventId> lifecycle_fee_ids;
+        lifecycle_fee_ids.reserve(lifecycle_fees.size());
+        for (auto &event : lifecycle_fees) {
+            if (event.effective_at > fill.executed_at()) {
+                return Outcome::failure(LedgerError::FeePostingTimeMismatch);
+            }
+            if (order_lifecycle_fee_history_.contains(event.id)) {
+                return Outcome::failure(LedgerError::ConflictingOrderLifecycleFeeEvent);
+            }
+            const auto [entry, inserted] = staged_lifecycle_history.emplace(event.id,
+                                                                            PostedOrderLifecycleFees{.effective_at = event.effective_at,
+                                                                                                     .fees = std::move(event.fees)});
+            static_cast<void>(entry);
+            if (!inserted) {
+                return Outcome::failure(LedgerError::ConflictingOrderLifecycleFeeEvent);
+            }
+            lifecycle_fee_ids.push_back(event.id);
+        }
+        for (const auto &id : lifecycle_fee_ids) {
+            const auto &event = staged_lifecycle_history.find(id)->second;
+            const auto *submission_id = std::get_if<OrderSubmissionId>(&id.source);
+            for (const auto &fee : event.fees) {
+                const auto fee_order = fee.order_id();
+                const auto fee_submission = fee.submission_id();
+                const bool valid_attribution = id.order_id
+                                                       ? fee_order == id.order_id && !fee_submission
+                                                       : !fee_order && (submission_id != nullptr) && fee_submission == *submission_id;
+                if (!valid_attribution) {
+                    return Outcome::failure(LedgerError::FeeAttributionMismatch);
+                }
+                if (fee.posting_time < event.effective_at) {
+                    return Outcome::failure(LedgerError::FeePostingTimeMismatch);
+                }
+            }
         }
 
         struct StagedCash {
@@ -603,30 +811,29 @@ namespace orvyquant {
         };
         std::optional<StagedCash> primary_cash;
         std::vector<StagedCash> additional_cash;
-        const auto find_staged = [&](const CurrencyId currency) -> CashBalance* {
+        const auto find_staged = [&](const CurrencyId currency) -> CashBalance * {
             if (primary_cash && primary_cash->currency == currency) {
                 return &primary_cash->balance;
             }
-            for (auto& staged : additional_cash) {
+            for (auto &staged : additional_cash) {
                 if (staged.currency == currency) {
                     return &staged.balance;
                 }
             }
             return nullptr;
         };
-        const auto stage_cash = [&]<typename Apply>(const Money amount, const Apply& apply) ->
-            std::optional<CashBalanceError> {
-            auto* balance = find_staged(amount.currency_id());
+        const auto stage_cash = [&]<typename Apply>(const Money amount, const Apply &apply) -> std::optional<CashBalanceError> {
+            auto *balance = find_staged(amount.currency_id());
             if (balance == nullptr) {
                 const auto existing = cash_.find(amount.currency_id());
                 if (existing == cash_.end()) {
                     return CashBalanceError::CurrencyMismatch;
                 }
                 if (!primary_cash) {
-                    primary_cash.emplace(StagedCash{amount.currency_id(), existing->second});
+                    primary_cash.emplace(StagedCash{.currency = amount.currency_id(), .balance = existing->second});
                     balance = &primary_cash->balance;
                 } else {
-                    additional_cash.push_back(StagedCash{amount.currency_id(), existing->second});
+                    additional_cash.push_back(StagedCash{.currency = amount.currency_id(), .balance = existing->second});
                     balance = &additional_cash.back().balance;
                 }
             }
@@ -636,7 +843,7 @@ namespace orvyquant {
             }
             return std::nullopt;
         };
-        if (const auto error = stage_cash(posting.amount, [&](CashBalance& balance) {
+        if (const auto error = stage_cash(posting.amount, [&](CashBalance &balance) {
                 return balance.apply_posting(posting);
             })) {
             if (cash_.contains(posting.amount.currency_id())) {
@@ -644,14 +851,30 @@ namespace orvyquant {
             }
             return Outcome::failure(LedgerError::CashBalanceMissing);
         }
-        for (const auto& fee : fees) {
-            if (const auto error = stage_cash(fee.amount, [&](CashBalance& balance) {
+        for (const auto &fee : fees) {
+            if (const auto error = stage_cash(fee.amount, [&](CashBalance &balance) {
                     return balance.apply_fee(fee);
                 })) {
                 if (cash_.contains(fee.amount.currency_id())) {
                     return Outcome::failure(*error);
                 }
                 return Outcome::failure(LedgerError::CashBalanceMissing);
+            }
+        }
+        for (const auto &id : lifecycle_fee_ids) {
+            const auto &event = staged_lifecycle_history.find(id)->second;
+            for (const auto &fee : event.fees) {
+                if (fee.posting_time > fill.executed_at()) {
+                    continue;
+                }
+                if (const auto error = stage_cash(fee.amount, [&](CashBalance &balance) {
+                        return balance.apply_fee(fee);
+                    })) {
+                    if (cash_.contains(fee.amount.currency_id())) {
+                        return Outcome::failure(*error);
+                    }
+                    return Outcome::failure(LedgerError::CashBalanceMissing);
+                }
             }
         }
         const auto instrument_id = fill.instrument_id();
@@ -664,7 +887,7 @@ namespace orvyquant {
         }
 
         const auto trade = trades_.emplace_hint(prior, execution_id,
-            PostedTrade{.fill = fill, .posting = posting, .fees = std::move(fees)});
+                                                PostedTrade{.fill = fill, .posting = posting, .fees = std::move(fees), .lifecycle_fee_ids = std::move(lifecycle_fee_ids)});
         if (has_position) {
             existing_position->second = updated_position;
         } else {
@@ -675,16 +898,17 @@ namespace orvyquant {
                 throw;
             }
         }
+        order_lifecycle_fee_history_.merge(staged_lifecycle_history);
         if (primary_cash) {
             cash_.find(primary_cash->currency)->second = primary_cash->balance;
         }
-        for (const auto& staged : additional_cash) {
+        for (const auto &staged : additional_cash) {
             cash_.find(staged.currency)->second = staged.balance;
         }
-        if (finalize) {
+        if (finalize != nullptr) {
             finalize(finalize_context);
         }
         return Outcome::success(TradePostingStatus::Applied);
     }
 
-}  // namespace orvyquant
+} // namespace orvyquant
