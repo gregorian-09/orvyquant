@@ -1444,7 +1444,8 @@ namespace {
                                                     must_have_value(
                                                             order.request().stop_price()))
                                           : StopTriggerDecision::no_trigger();
-            return Result<Proposal, StopTriggerPolicyFailure>::success({next, decision});
+            return Result<Proposal, StopTriggerPolicyFailure>::success(
+                    {.next_count = next, .next_decision = decision});
         }
 
         void commit(const Proposal &proposal) noexcept { consecutive_ = proposal.next_count; }
