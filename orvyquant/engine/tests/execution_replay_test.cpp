@@ -92,6 +92,38 @@ namespace {
         }
     };
 
+    struct RejectLimitValidation {
+        [[nodiscard]] Result<OrderRequest, OrderValidationError> validate(
+                const OrderRequest &request, const InstrumentTermsRevision *,
+                MarketTimestamp) const noexcept {
+            if (request.type() == OrderType::Limit) {
+                return Result<OrderRequest, OrderValidationError>::failure(
+                        OrderValidationError::PolicyRejected);
+            }
+            return Result<OrderRequest, OrderValidationError>::success(request);
+        }
+    };
+
+    struct SelectLastIntent {
+        std::size_t *calls{};
+
+        [[nodiscard]] Result<std::vector<std::size_t>, IntentArbitrationError> resolve(
+                const std::span<const RiskCandidate> candidates,
+                const std::span<const IntentConflictPair> conflicts) const noexcept {
+            ++*calls;
+            if (candidates.size() != 2U || conflicts.size() != 1U) {
+                return Result<std::vector<std::size_t>, IntentArbitrationError>::failure(
+                        IntentArbitrationError::PolicyFailure);
+            }
+            try {
+                return Result<std::vector<std::size_t>, IntentArbitrationError>::success({1U});
+            } catch (...) {
+                return Result<std::vector<std::size_t>, IntentArbitrationError>::failure(
+                        IntentArbitrationError::AllocationFailure);
+            }
+        }
+    };
+
     constexpr ReplayEvent close(MarketTimestamp end, std::int64_t closing_price) {
         const auto interval = must_have_value(BarInterval::from_bounds(end - 1min, end));
         const auto value = price(closing_price);
@@ -1663,15 +1695,21 @@ namespace {
         return true;
     }
 
+    /** @brief Verifies validation errors and custom arbitration through replay. */
     bool callback_intent_batch_coalesces_arbitrates_and_rechecks_risk() {
         constexpr OrderSubmissionId equivalent_one{.sequence = 101, .submitter = OrderSubmitterId{7}};
         constexpr OrderSubmissionId equivalent_two{.sequence = 102, .submitter = OrderSubmitterId{7}};
         constexpr OrderSubmissionId conflict_one{.sequence = 103, .submitter = OrderSubmitterId{7}};
         constexpr OrderSubmissionId conflict_two{.sequence = 104, .submitter = OrderSubmitterId{7}};
         constexpr OrderSubmissionId independent{.sequence = 105, .submitter = OrderSubmitterId{7}};
+        constexpr OrderSubmissionId invalid{.sequence = 106, .submitter = OrderSubmitterId{7}};
+        constexpr OrderSubmissionId custom_one{.sequence = 107, .submitter = OrderSubmitterId{7}};
+        constexpr OrderSubmissionId custom_two{.sequence = 108, .submitter = OrderSubmitterId{7}};
         constexpr IntentTimes timing{.known_at = open_time, .effective_at = open_time};
         const auto ten = must_have_value(Quantity::from_scaled_units(10));
         const auto request = must_have_value(OrderRequest::market(stock, OrderSide::Buy, ten));
+        const auto invalid_request = must_have_value(
+                OrderRequest::limit(stock, OrderSide::Buy, ten, price(100)));
         const std::array intents{
                 DirectOrderIntent{.submission_id = equivalent_one, .timing = timing, .request = request},
                 DirectOrderIntent{.submission_id = equivalent_two, .timing = timing, .request = request},
@@ -1679,6 +1717,11 @@ namespace {
                 DirectOrderIntent{.submission_id = conflict_two, .timing = timing, .request = request},
                 DirectOrderIntent{.submission_id = close_signal, .timing = timing, .request = request},
                 DirectOrderIntent{.submission_id = independent, .timing = timing, .request = request},
+                DirectOrderIntent{.submission_id = invalid, .timing = timing, .request = invalid_request},
+        };
+        const std::array custom_intents{
+                DirectOrderIntent{.submission_id = custom_one, .timing = timing, .request = request},
+                DirectOrderIntent{.submission_id = custom_two, .timing = timing, .request = request},
         };
         constexpr std::array equivalent_indices{std::size_t{0}, std::size_t{1}};
         const std::array equivalent_groups{
@@ -1688,6 +1731,7 @@ namespace {
                 IntentConflictPair{.first = 2, .second = 3},
                 IntentConflictPair{.first = 4, .second = 5},
         };
+        constexpr std::array custom_conflict{IntentConflictPair{.first = 0, .second = 1}};
         std::size_t evaluations{};
         bool snapshot_is_valid = true;
         const HardRiskGate gate{RiskAdmissionProbe{.evaluations = &evaluations,
@@ -1709,23 +1753,56 @@ namespace {
                         return;
                     }
                     const auto &receipt = batch.value();
-                    valid = receipt.submissions.size() == 2U &&
+                    const auto *validation = receipt.submissions.size() > 2U
+                                                     ? &receipt.submissions.at(2).result
+                                                     : nullptr;
+                    const auto *validation_error = validation != nullptr && !*validation
+                                                           ? std::get_if<OrderSubmissionError>(
+                                                                     &validation->error())
+                                                           : nullptr;
+                    const auto *risk_rejection = receipt.preflight_rejections.size() > 1U
+                                                         ? std::get_if<RiskGateDecision>(
+                                                                   &receipt.preflight_rejections
+                                                                            .at(1)
+                                                                            .reason)
+                                                         : nullptr;
+                    valid = receipt.submissions.size() == 3U &&
                             receipt.submissions.at(0).representative_index == 0U &&
                             receipt.submissions.at(0).result &&
                             receipt.submissions.at(0).provenance.provenance_index_count() == 2U &&
                             receipt.submissions.at(1).representative_index == 5U &&
-                            receipt.preflight_rejections.size() == 1U &&
+                            receipt.submissions.at(2).representative_index == 6U &&
+                            validation_error != nullptr &&
+                            *validation_error == OrderSubmissionError::OrderValidationRejected &&
+                            receipt.submissions.at(0).result.value().decision.disposition ==
+                                    RiskGateDisposition::Reduced &&
+                            receipt.submissions.at(0).result.value().decision.maximum_quantity &&
+                            receipt.submissions.at(0)
+                                            .result.value()
+                                            .decision.maximum_quantity->scaled_units() == 4 &&
+                            risk_rejection != nullptr &&
+                            risk_rejection->disposition == RiskGateDisposition::Rejected &&
+                            receipt.preflight_rejections.size() == 2U &&
                             receipt.coalesced_representatives.size() == 4U &&
                             receipt.arbitration.selected_indices.size() == 2U &&
                             receipt.arbitration.diagnostics.size() == 2U;
+                    std::size_t arbitrator_calls{};
+                    const SelectLastIntent arbitrator{.calls = &arbitrator_calls};
+                    const auto custom_batch = context.submit_intent_batch(
+                            custom_intents, {}, custom_conflict, arbitrator);
+                    valid = valid && custom_batch && arbitrator_calls == 1U &&
+                            custom_batch.value().arbitration.selected_indices ==
+                                    std::vector<std::size_t>{1U} &&
+                            custom_batch.value().submissions.size() == 1U &&
+                            custom_batch.value().submissions.at(0).representative_index == 1U;
                     const std::array alias_only{intents.at(1)};
                     const auto alias_retry = context.submit_intent_batch(alias_only, {}, {});
                     valid = valid && alias_retry && alias_retry.value().submissions.size() == 1U &&
                             !alias_retry.value().submissions.at(0).result.value().is_new &&
                             alias_retry.value().submissions.at(0).result.value().order_id ==
                                     receipt.submissions.at(0).result.value().order_id;
-                    valid = valid && evaluations == 8U && snapshot_is_valid;
-                }, 0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+                    valid = valid && evaluations == 11U && snapshot_is_valid;
+                }, 0, {}, {}, {}, nullptr, RejectLimitValidation{}, gate);
         return replayed.has_value() && called && valid;
     }
 
