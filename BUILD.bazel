@@ -160,6 +160,12 @@ cc_test(
 )
 
 cc_test(
+    name = "capital_reservation_book_test",
+    srcs = ["orvyquant/domain/tests/accounting/capital_reservation_book_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "capital_policy_test",
     srcs = ["orvyquant/domain/tests/accounting/capital_policy_test.cpp"],
     deps = [":engine"],
