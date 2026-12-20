@@ -14,6 +14,8 @@
 #include "orvyquant/domain/headers/instruments/instrument_lifecycle.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 #include "orvyquant/domain/headers/orders/order_validation.hpp"
+#include "orvyquant/domain/headers/orders/target_order_template.hpp"
+#include "orvyquant/domain/headers/orders/target_rebalance_policy.hpp"
 
 #include <concepts>
 #include <cstdint>
@@ -32,6 +34,21 @@ namespace orvyquant {
             const InstrumentTermsRevision *terms, const MarketTimestamp at) {
         { policy.validate(request, terms, at) }
           -> std::same_as<Result<OrderRequest, OrderValidationError>>;
+    };
+
+    /// Converts a position target and reconciled delta into a profiled order candidate.
+    template <typename Policy>
+    concept TargetOrderTemplatePolicy = requires(
+            const Policy &policy, const PositionTargetIntent &intent, const TargetOrderDelta &delta) {
+        { policy.create(intent, delta) }
+          -> std::same_as<Result<TargetOrderCandidate, TargetOrderTemplateError>>;
+    };
+
+    /// Selects explicit target-reconciliation events without mutating portfolio state.
+    template <typename Policy>
+    concept TargetRebalancePolicy = requires(
+            Policy &policy, const TargetRebalanceEvent &event) {
+        { policy.should_reconcile(event) } noexcept -> std::same_as<bool>;
     };
 
     /// Observable state returned by a user-supplied trading calendar.
