@@ -7,6 +7,7 @@
 #include "orvyquant/domain/headers/accounting/lifecycle_posting.hpp"
 #include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
+#include "orvyquant/domain/headers/accounting/capital_policy.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
@@ -42,7 +43,7 @@ namespace orvyquant {
             const std::span<const RiskCandidate> candidates,
             const std::span<const IntentConflictPair> conflicts) {
         { arbitrator.resolve(candidates, conflicts) } noexcept
-                -> std::same_as<Result<std::vector<std::size_t>, IntentArbitrationError>>;
+          -> std::same_as<Result<std::vector<std::size_t>, IntentArbitrationError>>;
     };
 
     /// Policy contract used to validate or normalize an order before acceptance.
@@ -52,6 +53,13 @@ namespace orvyquant {
             const InstrumentTermsRevision *terms, const MarketTimestamp at) {
         { policy.validate(request, terms, at) }
           -> std::same_as<Result<OrderRequest, OrderValidationError>>;
+    };
+
+    /// Proposes buying power and candidate reserves from immutable point-in-time state.
+    template <typename Policy>
+    concept CapitalPolicy = requires(const Policy &policy, const CapitalSnapshot &snapshot,
+                                     const CapitalRequest &request) {
+        { policy.evaluate(snapshot, request) } -> std::same_as<CapitalPolicyResult>;
     };
 
     /// Converts a position target and reconciled delta into a profiled order candidate.
