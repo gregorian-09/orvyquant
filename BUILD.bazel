@@ -501,6 +501,15 @@ cc_test(
 )
 
 cc_test(
+    name = "intent_coalescing_test",
+    srcs = [
+        "orvyquant/domain/tests/orders/intent_coalescing_test.cpp",
+        "orvyquant/domain/tests/test_support.hpp",
+    ],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "hard_risk_test",
     srcs = [
         "orvyquant/domain/tests/orders/hard_risk_test.cpp",
