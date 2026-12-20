@@ -442,6 +442,8 @@ namespace {
         bool rejected_with_diagnostic = false;
         bool reduced_with_first_id = false;
         bool retry_retains_reduction = false;
+        bool retry_shares_diagnostics = false;
+        const RiskDiagnostic *first_diagnostic = nullptr;
         const auto replayed = replay_with_execution(
                 input, next_bar_open_fill,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
@@ -465,16 +467,22 @@ namespace {
                                             order->request().quantity().scaled_units() == 4 &&
                                             accepted.value().decision.disposition ==
                                                     RiskGateDisposition::Reduced;
+                    if (accepted) {
+                        first_diagnostic = accepted.value().decision.diagnostics.view().data();
+                    }
                     const auto retry = context.submit(second_signal, larger_buy);
                     retry_retains_reduction = retry && !retry.value().is_new &&
                                               retry.value().order_id == OrderId{1} &&
                                               retry.value().decision.disposition ==
                                                       RiskGateDisposition::Reduced &&
                                               retry.value().decision.diagnostics.size() == 1;
+                    retry_shares_diagnostics = retry && first_diagnostic != nullptr &&
+                                               retry.value().decision.diagnostics.view().data() ==
+                                                       first_diagnostic;
                 },
                 0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
         return replayed && rejected_with_diagnostic && reduced_with_first_id &&
-               retry_retains_reduction &&
+               retry_retains_reduction && retry_shares_diagnostics &&
                evaluations == 2 && snapshot_is_valid;
     }
 

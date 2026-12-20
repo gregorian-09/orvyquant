@@ -172,11 +172,7 @@ namespace orvyquant {
                 const auto stored_decision = risk_decisions_.find(key);
                 const auto decision = stored_decision != risk_decisions_.end()
                                               ? stored_decision->second
-                                              : RiskGateDecision{
-                                                        .disposition = RiskGateDisposition::Allowed,
-                                                        .maximum_quantity = std::nullopt,
-                                                        .diagnostics = {},
-                                                };
+                                              : RiskSubmissionDecision{};
                 return Outcome::success(RiskSubmissionReceipt{prior->value(), decision});
             }
             if (submitting_) {
@@ -207,12 +203,8 @@ namespace orvyquant {
                 if (!rejected) {
                     return Outcome::failure(rejected.error());
                 }
-                return Outcome::success(RiskSubmissionReceipt{
-                        rejected.value(),
-                        RiskGateDecision{.disposition = RiskGateDisposition::Allowed,
-                                         .maximum_quantity = std::nullopt,
-                                         .diagnostics = {}},
-                });
+                return Outcome::success(
+                        RiskSubmissionReceipt{rejected.value(), RiskSubmissionDecision{}});
             };
 
             const InstrumentTermsRevision *revision = nullptr;
@@ -399,9 +391,12 @@ namespace orvyquant {
                     return reject_submission(request, OrderSubmissionError::UnsupportedOrderType);
                 }
             }
-            std::map<OrderSubmissionId, RiskGateDecision> staged_risk_decision;
-            if (risk_decision.disposition == RiskGateDisposition::Reduced) {
-                staged_risk_decision.emplace(key, risk_decision);
+            const bool risk_was_reduced =
+                    risk_decision.disposition == RiskGateDisposition::Reduced;
+            auto submission_decision = RiskSubmissionDecision{std::move(risk_decision)};
+            std::map<OrderSubmissionId, RiskSubmissionDecision> staged_risk_decision;
+            if (risk_was_reduced) {
+                staged_risk_decision.emplace(key, submission_decision);
             }
             const auto expiry = resolved_expiry ? resolved_expiry : request.expires_at();
             auto pending_entry = pending_.end();
@@ -538,7 +533,7 @@ namespace orvyquant {
                     return Outcome::failure(RiskSubmissionError{receipt.error()});
                 }
                 return Outcome::success(
-                        RiskSubmissionReceipt{receipt.value(), std::move(risk_decision)});
+                        RiskSubmissionReceipt{receipt.value(), std::move(submission_decision)});
             } catch (...) {
                 rollback_admission();
                 throw;
@@ -606,9 +601,7 @@ namespace orvyquant {
                 }
                 return Outcome::success(RiskSubmissionReceipt{
                         prior->value(),
-                        RiskGateDecision{.disposition = RiskGateDisposition::Allowed,
-                                         .maximum_quantity = std::nullopt,
-                                         .diagnostics = {}},
+                        RiskSubmissionDecision{},
                 });
             }
             const auto reject_submission = [&](const OrderSubmissionError reason) -> Outcome {
@@ -635,9 +628,7 @@ namespace orvyquant {
                 }
                 return Outcome::success(RiskSubmissionReceipt{
                         rejected.value(),
-                        RiskGateDecision{.disposition = RiskGateDisposition::Allowed,
-                                         .maximum_quantity = std::nullopt,
-                                         .diagnostics = {}},
+                        RiskSubmissionDecision{},
                 });
             };
             const auto group = oco_groups_.find(group_id);

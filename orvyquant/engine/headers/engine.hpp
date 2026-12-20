@@ -2990,7 +2990,7 @@ namespace orvyquant {
             std::map<InstrumentId, VisibleSnapshot<std::optional<Position>>>
                     visible_positions_;
             std::map<ExecutionId, PendingVisibility> pending_visibility_;
-            std::map<OrderSubmissionId, RiskGateDecision> risk_decisions_;
+            std::map<OrderSubmissionId, RiskSubmissionDecision> risk_decisions_;
             const void *hard_risk_model_{};
             HardRiskEvaluator evaluate_hard_risk_{};
             std::uint64_t last_execution_{0};

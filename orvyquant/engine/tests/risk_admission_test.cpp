@@ -10,10 +10,11 @@ namespace {
     bool accepted_submission_retains_risk_decision() {
         const RiskSubmissionReceipt receipt{
                 OrderSubmissionReceipt{.order_id = OrderId{7}, .is_new = true},
-                RiskGateDecision{.disposition = RiskGateDisposition::Reduced,
-                                 .maximum_quantity = Quantity::from_scaled_units(4),
-                                 .diagnostics = {{.constraint_id = RiskConstraintId{2},
-                                                  .reason_code = RiskReasonCode{5}}}},
+                RiskSubmissionDecision{RiskGateDecision{
+                        .disposition = RiskGateDisposition::Reduced,
+                        .maximum_quantity = Quantity::from_scaled_units(4),
+                        .diagnostics = {{.constraint_id = RiskConstraintId{2},
+                                         .reason_code = RiskReasonCode{5}}}}},
         };
         return receipt.order_id == OrderId{7} &&
                receipt.decision.disposition == RiskGateDisposition::Reduced &&

@@ -5,9 +5,14 @@
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
 
+#include <cstddef>
 #include <functional>
+#include <memory>
+#include <span>
 #include <type_traits>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace orvyquant {
 
@@ -94,18 +99,6 @@ namespace orvyquant {
     };
 
     /**
-     * @brief Accepted order receipt paired with its hard-risk outcome.
-     *
-     * A reduced decision describes the effective quantity submitted to the
-     * order registry. An allowed decision preserves the caller's validated
-     * quantity. A rejected decision is returned as `RiskSubmissionError` and
-     * never appears in this receipt.
-     */
-    struct RiskSubmissionReceipt : OrderSubmissionReceipt {
-        RiskGateDecision decision; ///< Hard-risk decision for the accepted request.
-    };
-
-    /**
      * @brief Failure of a risk-aware order submission.
      *
      * `OrderSubmissionError` reports ordinary admission failures.
@@ -115,6 +108,68 @@ namespace orvyquant {
      */
     using RiskSubmissionError =
             std::variant<OrderSubmissionError, HardRiskGateError, RiskGateDecision>;
+
+    /** @brief Immutable diagnostics shared by the first receipt and exact retries. */
+    class RiskSubmissionDiagnostics {
+    public:
+        RiskSubmissionDiagnostics() noexcept = default;
+
+        explicit RiskSubmissionDiagnostics(std::vector<RiskDiagnostic> &&diagnostics) {
+            if (!diagnostics.empty()) {
+                values_ = std::make_shared<const std::vector<RiskDiagnostic>>(
+                        std::move(diagnostics));
+            }
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept {
+            return values_ != nullptr ? values_->size() : 0;
+        }
+
+        [[nodiscard]] bool empty() const noexcept { return size() == 0; }
+
+        [[nodiscard]] const RiskDiagnostic &at(const std::size_t index) const {
+            return values_ != nullptr ? values_->at(index) : empty_values().at(index);
+        }
+
+        [[nodiscard]] std::span<const RiskDiagnostic> view() const noexcept {
+            return values_ != nullptr ? std::span<const RiskDiagnostic>{*values_}
+                                      : std::span<const RiskDiagnostic>{};
+        }
+
+    private:
+        [[nodiscard]] static const std::vector<RiskDiagnostic> &empty_values() noexcept {
+            static const std::vector<RiskDiagnostic> values;
+            return values;
+        }
+
+        std::shared_ptr<const std::vector<RiskDiagnostic>> values_;
+    };
+
+    /** @brief Accepted hard-risk outcome with shared immutable diagnostics. */
+    struct RiskSubmissionDecision {
+        RiskGateDisposition disposition{RiskGateDisposition::Allowed};
+        std::optional<Quantity> maximum_quantity;
+        RiskSubmissionDiagnostics diagnostics;
+
+        RiskSubmissionDecision() noexcept = default;
+
+        explicit RiskSubmissionDecision(RiskGateDecision &&decision)
+            : disposition{decision.disposition}, maximum_quantity{decision.maximum_quantity},
+              diagnostics{std::move(decision.diagnostics)} {}
+    };
+
+    /**
+     * @brief Accepted order receipt paired with its hard-risk outcome.
+     *
+     * A reduced decision describes the effective quantity submitted to the
+     * order registry. An allowed decision preserves the caller's validated
+     * quantity. A rejected decision is returned as `RiskSubmissionError` and
+     * never appears in this receipt. Its immutable diagnostics share storage
+     * with the decision retained for exact retries.
+     */
+    struct RiskSubmissionReceipt : OrderSubmissionReceipt {
+        RiskSubmissionDecision decision; ///< Hard-risk decision for the accepted request.
+    };
 
     using RiskSubmissionResult = Result<RiskSubmissionReceipt, RiskSubmissionError>;
 
