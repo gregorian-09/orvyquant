@@ -455,6 +455,15 @@ cc_test(
 )
 
 cc_test(
+    name = "target_child_replacement_test",
+    srcs = [
+        "orvyquant/domain/tests/orders/target_child_replacement_test.cpp",
+        "orvyquant/domain/tests/test_support.hpp",
+    ],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "order_validation_test",
     srcs = [
         "orvyquant/domain/tests/orders/order_validation_test.cpp",

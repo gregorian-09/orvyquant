@@ -7,6 +7,7 @@
 
 #include <concepts>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 namespace orvyquant {
@@ -91,6 +92,23 @@ namespace orvyquant {
         [[nodiscard]] constexpr IntentRevision revision() const noexcept { return revision_; }
         /// Returns the profile the run must resolve before admitting this request.
         [[nodiscard]] constexpr ExecutionProfileId execution_profile() const noexcept { return profile_id_; }
+
+        /**
+         * @brief Copies the candidate with a different positive request quantity.
+         * @param quantity New quantity in the request's existing unit convention.
+         * @return Adjusted candidate, or empty for zero quantity.
+         *
+         * Target identity, revision, order attributes, and execution profile
+         * are retained. Use this for sequential replacement chain totals.
+         */
+        [[nodiscard]] constexpr std::optional<TargetOrderCandidate> with_quantity(
+                const Quantity quantity) const noexcept {
+            const auto adjusted = request_.with_quantity(quantity);
+            if (!adjusted) {
+                return std::nullopt;
+            }
+            return TargetOrderCandidate{*adjusted, target_key_, revision_, profile_id_};
+        }
 
     private:
         constexpr TargetOrderCandidate(const OrderRequest &request, const PositionTargetKey &target_key,
