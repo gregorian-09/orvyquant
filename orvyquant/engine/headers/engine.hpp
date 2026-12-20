@@ -19,6 +19,7 @@
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_replay.hpp"
+#include "orvyquant/engine/headers/risk_admission.hpp"
 
 #include <algorithm>
 #include <array>
