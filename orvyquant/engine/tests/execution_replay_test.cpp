@@ -59,6 +59,39 @@ namespace {
     constexpr OrderSubmissionId open_signal{.sequence = 2, .submitter = OrderSubmitterId{1}};
     constexpr auto buy = must_have_value(OrderRequest::market(stock, OrderSide::Buy, one));
 
+    [[nodiscard]] std::optional<OrderSubmissionError> ordinary_submission_error(
+            const RiskSubmissionError &error) noexcept {
+        if (const auto *submission = std::get_if<OrderSubmissionError>(&error)) {
+            return *submission;
+        }
+        return std::nullopt;
+    }
+
+    struct RiskAdmissionProbe {
+        std::size_t *evaluations{};
+        bool *snapshot_is_valid{};
+
+        template <typename Snapshot>
+        [[nodiscard]] RiskAssessment assess(const RiskCandidate &candidate,
+                                            const Snapshot &snapshot) const noexcept {
+            ++*evaluations;
+            *snapshot_is_valid = *snapshot_is_valid && snapshot.as_of() == open_time;
+            const bool visited = snapshot.visit_live_orders(
+                    [](const OrderSubmissionId &, const WorkingOrder &) noexcept {});
+            *snapshot_is_valid = *snapshot_is_valid && visited;
+            const auto *source = std::get_if<OrderSubmissionId>(&candidate.source);
+            if (source != nullptr && source->sequence == close_signal.sequence) {
+                return RiskAssessment::reject(
+                        RiskDiagnostic{.constraint_id = RiskConstraintId{1},
+                                       .reason_code = RiskReasonCode{1}});
+            }
+            return RiskAssessment::reduce_to(
+                    must_have_value(Quantity::from_scaled_units(4)),
+                    RiskDiagnostic{.constraint_id = RiskConstraintId{1},
+                                   .reason_code = RiskReasonCode{2}});
+        }
+    };
+
     constexpr ReplayEvent close(MarketTimestamp end, std::int64_t closing_price) {
         const auto interval = must_have_value(BarInterval::from_bounds(end - 1min, end));
         const auto value = price(closing_price);
@@ -393,6 +426,56 @@ namespace {
                diagnostic->ask && diagnostic->ask->scaled_units() == 100 &&
                diagnostic->action == QuoteQualityAction::StopReplay &&
                policy_calls == 0 && strategy_calls == 0;
+    }
+
+    /** @brief Risk rejection keeps its diagnostics and consumes no submission ID. */
+    bool hard_risk_rejection_is_synchronous_and_does_not_reserve_an_id() {
+        constexpr std::array input{close(open_time, 101)};
+        std::size_t evaluations = 0;
+        bool snapshot_is_valid = true;
+        const HardRiskGate gate{RiskAdmissionProbe{.evaluations = &evaluations,
+                                                   .snapshot_is_valid = &snapshot_is_valid}};
+        constexpr OrderSubmissionId second_signal{.sequence = 2,
+                                                  .submitter = OrderSubmitterId{1}};
+        const auto ten = must_have_value(Quantity::from_scaled_units(10));
+        const auto larger_buy = must_have_value(OrderRequest::market(stock, OrderSide::Buy, ten));
+        bool rejected_with_diagnostic = false;
+        bool reduced_with_first_id = false;
+        bool retry_retains_reduction = false;
+        const auto replayed = replay_with_execution(
+                input, next_bar_open_fill,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (!std::holds_alternative<BarEvent>(event.payload())) {
+                        return;
+                    }
+                    const auto rejected = context.submit(close_signal, buy);
+                    if (!rejected) {
+                        const auto *decision = std::get_if<RiskGateDecision>(&rejected.error());
+                        rejected_with_diagnostic = decision != nullptr &&
+                                                   decision->disposition == RiskGateDisposition::Rejected &&
+                                                   decision->diagnostics.size() == 1;
+                    }
+                    const auto absent = context.order(OrderId{1});
+                    const auto accepted = context.submit(second_signal, larger_buy);
+                    const auto order = accepted && accepted.value().order_id
+                                               ? context.order(*accepted.value().order_id)
+                                               : std::nullopt;
+                    reduced_with_first_id = !absent && accepted && accepted.value().is_new &&
+                                            accepted.value().order_id == OrderId{1} && order &&
+                                            order->request().quantity().scaled_units() == 4 &&
+                                            accepted.value().decision.disposition ==
+                                                    RiskGateDisposition::Reduced;
+                    const auto retry = context.submit(second_signal, larger_buy);
+                    retry_retains_reduction = retry && !retry.value().is_new &&
+                                              retry.value().order_id == OrderId{1} &&
+                                              retry.value().decision.disposition ==
+                                                      RiskGateDisposition::Reduced &&
+                                              retry.value().decision.diagnostics.size() == 1;
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed && rejected_with_diagnostic && reduced_with_first_id &&
+               retry_retains_reduction &&
+               evaluations == 2 && snapshot_is_valid;
     }
 
     bool explicit_allow_mode_passes_locked_quotes_to_execution_policy() {
@@ -1099,7 +1182,7 @@ namespace {
                                                        [&](const ReplayEvent &, const ExecutionReplayContext &context) {
                                                            const auto receipt = context.submit(close_signal, day_order);
                                                            if (!receipt) {
-                                                               missing_calendar = receipt.error();
+                                                               missing_calendar = ordinary_submission_error(receipt.error());
                                                            }
                                                        });
 
@@ -1113,10 +1196,10 @@ namespace {
                                                               const auto gtd = context.submit(close_signal, gtd_order);
                                                               const auto unspecified = context.submit(open_signal, unresolved_order);
                                                               if (!gtd) {
-                                                                  invalid_expiry = gtd.error();
+                                                                  invalid_expiry = ordinary_submission_error(gtd.error());
                                                               }
                                                               if (!unspecified) {
-                                                                  unresolved = unspecified.error();
+                                                                  unresolved = ordinary_submission_error(unspecified.error());
                                                               }
                                                           });
         return active_replay && active_valid && no_calendar &&
@@ -1239,7 +1322,7 @@ namespace {
         const auto replayed = replay_with_execution(input, ArrivalOnlyPolicy{}, [&](const ReplayEvent &, const ExecutionReplayContext &context) {
                 const auto unsupported = context.submit(close_signal, stop);
                 if (!unsupported) {
-                    rejection = unsupported.error();
+                    rejection = ordinary_submission_error(unsupported.error());
                 }
                 const auto supported = context.submit(open_signal, buy);
                 if (supported) {
@@ -1268,15 +1351,15 @@ namespace {
                                                     [&](const ReplayEvent &, const ExecutionReplayContext &context) {
                                                         const auto unsupported = context.submit(close_signal, stop);
                                                         if (!unsupported) {
-                                                            rejection = unsupported.error();
+                                                            rejection = ordinary_submission_error(unsupported.error());
                                                         }
                                                         const auto retried = context.submit(close_signal, stop);
                                                         if (!retried) {
-                                                            retry_rejection = retried.error();
+                                                            retry_rejection = ordinary_submission_error(retried.error());
                                                         }
                                                         const auto conflicting = context.submit(close_signal, buy);
                                                         if (!conflicting) {
-                                                            conflicting_retry = conflicting.error();
+                                                            conflicting_retry = ordinary_submission_error(conflicting.error());
                                                         }
                                                         const auto accepted = context.submit(open_signal, buy);
                                                         if (accepted) {
@@ -1620,6 +1703,7 @@ int main() try {
     check("limit-price validation", rejects_a_fill_that_violates_the_limit());
     check("invalid quote visibility", quote_events_reach_policy_with_invalid_quotes_preserved());
     check("strict quote-quality diagnostic", strict_quote_quality_returns_diagnostic_without_waiting_orders());
+    check("hard-risk admission", hard_risk_rejection_is_synchronous_and_does_not_reserve_an_id());
     check("stale quote diagnostic", stale_quote_stops_with_a_distinct_diagnostic());
     check("quote-age boundary", stale_quote_policy_obeys_age_boundary_and_allow_action());
     check("allowed locked quote", explicit_allow_mode_passes_locked_quotes_to_execution_policy());

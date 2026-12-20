@@ -604,13 +604,27 @@ namespace orvyquant {
                          QuoteQualityDiagnostic, LifecycleReplayError,
                          StopTriggerPolicyDiagnostic>;
     using OrderBracketError =
-            std::variant<OrderBracketIssue, OrderGroupError, OrderSubmissionError>;
+            std::variant<OrderBracketIssue, OrderGroupError, OrderSubmissionError,
+                         HardRiskGateError, RiskGateDecision>;
+    using RiskAwareOrderReplaceError =
+            std::variant<OrderReplaceFailure, OrderCancelError, OrderSubmissionError,
+                         HardRiskGateError, RiskGateDecision>;
 
     namespace detail {
         struct BuiltinTriggerOnly {};
+        struct NoHardRiskGate {};
         class ExecutionReplayState;
         class DepthAccountingReplay;
     } // namespace detail
+
+    template <typename Gate>
+    concept ReplayHardRiskGate =
+            std::same_as<std::remove_cvref_t<Gate>, detail::NoHardRiskGate> ||
+            requires(const std::remove_cvref_t<Gate> &gate, const RiskCandidate &candidate,
+                     const ExecutionRiskSnapshot &snapshot) {
+                { gate.evaluate(candidate, snapshot) } ->
+                        std::same_as<Result<RiskGateDecision, HardRiskGateError>>;
+            };
 
     /**
      * @brief Strategy access to committed, report-visible state during one
@@ -647,7 +661,7 @@ namespace orvyquant {
          * @return The admission receipt or submission error.
          * @throws std::bad_alloc If order or tracking storage cannot be allocated.
          */
-        [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError>
+        [[nodiscard]] RiskSubmissionResult
         submit(OrderSubmissionId key, const OrderRequest &request) const;
 
         /**
@@ -681,7 +695,7 @@ namespace orvyquant {
          * Cancellation takes effect before the replacement is validated and
          * submitted. If replacement submission fails, the old order remains canceled.
          */
-        [[nodiscard]] Result<OrderReplaceReceipt, OrderReplaceError>
+        [[nodiscard]] Result<OrderReplaceReceipt, RiskAwareOrderReplaceError>
         replace(OrderCancelRequestId cancel_id, OrderSubmissionId submission_id,
                 OrderId old_order_id, const OrderRequest &requested_total) const;
 
@@ -706,7 +720,7 @@ namespace orvyquant {
          * @param request Order matching the group's instrument, side, and exit mode.
          * @return Normal order receipt or a typed submission error.
          */
-        [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError>
+        [[nodiscard]] RiskSubmissionResult
         submit_oco_member(OrderGroupId group_id, OrderSubmissionId key,
                           const OrderRequest &request) const;
 
@@ -843,6 +857,8 @@ namespace orvyquant {
         class ExecutionReplayState {
         public:
             using LifecycleFeeFinalizer = void (*)(const void *) noexcept;
+            using HardRiskEvaluator = Result<RiskGateDecision, HardRiskGateError> (*)(
+                    const void *, const RiskCandidate &, const ExecutionRiskSnapshot &);
             using LifecycleFeeHandler = Result<void, AccountingReplayError> (*)(
                     ExecutionReplayState &, void *, std::span<const OrderLifecycleFeeEvent>,
                     const ReplayContext &, LifecycleFeeFinalizer, const void *, std::size_t);
@@ -934,6 +950,38 @@ namespace orvyquant {
                 };
             }
 
+            template <typename Gate>
+                requires requires(const Gate &gate, const RiskCandidate &candidate,
+                                  const ExecutionRiskSnapshot &snapshot) {
+                    { gate.evaluate(candidate, snapshot) }
+                            -> std::same_as<Result<RiskGateDecision, HardRiskGateError>>;
+                }
+            void set_hard_risk_gate(const Gate &gate) {
+                orders_.enable_live_order_index();
+                hard_risk_model_ = std::addressof(gate);
+                evaluate_hard_risk_ = [](const void *model, const RiskCandidate &candidate,
+                                         const ExecutionRiskSnapshot &snapshot) {
+                    return static_cast<const Gate *>(model)->evaluate(candidate, snapshot);
+                };
+            }
+
+            void set_hard_risk_gate([[maybe_unused]] const detail::NoHardRiskGate &gate) noexcept {}
+
+            [[nodiscard]] Result<RiskGateDecision, HardRiskGateError>
+            evaluate_hard_risk(const RiskCandidate &candidate,
+                               const MarketTimestamp as_of) const {
+                using Outcome = Result<RiskGateDecision, HardRiskGateError>;
+                if (evaluate_hard_risk_ == nullptr) {
+                    return Outcome::success(RiskGateDecision{
+                            .disposition = RiskGateDisposition::Allowed,
+                            .maximum_quantity = std::nullopt,
+                            .diagnostics = {},
+                    });
+                }
+                const ExecutionRiskSnapshot snapshot{as_of, ledger_, std::addressof(orders_)};
+                return evaluate_hard_risk_(hard_risk_model_, candidate, snapshot);
+            }
+
             template <typename Model>
             void set_lifecycle_fee_model(Model &model) noexcept {
                 using Selected = std::remove_reference_t<Model>;
@@ -1004,7 +1052,7 @@ namespace orvyquant {
                 return ExecutionReplayContext{*this, now, metadata, replay};
             }
 
-            [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError>
+            [[nodiscard]] RiskSubmissionResult
             submit(OrderSubmissionId key, const OrderRequest &request,
                    MarketTimestamp now, const ReplayContext &replay,
                    std::optional<OrderGroupId> group = std::nullopt,
@@ -1014,7 +1062,7 @@ namespace orvyquant {
 
             [[nodiscard]] Result<void, OrderGroupError>
             create_oco_group(OcoGroupDefinition definition);
-            [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError>
+            [[nodiscard]] RiskSubmissionResult
             submit_oco_member(OrderGroupId group_id, OrderSubmissionId key,
                               const OrderRequest &request, MarketTimestamp now,
                               const ReplayContext &replay,
@@ -2942,6 +2990,9 @@ namespace orvyquant {
             std::map<InstrumentId, VisibleSnapshot<std::optional<Position>>>
                     visible_positions_;
             std::map<ExecutionId, PendingVisibility> pending_visibility_;
+            std::map<OrderSubmissionId, RiskGateDecision> risk_decisions_;
+            const void *hard_risk_model_{};
+            HardRiskEvaluator evaluate_hard_risk_{};
             std::uint64_t last_execution_{0};
             bool submitting_{false};
             bool canceling_{false};
@@ -3037,6 +3088,8 @@ namespace orvyquant {
      * and quantity rules.
      * @param order_validation Policy that accepts or explicitly adjusts the request
      * before risk checks.
+     * @param hard_risk_gate Optional hard gate evaluated synchronously before order
+     * ID assignment. Risk rejection returns diagnostics without mutating submission state.
      * @return Success or the first replay or execution error.
      *
      * Observation matching and its accounting commit run before strategy
@@ -3057,9 +3110,11 @@ namespace orvyquant {
      * `on_fill_applied` runs only after the engine successfully applies a fill.
      */
     template <ReplayEventRange Events, typename Policy, typename Handler,
-              typename ValidationPolicy = DefaultOrderValidationPolicy>
+              typename ValidationPolicy = DefaultOrderValidationPolicy,
+              typename HardRiskGateType = detail::NoHardRiskGate>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
+                 ReplayHardRiskGate<HardRiskGateType> &&
                  std::invocable<Handler &, const ReplayEvent &,
                                 const ExecutionReplayContext &>
     [[nodiscard]] Result<void, ExecutionReplayError>
@@ -3075,8 +3130,8 @@ namespace orvyquant {
                           const InstrumentTermsCatalog *order_terms = nullptr,
                           ValidationPolicy &&order_validation = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                                 // validator is reused per order.
-                          {}) {                                 // NOLINT(cppcoreguidelines-missing-std-forward):
-                                                                // validator is reused for each submitted order.
+                          {},
+                          const HardRiskGateType &hard_risk_gate = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, ExecutionReplayError>::failure(
@@ -3095,6 +3150,7 @@ namespace orvyquant {
         detail::ExecutionReplayState state{nullptr, policy, input_capabilities,
                                            session_calendar, order_terms};
         state.set_order_validation(order_terms, order_validation);
+        state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_scheduled_replay<ExecutionReplayError>(
                 std::forward<Events>(events),
                 [&](const ReplayEvent &event, const ReplayContext &replay) {
@@ -3143,6 +3199,8 @@ namespace orvyquant {
      * and quantity rules.
      * @param order_validation Policy that accepts or explicitly adjusts the request
      * before risk checks.
+     * @param hard_risk_gate Optional hard gate evaluated synchronously before order
+     * ID assignment. Risk rejection returns diagnostics without mutating submission state.
      * @return Success or the first replay, execution, order, or ledger failure.
      *
      * Fees effective at execution time commit atomically with trade cash and
@@ -3158,9 +3216,11 @@ namespace orvyquant {
      */
     template <ReplayEventRange Events, typename Policy, typename CashModel,
               typename Model, typename Handler,
-              typename ValidationPolicy = DefaultOrderValidationPolicy>
+              typename ValidationPolicy = DefaultOrderValidationPolicy,
+              typename HardRiskGateType = detail::NoHardRiskGate>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
+                 ReplayHardRiskGate<HardRiskGateType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<Model>> &&
                  std::invocable<Handler &, const ReplayEvent &,
@@ -3182,8 +3242,8 @@ namespace orvyquant {
             const InstrumentTermsCatalog *order_terms = nullptr,
             ValidationPolicy &&order_validation = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                   // validator is reused per order.
-            {}) {                                 // NOLINT(cppcoreguidelines-missing-std-forward): validator is
-                                                  // reused for each submitted order.
+            {},
+            const HardRiskGateType &hard_risk_gate = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -3202,6 +3262,7 @@ namespace orvyquant {
         detail::ExecutionReplayState state{&ledger, policy, input_capabilities,
                                            session_calendar, order_terms};
         state.set_order_validation(order_terms, order_validation);
+        state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_scheduled_replay<AccountingReplayError>(
                 std::forward<Events>(events),
                 [&](const ReplayEvent &event, const ReplayContext &replay) {
@@ -3256,6 +3317,8 @@ namespace orvyquant {
      * DAY order expiry.
      * @param order_validation Policy that accepts or explicitly adjusts the request
      * before risk checks.
+     * @param hard_risk_gate Optional hard gate evaluated synchronously before order
+     * ID assignment. Risk rejection returns diagnostics without mutating submission state.
      * @return Success or the first replay, execution, accounting, or lifecycle
      * failure.
      *
@@ -3268,9 +3331,11 @@ namespace orvyquant {
     template <ReplayEventRange Events, typename Policy, typename CashModel,
               typename FeeModelType, InstrumentLifecycleModel LifecycleModel,
               typename Observer, typename Handler,
-              typename ValidationPolicy = DefaultOrderValidationPolicy>
+              typename ValidationPolicy = DefaultOrderValidationPolicy,
+              typename HardRiskGateType = detail::NoHardRiskGate>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
+                 ReplayHardRiskGate<HardRiskGateType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<FeeModelType>> &&
                  std::invocable<Observer &, const InstrumentLifecycleEvent &> &&
@@ -3300,8 +3365,8 @@ namespace orvyquant {
             const OrderSessionCalendar session_calendar = {},
             ValidationPolicy &&order_validation = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                   // validator is reused per order.
-            {}) {                                 // NOLINT(cppcoreguidelines-missing-std-forward): validator is
-                                                  // reused for each submitted order.
+            {},
+            const HardRiskGateType &hard_risk_gate = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -3320,6 +3385,7 @@ namespace orvyquant {
         detail::ExecutionReplayState state{&ledger, policy, input_capabilities,
                                            session_calendar, &terms};
         state.set_order_validation(&terms, order_validation);
+        state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_scheduled_replay<AccountingReplayError>(
                 std::forward<Events>(events),
                 [&](const ReplayEvent &event, const ReplayContext &replay) {

@@ -408,11 +408,14 @@ namespace {
                                 accepted_id ? context.order(*accepted_id) : std::nullopt;
                         valid =
                                 valid && !off_tick &&
-                                off_tick.error() == OrderSubmissionError::PriceOffTick &&
+                                std::get_if<OrderSubmissionError>(&off_tick.error()) != nullptr &&
+                                std::get<OrderSubmissionError>(off_tick.error()) == OrderSubmissionError::PriceOffTick &&
                                 !off_tick_retry &&
-                                off_tick_retry.error() == OrderSubmissionError::PriceOffTick &&
+                                std::get_if<OrderSubmissionError>(&off_tick_retry.error()) != nullptr &&
+                                std::get<OrderSubmissionError>(off_tick_retry.error()) == OrderSubmissionError::PriceOffTick &&
                                 !off_increment &&
-                                off_increment.error() ==
+                                std::get_if<OrderSubmissionError>(&off_increment.error()) != nullptr &&
+                                std::get<OrderSubmissionError>(off_increment.error()) ==
                                         OrderSubmissionError::QuantityOffIncrement &&
                                 accepted && test_support::must_have_value(accepted).is_new &&
                                 accepted_id == OrderId{1} && original == valid_order && working &&

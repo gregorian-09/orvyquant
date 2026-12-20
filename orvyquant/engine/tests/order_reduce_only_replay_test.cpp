@@ -126,7 +126,8 @@ namespace {
                                 *test_support::must_have_value(first).order_id == OrderId{1} &&
                                 *test_support::must_have_value(second).order_id == OrderId{2} &&
                                 !excess &&
-                                excess.error() ==
+                                std::get_if<OrderSubmissionError>(&excess.error()) != nullptr &&
+                                std::get<OrderSubmissionError>(excess.error()) ==
                                         OrderSubmissionError::ReduceOnlyExceedsAvailable;
                     }
                     if (const auto *fill = std::get_if<Fill>(&event.payload())) {
@@ -233,7 +234,9 @@ namespace {
                     if (event.available_at() == submitted_at) {
                         const auto result = context.submit(key, request);
                         rejected =
-                                !result && result.error() ==
+                                !result &&
+                                std::get_if<OrderSubmissionError>(&result.error()) != nullptr &&
+                                std::get<OrderSubmissionError>(result.error()) ==
                                                    OrderSubmissionError::ReduceOnlyRequiresAccounting;
                     }
                 });

@@ -9,12 +9,13 @@ namespace {
     /** @brief Keeps an order receipt and its reduction decision together. */
     bool accepted_submission_retains_risk_decision() {
         const RiskSubmissionReceipt receipt{
-                .submission = {.order_id = OrderId{7}, .is_new = true},
-                .decision = {.disposition = RiskGateDisposition::Reduced,
-                             .maximum_quantity = Quantity::from_scaled_units(4),
-                             .diagnostics = {{RiskConstraintId{2}, RiskReasonCode{5}}}},
+                OrderSubmissionReceipt{.order_id = OrderId{7}, .is_new = true},
+                RiskGateDecision{.disposition = RiskGateDisposition::Reduced,
+                                 .maximum_quantity = Quantity::from_scaled_units(4),
+                                 .diagnostics = {{.constraint_id = RiskConstraintId{2},
+                                                  .reason_code = RiskReasonCode{5}}}},
         };
-        return receipt.submission.order_id == OrderId{7} &&
+        return receipt.order_id == OrderId{7} &&
                receipt.decision.disposition == RiskGateDisposition::Reduced &&
                receipt.decision.maximum_quantity == Quantity::from_scaled_units(4) &&
                receipt.decision.diagnostics.size() == 1;
@@ -25,7 +26,8 @@ namespace {
         const RiskGateDecision rejection{
                 .disposition = RiskGateDisposition::Rejected,
                 .maximum_quantity = std::nullopt,
-                .diagnostics = {{RiskConstraintId{3}, RiskReasonCode{8}}},
+                .diagnostics = {{.constraint_id = RiskConstraintId{3},
+                                 .reason_code = RiskReasonCode{8}}},
         };
         const RiskSubmissionError rejected{rejection};
         const RiskSubmissionError gate_failure{HardRiskGateError::AllocationFailure};

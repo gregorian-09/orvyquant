@@ -205,8 +205,12 @@ namespace {
                             accepted_retry &&
                             !test_support::must_have_value(accepted_retry).is_new &&
                             !rejected &&
-                            rejected.error() == OrderSubmissionError::UnknownOrderGroup &&
-                            !rejected_retry && rejected_retry.error() == rejected.error() &&
+                            std::get_if<OrderSubmissionError>(&rejected.error()) != nullptr &&
+                            std::get<OrderSubmissionError>(rejected.error()) == OrderSubmissionError::UnknownOrderGroup &&
+                            !rejected_retry &&
+                            std::get_if<OrderSubmissionError>(&rejected_retry.error()) != nullptr &&
+                            std::get<OrderSubmissionError>(rejected_retry.error()) ==
+                                    std::get<OrderSubmissionError>(rejected.error()) &&
                             cash_is(ledger, 9'850) && context.cash(usd) == ledger.cash(usd);
                 });
         return replayed && valid && fee_model.committed == 3 &&
@@ -753,7 +757,8 @@ namespace {
                     const auto state = context.order(OrderId{1});
                     const auto exact_retry = context.submit(key(1), request);
                     valid = valid && !rejected &&
-                            rejected.error() ==
+                            std::get_if<OrderSubmissionError>(&rejected.error()) != nullptr &&
+                            std::get<OrderSubmissionError>(rejected.error()) ==
                                     OrderSubmissionError::LifecycleFeePostingFailed &&
                             !absent && retried &&
                             test_support::must_have_value(retried).is_new &&

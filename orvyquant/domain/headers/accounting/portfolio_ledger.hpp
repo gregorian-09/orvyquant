@@ -96,6 +96,42 @@ namespace orvyquant {
         /// Returns a tracked position snapshot to the owner, or `std::nullopt` otherwise.
         [[nodiscard]] std::optional<Position> position(InstrumentId instrument_id) const noexcept;
 
+        /**
+         * @brief Visits committed positions without copying or allocating.
+         * @tparam Visitor Callable receiving instrument ID and immutable position.
+         * @param visitor Read-only callback invoked in instrument-ID order.
+         * @return False when called outside the ledger owner thread.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const InstrumentId &, const Position &>
+        [[nodiscard]] bool visit_positions(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &[instrument_id, position] : positions_) {
+                std::invoke(visitor, instrument_id, position);
+            }
+            return true;
+        }
+
+        /**
+         * @brief Visits committed currency balances without copying or allocating.
+         * @tparam Visitor Callable receiving currency ID and immutable money value.
+         * @param visitor Read-only callback invoked in currency-ID order.
+         * @return False when called outside the ledger owner thread.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const CurrencyId &, Money>
+        [[nodiscard]] bool visit_cash_balances(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &[currency_id, balance] : cash_) {
+                std::invoke(visitor, currency_id, balance.amount());
+            }
+            return true;
+        }
+
         /// Borrows a committed fill by execution ID, or returns empty outside the owner thread.
         [[nodiscard]] const Fill *execution_fill(ExecutionId id) const & noexcept;
         [[nodiscard]] const Fill *execution_fill(ExecutionId) const && = delete;

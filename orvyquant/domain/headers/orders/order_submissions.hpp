@@ -352,7 +352,7 @@ namespace orvyquant {
                 const bool contingent = false,
                 const OrderRequest *original_request = nullptr) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
-            const auto &source_request = original_request ? *original_request : request;
+            const auto &source_request = original_request != nullptr ? *original_request : request;
             if (fill_active_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
@@ -416,8 +416,12 @@ namespace orvyquant {
                                 WorkingOrder::from_accepted(next_id, accepted_request, contingent);
                         orders_.push_back(accepted_order);
                         try {
+                            if (live_order_index_enabled_) {
+                                live_order_ids_.insert(next_id);
+                            }
                             index_reduce_only_order(accepted_order);
                         } catch (...) {
+                            live_order_ids_.erase(next_id);
                             orders_.pop_back();
                             throw;
                         }
@@ -441,19 +445,23 @@ namespace orvyquant {
          * @param id Caller-assigned submission key.
          * @param request Instructions associated with the key.
          * @param reason Stable preflight diagnostic to return on exact retries.
+         * @param original_request Original caller request when `request` is adjusted.
          * @return The recorded error, or a key conflict/in-progress result.
          * @throws std::bad_alloc If the rejection record cannot be stored.
          */
         [[nodiscard]] Result<OrderSubmissionReceipt, OrderSubmissionError> reject(
-                const OrderSubmissionId id, const OrderRequest &request, const OrderSubmissionError reason) {
+                const OrderSubmissionId id, const OrderRequest &request,
+                const OrderSubmissionError reason,
+                const OrderRequest *original_request = nullptr) {
             using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            const auto &source_request = original_request != nullptr ? *original_request : request;
             if (fill_active_ || active_key_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
             const auto position = submissions_.lower_bound(id);
             if (position != submissions_.end() && position->first == id) {
                 auto &submission = position->second;
-                if (!same_request(submission.original_request, request)) {
+                if (!same_request(submission.original_request, source_request)) {
                     return Outcome::failure(OrderSubmissionError::ConflictingRequest);
                 }
                 if (submission.rejection_error) {
@@ -462,7 +470,10 @@ namespace orvyquant {
                 return Outcome::success({submission.order_id, false});
             }
             auto entry = submissions_.emplace_hint(position, id,
-                                                   Submission{.request = request, .original_request = request, .order_id = std::nullopt, .rejection_error = std::nullopt});
+                                                   Submission{.request = request,
+                                                              .original_request = source_request,
+                                                              .order_id = std::nullopt,
+                                                              .rejection_error = std::nullopt});
             entry->second.rejection_error = reason;
             return Outcome::failure(reason);
         }
@@ -517,6 +528,7 @@ namespace orvyquant {
                     return false;
                 }
                 unindex_reduce_only_order(orders_.back());
+                live_order_ids_.erase(orders_.back().id());
                 orders_.pop_back();
                 order_submission_ids_.pop_back();
             }
@@ -691,6 +703,49 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Enables a live-order index before risk evaluation starts.
+         * @throws std::bad_alloc If an existing live order cannot be indexed.
+         */
+        void enable_live_order_index() {
+            if (live_order_index_enabled_) {
+                return;
+            }
+            for (const auto &order : orders_) {
+                if (!is_terminal(order.status())) {
+                    live_order_ids_.insert(order.id());
+                }
+            }
+            live_order_index_enabled_ = true;
+        }
+
+        /**
+         * @brief Visits live orders in acceptance order without scanning closed history.
+         * @tparam Visitor Non-mutating callable receiving submission identity and order.
+         * @param visitor Called once for each nonterminal order.
+         *
+         * This method allocates no memory after `enable_live_order_index()`.
+         * The visitor must not mutate this registry.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const OrderSubmissionId &, const WorkingOrder &>
+        void visit_live_orders(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
+            if (live_order_index_enabled_) {
+                for (const auto id : live_order_ids_) {
+                    const auto index = order_index(id);
+                    if (index) {
+                        std::invoke(visitor, order_submission_ids_.at(*index), orders_.at(*index));
+                    }
+                }
+                return;
+            }
+            for (std::size_t index = 0; index < orders_.size(); ++index) {
+                if (!is_terminal(orders_.at(index).status())) {
+                    std::invoke(visitor, order_submission_ids_.at(index), orders_.at(index));
+                }
+            }
+        }
+
+        /**
          * @brief Visits live reduce-only orders in acceptance order for one instrument and side.
          * @param instrument_id Instrument whose closing orders are requested.
          * @param side Closing direction to match.
@@ -837,6 +892,7 @@ namespace orvyquant {
             if (!is_terminal(order.status())) {
                 return;
             }
+            live_order_ids_.erase(order.id());
             unindex_reduce_only_order(order);
         }
 
@@ -893,6 +949,8 @@ namespace orvyquant {
         std::vector<WorkingOrder> orders_;
         std::vector<OrderSubmissionId> order_submission_ids_;
         std::map<ReduceOnlyIndexKey, std::set<OrderId>> reduce_only_orders_;
+        std::set<OrderId> live_order_ids_;
+        bool live_order_index_enabled_{};
         std::unordered_map<ExecutionId, Fill> executions_;
         std::optional<OrderSubmissionId> active_key_;
         bool fill_active_{false};

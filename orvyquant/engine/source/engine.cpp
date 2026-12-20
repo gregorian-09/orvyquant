@@ -28,7 +28,7 @@ namespace orvyquant {
         return book->second.view();
     }
 
-    Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayContext::submit(
+    RiskSubmissionResult ExecutionReplayContext::submit(
             const OrderSubmissionId key, const OrderRequest &request) const {
         return state_.submit(key, request, now_, replay_);
     }
@@ -38,7 +38,7 @@ namespace orvyquant {
         return state_.create_oco_group(definition);
     }
 
-    Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayContext::submit_oco_member(
+    RiskSubmissionResult ExecutionReplayContext::submit_oco_member(
             const OrderGroupId group_id, const OrderSubmissionId key, const OrderRequest &request) const {
         return state_.submit_oco_member(group_id, key, request, now_, replay_);
     }
@@ -53,10 +53,10 @@ namespace orvyquant {
         return state_.cancel(request_id, order_id, now_, replay_);
     }
 
-    Result<OrderReplaceReceipt, OrderReplaceError> ExecutionReplayContext::replace(
+    Result<OrderReplaceReceipt, RiskAwareOrderReplaceError> ExecutionReplayContext::replace(
             const OrderCancelRequestId cancel_id, const OrderSubmissionId submission_id,
             const OrderId old_order_id, const OrderRequest &requested_total) const {
-        using Outcome = Result<OrderReplaceReceipt, OrderReplaceError>;
+        using Outcome = Result<OrderReplaceReceipt, RiskAwareOrderReplaceError>;
         const auto previous = state_.registered_order(old_order_id);
         if (!previous) {
             return Outcome::failure(OrderCancelError::UnknownOrder);
@@ -94,9 +94,12 @@ namespace orvyquant {
                                                  OrderLifecycleFeeKind::Replaced,
                                                  lifecycle_before ? std::addressof(*lifecycle_before) : nullptr);
             if (!submitted) {
-                return Outcome::failure(submitted.error());
+                return Outcome::failure(std::visit(
+                        [](const auto &error) -> RiskAwareOrderReplaceError { return error; },
+                        submitted.error()));
             }
-            replacement = submitted.value();
+            replacement = OrderSubmissionReceipt{.order_id = submitted.value().order_id,
+                                                 .is_new = submitted.value().is_new};
         }
         return Outcome::success(OrderReplaceReceipt{
                 .cancellation = canceled.value(),
@@ -156,14 +159,25 @@ namespace orvyquant {
             return Outcome::success();
         }
 
-        Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayState::submit(
+        RiskSubmissionResult ExecutionReplayState::submit(
                 const OrderSubmissionId key, const OrderRequest &original_request, const MarketTimestamp now,
                 const ReplayContext &replay, const std::optional<OrderGroupId> group_id,
                 const OrderLifecycleFeeKind lifecycle_kind, const WorkingOrder *lifecycle_before,
                 const bool defer_lifecycle_fee) {
-            using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            using Outcome = RiskSubmissionResult;
             if (const auto prior = orders_.retry_decision(key, original_request)) {
-                return *prior;
+                if (!*prior) {
+                    return Outcome::failure(prior->error());
+                }
+                const auto stored_decision = risk_decisions_.find(key);
+                const auto decision = stored_decision != risk_decisions_.end()
+                                              ? stored_decision->second
+                                              : RiskGateDecision{
+                                                        .disposition = RiskGateDisposition::Allowed,
+                                                        .maximum_quantity = std::nullopt,
+                                                        .diagnostics = {},
+                                                };
+                return Outcome::success(RiskSubmissionReceipt{prior->value(), decision});
             }
             if (submitting_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
@@ -172,7 +186,7 @@ namespace orvyquant {
 
             const auto reject_submission = [&](const OrderRequest &request,
                                                const OrderSubmissionError reason) -> Outcome {
-                const auto rejected = orders_.reject(key, request, reason);
+                const auto rejected = orders_.reject(key, request, reason, &original_request);
                 if (!rejected && rejected.error() == reason) {
                     const OrderLifecycleFeeEvent transition{
                             .id = {.kind = OrderLifecycleFeeKind::Rejected, .source = key, .order_id = std::nullopt},
@@ -190,7 +204,15 @@ namespace orvyquant {
                         return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
                     }
                 }
-                return rejected;
+                if (!rejected) {
+                    return Outcome::failure(rejected.error());
+                }
+                return Outcome::success(RiskSubmissionReceipt{
+                        rejected.value(),
+                        RiskGateDecision{.disposition = RiskGateDisposition::Allowed,
+                                         .maximum_quantity = std::nullopt,
+                                         .diagnostics = {}},
+                });
             };
 
             const InstrumentTermsRevision *revision = nullptr;
@@ -237,6 +259,63 @@ namespace orvyquant {
             if (invalid_adjustment()) {
                 return reject_submission(original_request,
                                          OrderSubmissionError::InvalidEffectiveRequest);
+            }
+            const auto assessed_risk = evaluate_hard_risk(
+                    RiskCandidate{.source = key, .request = effective}, now);
+            if (!assessed_risk) {
+                return Outcome::failure(assessed_risk.error());
+            }
+            auto risk_decision = std::move(assessed_risk).value();
+            if (risk_decision.disposition == RiskGateDisposition::Rejected) {
+                if (risk_decision.maximum_quantity || risk_decision.diagnostics.empty()) {
+                    return Outcome::failure(HardRiskGateError::InvalidAssessment);
+                }
+                return Outcome::failure(std::move(risk_decision));
+            }
+            if (risk_decision.disposition == RiskGateDisposition::Reduced) {
+                if (!risk_decision.maximum_quantity || risk_decision.diagnostics.empty() ||
+                    risk_decision.maximum_quantity->scaled_units() == 0 ||
+                    risk_decision.maximum_quantity->scaled_units() >=
+                            effective.quantity().scaled_units()) {
+                    return Outcome::failure(HardRiskGateError::InvalidAssessment);
+                }
+                const auto reduced = effective.with_quantity(*risk_decision.maximum_quantity);
+                if (!reduced) {
+                    return Outcome::failure(HardRiskGateError::InvalidAssessment);
+                }
+                effective = *reduced;
+                if (validate_order_ != nullptr) {
+                    const auto validated = validate_order_(validation_policy_, effective, revision, now);
+                    if (!validated) {
+                        const auto reason = [&] {
+                            switch (validated.error()) {
+                            case OrderValidationError::PriceOffTick:
+                                return OrderSubmissionError::PriceOffTick;
+                            case OrderValidationError::QuantityOffIncrement:
+                                return OrderSubmissionError::QuantityOffIncrement;
+                            case OrderValidationError::MissingInstrumentTerms:
+                                return OrderSubmissionError::MissingInstrumentTerms;
+                            case OrderValidationError::InvalidEffectiveRequest:
+                                return OrderSubmissionError::InvalidEffectiveRequest;
+                            case OrderValidationError::PolicyRejected:
+                                return OrderSubmissionError::OrderValidationRejected;
+                            }
+                            return OrderSubmissionError::OrderValidationRejected;
+                        }();
+                        return reject_submission(original_request, reason);
+                    }
+                    effective = validated.value();
+                }
+                if (effective.quantity().scaled_units() >
+                    risk_decision.maximum_quantity->scaled_units()) {
+                    return Outcome::failure(HardRiskGateError::InvalidAssessment);
+                }
+            } else if (risk_decision.disposition == RiskGateDisposition::Allowed) {
+                if (risk_decision.maximum_quantity || !risk_decision.diagnostics.empty()) {
+                    return Outcome::failure(HardRiskGateError::InvalidAssessment);
+                }
+            } else {
+                return Outcome::failure(HardRiskGateError::InvalidAssessment);
             }
             const auto &request = effective;
             const auto admit = [](const OrderRequest &) { return true; };
@@ -319,6 +398,10 @@ namespace orvyquant {
                 if (!queue_working_orders_) {
                     return reject_submission(request, OrderSubmissionError::UnsupportedOrderType);
                 }
+            }
+            std::map<OrderSubmissionId, RiskGateDecision> staged_risk_decision;
+            if (risk_decision.disposition == RiskGateDisposition::Reduced) {
+                staged_risk_decision.emplace(key, risk_decision);
             }
             const auto expiry = resolved_expiry ? resolved_expiry : request.expires_at();
             auto pending_entry = pending_.end();
@@ -447,7 +530,15 @@ namespace orvyquant {
                         pending_.erase(pending_entry);
                     }
                 }
-                return receipt;
+                if (receipt && receipt.value().is_new && receipt.value().order_id &&
+                    !staged_risk_decision.empty()) {
+                    risk_decisions_.insert(staged_risk_decision.extract(key));
+                }
+                if (!receipt) {
+                    return Outcome::failure(RiskSubmissionError{receipt.error()});
+                }
+                return Outcome::success(
+                        RiskSubmissionReceipt{receipt.value(), std::move(risk_decision)});
             } catch (...) {
                 rollback_admission();
                 throw;
@@ -496,11 +587,11 @@ namespace orvyquant {
             return Outcome::success();
         }
 
-        Result<OrderSubmissionReceipt, OrderSubmissionError> ExecutionReplayState::submit_oco_member(
+        RiskSubmissionResult ExecutionReplayState::submit_oco_member(
                 const OrderGroupId group_id, const OrderSubmissionId key, const OrderRequest &request,
                 const MarketTimestamp now, const ReplayContext &replay,
                 const bool defer_lifecycle_fee) {
-            using Outcome = Result<OrderSubmissionReceipt, OrderSubmissionError>;
+            using Outcome = RiskSubmissionResult;
             if (const auto accepted = orders_.accepted_order(key)) {
                 const auto membership = order_groups_.find(*accepted);
                 if (membership == order_groups_.end() || membership->second != group_id) {
@@ -510,7 +601,15 @@ namespace orvyquant {
                               OrderLifecycleFeeKind::Accepted, nullptr, defer_lifecycle_fee);
             }
             if (const auto prior = orders_.retry_decision(key, request)) {
-                return *prior;
+                if (!*prior) {
+                    return Outcome::failure(RiskSubmissionError{prior->error()});
+                }
+                return Outcome::success(RiskSubmissionReceipt{
+                        prior->value(),
+                        RiskGateDecision{.disposition = RiskGateDisposition::Allowed,
+                                         .maximum_quantity = std::nullopt,
+                                         .diagnostics = {}},
+                });
             }
             const auto reject_submission = [&](const OrderSubmissionError reason) -> Outcome {
                 const auto rejected = orders_.reject(key, request, reason);
@@ -531,7 +630,15 @@ namespace orvyquant {
                         return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
                     }
                 }
-                return rejected;
+                if (!rejected) {
+                    return Outcome::failure(RiskSubmissionError{rejected.error()});
+                }
+                return Outcome::success(RiskSubmissionReceipt{
+                        rejected.value(),
+                        RiskGateDecision{.disposition = RiskGateDisposition::Allowed,
+                                         .maximum_quantity = std::nullopt,
+                                         .diagnostics = {}},
+                });
             };
             const auto group = oco_groups_.find(group_id);
             if (group == oco_groups_.end()) {
@@ -606,7 +713,7 @@ namespace orvyquant {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
             try {
-                const auto receipt = submit(key, request, now, replay, group_id,
+                auto receipt = submit(key, request, now, replay, group_id,
                                             OrderLifecycleFeeKind::Accepted, nullptr, defer_lifecycle_fee);
                 if (!receipt.has_value()) {
                     order_groups_.erase(membership);
@@ -643,6 +750,10 @@ namespace orvyquant {
                 const BracketDefinition &definition, const MarketTimestamp now,
                 const ReplayContext &replay) {
             using Outcome = Result<void, OrderBracketError>;
+            const auto bracket_error = [](const RiskSubmissionError &error) {
+                return std::visit(
+                        [](const auto &issue) -> OrderBracketError { return issue; }, error);
+            };
             if (const auto existing = bracket_definitions_.find(definition.id);
                 existing != bracket_definitions_.end()) {
                 return existing->second == definition
@@ -732,14 +843,18 @@ namespace orvyquant {
                     }
                     order_groups_.erase(*id);
                 }
-                return orders_.rollback_latest_submission(key);
+                const auto rolled_back = orders_.rollback_latest_submission(key);
+                if (rolled_back) {
+                    risk_decisions_.erase(key);
+                }
+                return rolled_back;
             };
             const auto first = submit_oco_member(
                     definition.id, definition.first_exit_key, definition.first_exit, now, replay, true);
             if (!first) {
                 static_cast<void>(rollback_child(definition.first_exit_key, std::nullopt));
                 oco_groups_.erase(definition.id);
-                return Outcome::failure(first.error());
+                return Outcome::failure(bracket_error(first.error()));
             }
             const auto first_id = first.value().order_id;
             const auto second = submit_oco_member(
@@ -748,7 +863,7 @@ namespace orvyquant {
                 static_cast<void>(rollback_child(definition.second_exit_key, std::nullopt));
                 static_cast<void>(rollback_child(definition.first_exit_key, first_id));
                 oco_groups_.erase(definition.id);
-                return Outcome::failure(second.error());
+                return Outcome::failure(bracket_error(second.error()));
             }
             const auto second_id = second.value().order_id;
             const auto first_order = first_id ? orders_.find(*first_id) : std::nullopt;

@@ -245,7 +245,8 @@ namespace {
                         const auto rejected = context.submit(key(9), unsupported_fok);
                         fok_rejected_before_id =
                                 !rejected &&
-                                rejected.error() == OrderSubmissionError::UnsupportedTimeInForce;
+                                std::get_if<OrderSubmissionError>(&rejected.error()) != nullptr &&
+                                std::get<OrderSubmissionError>(rejected.error()) == OrderSubmissionError::UnsupportedTimeInForce;
                         const auto receipt = context.submit(key(10), request);
                         const auto order = receipt && receipt.value().order_id
                                                    ? context.order(*receipt.value().order_id)
