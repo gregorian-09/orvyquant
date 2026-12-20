@@ -616,10 +616,11 @@ namespace orvyquant {
 
     /// Invalid batch input before any order is admitted.
     enum class IntentBatchReplayFailure : std::uint8_t {
-        IntentNotYetAvailable, ///< An intent is not known or effective at callback time.
-        DuplicateSubmissionId, ///< A batch repeats a direct-order identity.
-        BatchTooLarge, ///< A source index cannot be represented by range difference type.
-        InProgress, ///< Another submission or callback batch is evaluating mutable state.
+        IntentNotYetAvailable,      ///< An intent is not known or effective at callback time.
+        DuplicateSubmissionId,      ///< A batch repeats a direct-order identity.
+        BatchTooLarge,              ///< A source index cannot be represented by range difference type.
+        InProgress,                 ///< Another submission or callback batch is evaluating mutable state.
+        InvalidReservationProposal, ///< Proposal identities or coalesced amounts conflict.
     };
 
     /// Structural failures while preparing a callback's direct-order batch.
@@ -630,22 +631,22 @@ namespace orvyquant {
     /// One candidate rejected before arbitration by validation or hard risk.
     struct IntentBatchPreflightRejection {
         std::size_t candidate_index; ///< Source position in the callback batch.
-        RiskSubmissionError reason; ///< Validation or hard-risk diagnostic.
+        RiskSubmissionError reason;  ///< Validation or hard-risk diagnostic.
     };
 
     /// One representative's submission outcome and original source provenance.
     struct IntentBatchOrderResult {
-        std::size_t representative_index; ///< Index of the direct intent that supplies the order key.
+        std::size_t representative_index;    ///< Index of the direct intent that supplies the order key.
         CoalescedIntentCandidate provenance; ///< All equivalent source indices for this submission.
-        RiskSubmissionResult result; ///< Successful admission or its typed rejection.
+        RiskSubmissionResult result;         ///< Successful admission or its typed rejection.
     };
 
     /// Outcomes from one callback's coalescing, arbitration, and order admission.
     struct IntentBatchReplayReceipt {
-        std::vector<IntentBatchOrderResult> submissions; ///< Representative and exact-retry outcomes.
+        std::vector<IntentBatchOrderResult> submissions;                 ///< Representative and exact-retry outcomes.
         std::vector<IntentBatchPreflightRejection> preflight_rejections; ///< Validation/risk exclusions.
-        std::vector<std::size_t> coalesced_representatives; ///< Source index for each arbitration index.
-        IntentArbitrationDecision arbitration; ///< Selected and excluded coalesced candidates.
+        std::vector<std::size_t> coalesced_representatives;              ///< Source index for each arbitration index.
+        IntentArbitrationDecision arbitration;                           ///< Selected and excluded coalesced candidates.
     };
 
     namespace detail {
@@ -660,8 +661,7 @@ namespace orvyquant {
             std::same_as<std::remove_cvref_t<Gate>, detail::NoHardRiskGate> ||
             requires(const std::remove_cvref_t<Gate> &gate, const RiskCandidate &candidate,
                      const ExecutionRiskSnapshot &snapshot) {
-                { gate.evaluate(candidate, snapshot) } ->
-                        std::same_as<Result<RiskGateDecision, HardRiskGateError>>;
+                { gate.evaluate(candidate, snapshot) } -> std::same_as<Result<RiskGateDecision, HardRiskGateError>>;
             };
 
     /**
@@ -740,8 +740,31 @@ namespace orvyquant {
                 const std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
                 const std::span<const IntentConflictPair> conflicts,
                 const Arbitrator &arbitrator) const {
-            return submit_intent_batch_impl(intents, equivalent_groups, conflicts,
+            return submit_intent_batch_impl(intents, {}, equivalent_groups, conflicts,
                                             std::addressof(arbitrator));
+        }
+
+        /**
+         * @brief Coalesces and arbitrates intents with per-submission reserve proposals.
+         * @param intents Direct intents in callback-emission order.
+         * @param reservations Optional proposals keyed by submission identity.
+         * @param equivalent_groups Producer-classified equivalent request groups.
+         * @param conflicts Producer-classified candidate conflicts.
+         * @param arbitrator Policy selecting compatible candidates.
+         * @return Per-intent results and arbitration diagnostics.
+         * @note Equivalent intents must provide the same reserve proposal. Proposals
+         *       are caller-supplied and are not scaled when hard risk reduces quantity.
+         */
+        template <IntentArbitratorPolicy Arbitrator>
+        [[nodiscard]] Result<IntentBatchReplayReceipt, IntentBatchReplayError>
+        submit_intent_batch_reserved(
+                const std::span<const DirectOrderIntent> intents,
+                const std::span<const OrderCapitalReservationProposal> reservations,
+                const std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
+                const std::span<const IntentConflictPair> conflicts,
+                const Arbitrator &arbitrator) const {
+            return submit_intent_batch_impl(intents, reservations, equivalent_groups,
+                                            conflicts, std::addressof(arbitrator));
         }
 
         /** @brief Uses OrvyQuant's generic reject-all-conflicted default. */
@@ -750,8 +773,19 @@ namespace orvyquant {
                 const std::span<const DirectOrderIntent> intents,
                 const std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
                 const std::span<const IntentConflictPair> conflicts) const {
-            return submit_intent_batch_impl<intents_dummy_policy>(intents, equivalent_groups,
-                                                                   conflicts, nullptr);
+            return submit_intent_batch_impl<intents_dummy_policy>(
+                    intents, {}, equivalent_groups, conflicts, nullptr);
+        }
+
+        /** @brief Uses generic reject-all-conflicted arbitration with reserve proposals. */
+        [[nodiscard]] Result<IntentBatchReplayReceipt, IntentBatchReplayError>
+        submit_intent_batch_reserved(
+                const std::span<const DirectOrderIntent> intents,
+                const std::span<const OrderCapitalReservationProposal> reservations,
+                const std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
+                const std::span<const IntentConflictPair> conflicts) const {
+            return submit_intent_batch_impl<intents_dummy_policy>(
+                    intents, reservations, equivalent_groups, conflicts, nullptr);
         }
 
         /**
@@ -790,6 +824,23 @@ namespace orvyquant {
                 OrderId old_order_id, const OrderRequest &requested_total) const;
 
         /**
+         * @brief Sequentially replaces an order and reserves caller-proposed capital.
+         * @param cancel_id Idempotency key for canceling the prior order.
+         * @param submission_id Idempotency key for the replacement admission.
+         * @param old_order_id Accepted order being replaced.
+         * @param requested_total Desired total quantity across the order chain.
+         * @param reserve_amounts Nonnegative reserve rows held for the replacement.
+         * @return Cancellation and replacement receipts, or a typed failure.
+         * @note Cancellation commits before replacement admission. If the replacement
+         *       is rejected, its order ID and reserve roll back while the old order
+         *       remains canceled and its reserve remains released.
+         */
+        [[nodiscard]] Result<OrderReplaceReceipt, RiskAwareOrderReplaceError>
+        replace_reserved(OrderCancelRequestId cancel_id, OrderSubmissionId submission_id,
+                         OrderId old_order_id, const OrderRequest &requested_total,
+                         std::span<const Money> reserve_amounts) const;
+
+        /**
          * @brief Declares a generic OCO group with shared cumulative fill capacity.
          * @param definition Same instrument and side for all members, shared
          * capacity, and exit mode.
@@ -815,6 +866,19 @@ namespace orvyquant {
                           const OrderRequest &request) const;
 
         /**
+         * @brief Submits an OCO member with caller-proposed capital reserves.
+         * @param group_id Existing OCO group.
+         * @param key Idempotency key for this member.
+         * @param request Member order request.
+         * @param reserve_amounts Nonnegative per-currency reserves attached to admission.
+         * @return The order receipt or typed submission, risk, or reservation failure.
+         */
+        [[nodiscard]] RiskSubmissionResult
+        submit_oco_member_reserved(OrderGroupId group_id, OrderSubmissionId key,
+                                   const OrderRequest &request,
+                                   std::span<const Money> reserve_amounts) const;
+
+        /**
          * @brief Attaches two contingent reduce-only exits to an accepted parent
          * order.
          * @param definition Parent, bracket ID, stable child submission keys, and
@@ -830,6 +894,19 @@ namespace orvyquant {
          */
         [[nodiscard]] Result<void, OrderBracketError>
         create_bracket(const BracketDefinition &definition) const;
+
+        /**
+         * @brief Creates contingent exits with optional reserves keyed by child identity.
+         * @param definition Parent and exit orders to link.
+         * @param reservations Optional per-child reserve proposals. Unknown or duplicate
+         *        child identities and invalid amounts reject before either child is admitted.
+         * @return Success or a typed bracket, submission, risk, or reservation failure.
+         * @throws std::bad_alloc If bracket or order tracking storage cannot be allocated.
+         */
+        [[nodiscard]] Result<void, OrderBracketError>
+        create_bracket_reserved(
+                const BracketDefinition &definition,
+                std::span<const OrderCapitalReservationProposal> reservations) const;
 
         /// Returns the current snapshot of an accepted order, if present.
         [[nodiscard]] std::optional<WorkingOrder> order(OrderId id) const noexcept;
@@ -857,6 +934,7 @@ namespace orvyquant {
         [[nodiscard]] Result<IntentBatchReplayReceipt, IntentBatchReplayError>
         submit_intent_batch_impl(
                 std::span<const DirectOrderIntent> intents,
+                std::span<const OrderCapitalReservationProposal> reservations,
                 std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
                 std::span<const IntentConflictPair> conflicts,
                 const Arbitrator *arbitrator) const;
@@ -1054,7 +1132,7 @@ namespace orvyquant {
                 requires requires(const Gate &gate, const RiskCandidate &candidate,
                                   const ExecutionRiskSnapshot &snapshot) {
                     { gate.evaluate(candidate, snapshot) }
-                            -> std::same_as<Result<RiskGateDecision, HardRiskGateError>>;
+                      -> std::same_as<Result<RiskGateDecision, HardRiskGateError>>;
                 }
             void set_hard_risk_gate(const Gate &gate) {
                 orders_.enable_live_order_index();
@@ -1173,7 +1251,8 @@ namespace orvyquant {
             [[nodiscard]] RiskSubmissionResult submit_batch_intent(
                     const DirectOrderIntent &representative,
                     std::span<const DirectOrderIntent> coalesced_sources,
-                    MarketTimestamp now, const ReplayContext &replay);
+                    MarketTimestamp now, const ReplayContext &replay,
+                    std::span<const Money> reserve_amounts = {});
 
             [[nodiscard]] bool try_begin_intent_batch() noexcept {
                 if (submitting_ || batch_preflighting_) {
@@ -1190,10 +1269,13 @@ namespace orvyquant {
             submit_oco_member(OrderGroupId group_id, OrderSubmissionId key,
                               const OrderRequest &request, MarketTimestamp now,
                               const ReplayContext &replay,
-                              bool defer_lifecycle_fee = false);
+                              bool defer_lifecycle_fee = false,
+                              std::span<const Money> reserve_amounts = {});
             [[nodiscard]] Result<void, OrderBracketError>
-            create_bracket(const BracketDefinition &definition, MarketTimestamp now,
-                           const ReplayContext &replay);
+            create_bracket(
+                    const BracketDefinition &definition, MarketTimestamp now,
+                    const ReplayContext &replay,
+                    std::span<const OrderCapitalReservationProposal> reservations = {});
 
             [[nodiscard]] Result<OrderCancelReceipt, OrderCancelError>
             cancel(OrderCancelRequestId request_id, OrderId order_id, MarketTimestamp now,
@@ -3223,6 +3305,7 @@ namespace orvyquant {
     Result<IntentBatchReplayReceipt, IntentBatchReplayError>
     ExecutionReplayContext::submit_intent_batch_impl(
             const std::span<const DirectOrderIntent> intents,
+            const std::span<const OrderCapitalReservationProposal> reservations,
             const std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
             const std::span<const IntentConflictPair> conflicts,
             const Arbitrator *arbitrator) const {
@@ -3263,6 +3346,51 @@ namespace orvyquant {
                 return Outcome::failure(IntentBatchReplayFailure::DuplicateSubmissionId);
             }
         }
+        struct IndexedReserveProposal {
+            OrderSubmissionId submission_id{};
+            std::span<const Money> amounts;
+        };
+        std::vector<IndexedReserveProposal> indexed_reservations;
+        indexed_reservations.reserve(reservations.size());
+        for (const auto &proposal : reservations) {
+            if (proposal.submission_id == OrderSubmissionId{} ||
+                !std::ranges::binary_search(identities, proposal.submission_id)) {
+                return Outcome::failure(IntentBatchReplayFailure::InvalidReservationProposal);
+            }
+            if (CapitalReservationBook::validate_amounts(proposal.amounts)) {
+                return Outcome::failure(IntentBatchReplayFailure::InvalidReservationProposal);
+            }
+            indexed_reservations.push_back(IndexedReserveProposal{
+                    .submission_id = proposal.submission_id,
+                    .amounts = proposal.amounts,
+            });
+        }
+        std::ranges::sort(indexed_reservations, {}, &IndexedReserveProposal::submission_id);
+        for (std::size_t index = 1; index < indexed_reservations.size(); ++index) {
+            if (indexed_reservations.at(index - 1U).submission_id ==
+                indexed_reservations.at(index).submission_id) {
+                return Outcome::failure(IntentBatchReplayFailure::InvalidReservationProposal);
+            }
+        }
+        const auto reserve_for = [&indexed_reservations](const OrderSubmissionId id) {
+            const auto proposal = std::ranges::lower_bound(
+                    indexed_reservations, id, {}, &IndexedReserveProposal::submission_id);
+            return proposal != indexed_reservations.end() && proposal->submission_id == id
+                           ? proposal->amounts
+                           : std::span<const Money>{};
+        };
+        const auto same_reserve = [](const std::span<const Money> left,
+                                     const std::span<const Money> right) noexcept {
+            if (left.size() != right.size()) {
+                return false;
+            }
+            return std::ranges::all_of(left, [&right](const Money amount) {
+                return std::ranges::find_if(right, [amount](const Money candidate) {
+                           return candidate.currency_id() == amount.currency_id() &&
+                                  candidate == amount;
+                       }) != right.end();
+            });
+        };
         if (const auto valid = detail::validate_conflicts(candidates.size(), conflicts); !valid) {
             return Outcome::failure(valid.error());
         }
@@ -3421,10 +3549,24 @@ namespace orvyquant {
         coalesced_candidates.reserve(coalesced.value().size());
         for (std::size_t index = 0; index < coalesced.value().size(); ++index) {
             const auto &group = coalesced.value().at(index);
+            const auto representative_source =
+                    eligible_source_indices.at(group.representative_index);
+            const auto representative_intent = *std::ranges::next(
+                    intents.begin(), static_cast<std::ptrdiff_t>(representative_source));
+            const auto representative_reserve = reserve_for(representative_intent.submission_id);
             coalesced_candidates.push_back(eligible_candidates.at(group.representative_index));
             for (std::size_t source_index = 0;
                  source_index < group.provenance_index_count(); ++source_index) {
-                source_to_coalesced.at(group.provenance_index_at(source_index)) = index;
+                const auto eligible_index = group.provenance_index_at(source_index);
+                const auto original_index = eligible_source_indices.at(eligible_index);
+                const auto source_intent = *std::ranges::next(
+                        intents.begin(), static_cast<std::ptrdiff_t>(original_index));
+                const auto source_reserve = reserve_for(source_intent.submission_id);
+                if (!same_reserve(representative_reserve, source_reserve)) {
+                    return Outcome::failure(
+                            IntentBatchReplayFailure::InvalidReservationProposal);
+                }
+                source_to_coalesced.at(eligible_index) = index;
             }
         }
 
@@ -3509,7 +3651,7 @@ namespace orvyquant {
                 });
                 continue;
             }
-            auto validation_error = std::move(validation_rejected.at(index));
+            auto validation_error = validation_rejected.at(index);
             if (validation_error.has_value()) {
                 receipt.submissions.push_back(IntentBatchOrderResult{
                         .representative_index = index,
@@ -3527,7 +3669,8 @@ namespace orvyquant {
                         .representative_index = index,
                         .provenance = std::move(selected_group).value(),
                         .result = state_.submit_batch_intent(
-                                intent, selected_sources.at(index), now_, replay_),
+                                intent, selected_sources.at(index), now_, replay_,
+                                reserve_for(intent.submission_id)),
                 });
             }
         }

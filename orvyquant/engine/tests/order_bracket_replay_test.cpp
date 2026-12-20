@@ -80,6 +80,21 @@ namespace {
         }
     };
 
+    struct ReservationCountProbe {
+        std::array<std::size_t, 8> *counts{};
+        std::size_t *evaluations{};
+
+        [[nodiscard]] RiskAssessment assess(const RiskCandidate &,
+                                            const ExecutionRiskSnapshot &snapshot) const noexcept {
+            std::size_t count = 0;
+            static_cast<void>(snapshot.visit_reservations(
+                    [&count](const CapitalReservation &) noexcept { ++count; }));
+            counts->at(*evaluations) = count;
+            ++*evaluations;
+            return RiskAssessment::allow();
+        }
+    };
+
     /**
      * @brief Activates bracket capacity only after a committed entry fill.
      *
@@ -297,6 +312,18 @@ namespace {
         bool valid = true;
         std::optional<OrderId> first_id;
         std::optional<OrderId> second_id;
+        std::array<std::size_t, 8> reservation_counts{};
+        std::size_t risk_evaluations = 0;
+        const HardRiskGate gate{ReservationCountProbe{.counts = &reservation_counts,
+                                                      .evaluations = &risk_evaluations}};
+        constexpr OrderSubmissionId observer_key{.sequence = 14,
+                                                 .submitter = OrderSubmitterId{1}};
+        const auto first_reserve = test_support::must_have_value(
+                Money::from_scaled_units(usd, 1'000, 2));
+        const auto second_reserve = test_support::must_have_value(
+                Money::from_scaled_units(usd, 2'000, 2));
+        const std::array first_amounts{first_reserve};
+        const std::array second_amounts{second_reserve};
         BracketExecutionPolicy execution;
         const auto replayed = replay_with_accounting(
                 feed, execution, cash_model, fees, ledger,
@@ -309,7 +336,12 @@ namespace {
                     const BracketDefinition rejected_definition{bracket_id, OrderId{1},
                                                                 first_key, first_exit,
                                                                 second_key, invalid_second};
-                    const auto rejected = context.create_bracket(rejected_definition);
+                    const std::array rejected_proposals{
+                            OrderCapitalReservationProposal{.submission_id = first_key,
+                                                            .amounts = first_amounts},
+                    };
+                    const auto rejected = context.create_bracket_reserved(
+                            rejected_definition, rejected_proposals);
                     valid = valid && accepted_parent &&
                             accepted_parent.value().order_id == OrderId{1} && !rejected &&
                             !context.order(OrderId{2}) && !context.order(OrderId{3});
@@ -317,16 +349,28 @@ namespace {
                     const BracketDefinition corrected_definition{bracket_id, OrderId{1},
                                                                  first_key, first_exit,
                                                                  second_key, valid_second};
-                    const auto created = context.create_bracket(corrected_definition);
+                    const std::array corrected_proposals{
+                            OrderCapitalReservationProposal{.submission_id = first_key,
+                                                            .amounts = first_amounts},
+                            OrderCapitalReservationProposal{.submission_id = second_key,
+                                                            .amounts = second_amounts},
+                    };
+                    const auto created = context.create_bracket_reserved(
+                            corrected_definition, corrected_proposals);
                     const auto first = context.order(OrderId{2});
                     const auto second = context.order(OrderId{3});
+                    const auto observer = context.submit(observer_key, parent);
                     first_id = first ? std::optional{first->id()} : std::nullopt;
                     second_id = second ? std::optional{second->id()} : std::nullopt;
                     valid = valid && created && first && second &&
                             first->status() == OrderStatus::Contingent &&
-                            second->status() == OrderStatus::Contingent;
-                });
-        return replayed && valid && first_id == OrderId{2} && second_id == OrderId{3};
+                            second->status() == OrderStatus::Contingent && observer &&
+                            observer.value().order_id == OrderId{4};
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed && valid && first_id == OrderId{2} && second_id == OrderId{3} &&
+               risk_evaluations == 6U &&
+               reservation_counts == std::array<std::size_t, 8>{0, 0, 1, 0, 1, 2, 0, 0};
     }
 
 } // namespace

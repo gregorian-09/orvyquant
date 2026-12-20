@@ -83,7 +83,7 @@ namespace orvyquant {
          */
         template <typename Visitor>
             requires std::is_nothrow_invocable_v<Visitor &, const CapitalReservation &>
-        [[nodiscard]] bool visit_reservations(Visitor &&visitor) const noexcept {
+        [[nodiscard]] bool visit_reservations(Visitor &&visitor) const noexcept { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is invoked repeatedly as an lvalue.
             if (reservations_ == nullptr) {
                 return false;
             }

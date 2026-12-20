@@ -7,6 +7,7 @@
 #include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 #include "orvyquant/domain/headers/orders/hard_risk.hpp"
 #include "orvyquant/domain/headers/orders/order_id.hpp"
+#include "orvyquant/domain/headers/orders/order_submission_id.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -146,6 +147,13 @@ namespace orvyquant {
     struct CapitalRequest {
         RiskCandidate candidate;                  ///< Risk-checked request and stable producer identity.
         std::span<const Money> reserve_estimates; ///< Estimated cash requirements by currency.
+    };
+
+    /// Caller-provided reserve proposal attached to one order identity.
+    /// The amounts span is borrowed and must remain valid through the admission call.
+    struct OrderCapitalReservationProposal {
+        OrderSubmissionId submission_id; ///< Submission identity receiving this proposal.
+        std::span<const Money> amounts;   ///< Nonnegative per-currency amounts held on admission.
     };
 
     /// Buying-power view and reserve proposal for one candidate; this is not a commitment.

@@ -93,8 +93,8 @@ namespace {
     };
 
     struct ReservationSnapshotProbe {
-        std::array<std::size_t, 4> *counts{};
-        std::array<std::int64_t, 4> *units{};
+        std::span<std::size_t> counts{};
+        std::span<std::int64_t> units{};
         std::size_t *evaluations{};
 
         [[nodiscard]] RiskAssessment assess(const RiskCandidate &,
@@ -107,8 +107,13 @@ namespace {
                         total += entry.amount.scaled_units();
                     }));
             const auto index = *evaluations;
-            counts->at(index) = count;
-            units->at(index) = total;
+            if (index >= counts.size() || index >= units.size()) {
+                return RiskAssessment::reject(
+                        RiskDiagnostic{.constraint_id = RiskConstraintId{1},
+                                       .reason_code = RiskReasonCode{1}});
+            }
+            counts[index] = count;
+            units[index] = total;
             ++*evaluations;
             return RiskAssessment::allow();
         }
@@ -546,8 +551,8 @@ namespace {
         std::array<std::size_t, 4> reserve_counts{};
         std::array<std::int64_t, 4> reserve_units{};
         std::size_t evaluations = 0;
-        const HardRiskGate gate{ReservationSnapshotProbe{.counts = &reserve_counts,
-                                                         .units = &reserve_units,
+        const HardRiskGate gate{ReservationSnapshotProbe{.counts = reserve_counts,
+                                                         .units = reserve_units,
                                                          .evaluations = &evaluations}};
         constexpr OrderSubmissionId second_signal{.sequence = 2,
                                                   .submitter = OrderSubmitterId{1}};
@@ -602,8 +607,8 @@ namespace {
         std::array<std::size_t, 4> reserve_counts{};
         std::array<std::int64_t, 4> reserve_units{};
         std::size_t evaluations = 0;
-        const HardRiskGate gate{ReservationSnapshotProbe{.counts = &reserve_counts,
-                                                         .units = &reserve_units,
+        const HardRiskGate gate{ReservationSnapshotProbe{.counts = reserve_counts,
+                                                         .units = reserve_units,
                                                          .evaluations = &evaluations}};
         constexpr OrderSubmissionId second_signal{.sequence = 2,
                                                   .submitter = OrderSubmitterId{1}};
@@ -645,6 +650,143 @@ namespace {
                released_after_cancel && evaluations == 3 &&
                reserve_counts == std::array<std::size_t, 4>{0, 1, 0, 0} &&
                reserve_units == std::array<std::int64_t, 4>{0, 2'500, 0, 0};
+    }
+
+    /** @brief Failed replacement reserve rolls back its admission; retry transfers the reserve. */
+    bool replacement_reservation_failure_rolls_back() {
+        constexpr std::array input{close(open_time, 101)};
+        std::array<std::size_t, 4> reserve_counts{};
+        std::array<std::int64_t, 4> reserve_units{};
+        std::size_t evaluations = 0;
+        const HardRiskGate gate{ReservationSnapshotProbe{.counts = reserve_counts,
+                                                         .units = reserve_units,
+                                                         .evaluations = &evaluations}};
+        constexpr OrderSubmissionId replacement_signal{.sequence = 2,
+                                                       .submitter = OrderSubmitterId{1}};
+        constexpr OrderSubmissionId observer_signal{.sequence = 3,
+                                                    .submitter = OrderSubmitterId{1}};
+        const auto old_reserve = must_have_value(
+                Money::from_scaled_units(CurrencyId{1}, 2'500, 2));
+        const auto new_reserve = must_have_value(
+                Money::from_scaled_units(CurrencyId{1}, 5'000, 2));
+        const auto invalid_reserve = must_have_value(
+                Money::from_scaled_units(CurrencyId{1}, -1, 2));
+        const std::array old_amounts{old_reserve};
+        const std::array invalid_amounts{invalid_reserve};
+        const std::array new_amounts{new_reserve};
+        bool original_admitted = false;
+        bool replacement_rolled_back = false;
+        bool replacement_retried = false;
+        bool reservation_transferred = false;
+        const auto replayed = replay_with_execution(
+                input, next_bar_open_fill,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (!std::holds_alternative<BarEvent>(event.payload())) {
+                        return;
+                    }
+                    const auto original = context.submit_reserved(close_signal, buy, old_amounts);
+                    const auto old_id = original ? original.value().order_id : std::nullopt;
+                    original_admitted = original && original.value().is_new &&
+                                        old_id == OrderId{1};
+                    if (!old_id) {
+                        return;
+                    }
+                    const auto failed = context.replace_reserved(
+                            OrderCancelRequestId{1, OrderSubmitterId{1}}, replacement_signal,
+                            *old_id, buy, invalid_amounts);
+                    const auto old_after_failure = context.order(*old_id);
+                    const auto *reserve_error = failed
+                                                        ? nullptr
+                                                        : std::get_if<CapitalReservationError>(&failed.error());
+                    replacement_rolled_back = reserve_error != nullptr &&
+                                              *reserve_error == CapitalReservationError::NegativeAmount &&
+                                              old_after_failure &&
+                                              old_after_failure->status() == OrderStatus::Canceled;
+                    const auto cancel_retry = context.cancel(
+                            OrderCancelRequestId{1, OrderSubmitterId{1}}, *old_id);
+                    replacement_rolled_back = replacement_rolled_back && cancel_retry &&
+                                              !cancel_retry.value().is_new &&
+                                              cancel_retry.value().result == OrderCancelResult::Canceled;
+
+                    const auto replaced = context.replace_reserved(
+                            OrderCancelRequestId{1, OrderSubmitterId{1}}, replacement_signal,
+                            *old_id, buy, new_amounts);
+                    replacement_retried = replaced && replaced.value().replacement &&
+                                          replaced.value().replacement->is_new &&
+                                          replaced.value().replacement->order_id == OrderId{2} &&
+                                          !replaced.value().cancellation.is_new;
+                    const auto observer = context.submit(observer_signal, buy);
+                    const auto old_state = context.order(*old_id);
+                    const auto new_state = context.order(OrderId{2});
+                    reservation_transferred = observer &&
+                                              reserve_counts.at(3) == 1 && reserve_units.at(3) == 5'000 &&
+                                              old_state && old_state->status() == OrderStatus::Canceled &&
+                                              new_state && new_state->status() == OrderStatus::Working;
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed && original_admitted && replacement_rolled_back &&
+               replacement_retried && reservation_transferred && evaluations == 4 &&
+               reserve_counts == std::array<std::size_t, 4>{0, 0, 0, 1} &&
+               reserve_units == std::array<std::int64_t, 4>{0, 0, 0, 5'000};
+    }
+
+    /** @brief Expiration releases a held reserve before the event at the cutoff is observed. */
+    bool expiry_releases_order_reservation() {
+        constexpr auto expires_at = open_time + 2ns;
+        constexpr std::array input{close(open_time, 101),
+                                   quote(open_time + 1ns, 100, 101),
+                                   quote(expires_at, 100, 101)};
+        std::array<std::size_t, 4> reserve_counts{};
+        std::array<std::int64_t, 4> reserve_units{};
+        std::size_t evaluations = 0;
+        const HardRiskGate gate{ReservationSnapshotProbe{.counts = reserve_counts,
+                                                         .units = reserve_units,
+                                                         .evaluations = &evaluations}};
+        constexpr OrderSubmissionId second_signal{.sequence = 2,
+                                                  .submitter = OrderSubmitterId{1}};
+        constexpr OrderSubmissionId third_signal{.sequence = 3,
+                                                 .submitter = OrderSubmitterId{1}};
+        constexpr OrderSubmissionId fourth_signal{.sequence = 4,
+                                                  .submitter = OrderSubmitterId{1}};
+        const auto reserve = must_have_value(
+                Money::from_scaled_units(CurrencyId{1}, 3'500, 2));
+        const std::array reserves{reserve};
+        const auto expiring_request = must_have_value(OrderRequest::market(
+                stock, OrderSide::Buy, one, OrderValidity::good_till_date(expires_at)));
+        std::optional<OrderId> expiring_order;
+        bool held_before_cutoff = false;
+        bool released_at_cutoff = false;
+        const auto replayed = replay_with_execution(
+                input, next_bar_open_fill,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (std::holds_alternative<BarEvent>(event.payload())) {
+                        const auto admitted = context.submit_reserved(
+                                close_signal, expiring_request, reserves);
+                        expiring_order = admitted ? admitted.value().order_id : std::nullopt;
+                        const auto second = context.submit(second_signal, buy);
+                        held_before_cutoff = admitted && second && reserve_counts.at(1) == 1 &&
+                                             reserve_units.at(1) == 3'500;
+                    } else if (const auto *quote_event =
+                                       std::get_if<QuoteEvent>(&event.payload())) {
+                        if (quote_event->timestamp < expires_at) {
+                            const auto third = context.submit(third_signal, buy);
+                            held_before_cutoff = held_before_cutoff && third &&
+                                                 reserve_counts.at(2) == 1 &&
+                                                 reserve_units.at(2) == 3'500;
+                        }
+                    } else if (const auto *update =
+                                       std::get_if<OrderUpdate>(&event.payload());
+                               update && update->order_id() == expiring_order &&
+                               update->status() == OrderStatus::Expired) {
+                        const auto fourth = context.submit(fourth_signal, buy);
+                        released_at_cutoff = fourth && reserve_counts.at(3) == 0 &&
+                                             reserve_units.at(3) == 0;
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed && held_before_cutoff && released_at_cutoff && evaluations == 4 &&
+               reserve_counts == std::array<std::size_t, 4>{0, 1, 1, 0} &&
+               reserve_units == std::array<std::int64_t, 4>{0, 3'500, 3'500, 0};
     }
 
     bool explicit_allow_mode_passes_locked_quotes_to_execution_policy() {
@@ -1937,6 +2079,80 @@ namespace {
         return replayed.has_value() && called && valid;
     }
 
+    /** @brief Coalesced generated orders retain proposals and OCO admission attaches its reserve. */
+    bool generated_order_paths_commit_reservations() {
+        constexpr OrderSubmissionId alias_one{.sequence = 201, .submitter = OrderSubmitterId{9}};
+        constexpr OrderSubmissionId alias_two{.sequence = 202, .submitter = OrderSubmitterId{9}};
+        constexpr OrderSubmissionId observer_key{.sequence = 203, .submitter = OrderSubmitterId{9}};
+        constexpr std::array input{close(open_time, 101)};
+        constexpr IntentTimes timing{.known_at = open_time, .effective_at = open_time};
+        const auto reserve = must_have_value(Money::from_scaled_units(CurrencyId{1}, 1'250, 2));
+        const auto other_reserve = must_have_value(Money::from_scaled_units(CurrencyId{1}, 2'500, 2));
+        const std::array amounts{reserve};
+        const std::array mismatched_amounts{other_reserve};
+        const std::array intents{
+                DirectOrderIntent{.submission_id = alias_one, .timing = timing, .request = buy},
+                DirectOrderIntent{.submission_id = alias_two, .timing = timing, .request = buy},
+        };
+        constexpr std::array equivalent_indices{std::size_t{0}, std::size_t{1}};
+        const std::array equivalent_groups{
+                IntentEquivalentCandidateGroup{.candidate_indices = equivalent_indices},
+        };
+        const std::array mismatched_proposals{
+                OrderCapitalReservationProposal{.submission_id = alias_one, .amounts = amounts},
+                OrderCapitalReservationProposal{.submission_id = alias_two,
+                                                .amounts = mismatched_amounts},
+        };
+        const std::array matching_proposals{
+                OrderCapitalReservationProposal{.submission_id = alias_one, .amounts = amounts},
+                OrderCapitalReservationProposal{.submission_id = alias_two, .amounts = amounts},
+        };
+        std::array<std::size_t, 8> reserve_counts{};
+        std::array<std::int64_t, 8> reserve_units{};
+        std::size_t evaluations = 0;
+        const HardRiskGate gate{ReservationSnapshotProbe{.counts = reserve_counts,
+                                                         .units = reserve_units,
+                                                         .evaluations = &evaluations}};
+        bool batch_valid = false;
+        bool oco_valid = false;
+        const auto replayed = replay_with_execution(
+                input, next_bar_open_fill,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (!std::holds_alternative<BarEvent>(event.payload())) {
+                        return;
+                    }
+                    const auto rejected = context.submit_intent_batch_reserved(
+                            intents, mismatched_proposals, equivalent_groups, {});
+                    const auto *batch_error = rejected
+                                                      ? nullptr
+                                                      : std::get_if<IntentBatchReplayFailure>(&rejected.error());
+                    const auto accepted = context.submit_intent_batch_reserved(
+                            intents, matching_proposals, equivalent_groups, {});
+                    batch_valid = batch_error != nullptr &&
+                                  *batch_error == IntentBatchReplayFailure::InvalidReservationProposal &&
+                                  accepted && accepted.value().submissions.size() == 1U &&
+                                  accepted.value().submissions.at(0).result &&
+                                  accepted.value().submissions.at(0).result.value().order_id == OrderId{1} &&
+                                  accepted.value().submissions.at(0).provenance.provenance_index_count() == 2U;
+
+                    constexpr OrderGroupId group_id{71};
+                    constexpr auto ten = must_have_value(Quantity::from_scaled_units(10));
+                    const auto group = context.create_oco_group(OcoGroupDefinition{
+                            .id = group_id, .instrument_id = stock, .side = OrderSide::Buy, .maximum_fill = ten, .reduce_only = false, .deferred_activation = false});
+                    const auto member = group
+                                                ? context.submit_oco_member_reserved(group_id, close_signal, buy, amounts)
+                                                : RiskSubmissionResult::failure(OrderSubmissionError::UnknownOrderGroup);
+                    const auto observer = context.submit(observer_key, buy);
+                    oco_valid = group && member && member.value().is_new &&
+                                member.value().order_id == OrderId{2} && observer &&
+                                reserve_counts.at(6) == 2U && reserve_units.at(6) == 2'500;
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed && batch_valid && oco_valid && evaluations == 7U &&
+               reserve_counts == std::array<std::size_t, 8>{0, 0, 0, 0, 0, 1, 2, 0} &&
+               reserve_units == std::array<std::int64_t, 8>{0, 0, 0, 0, 0, 1'250, 2'500, 0};
+    }
+
 } // namespace
 
 int main() try {
@@ -1988,6 +2204,8 @@ int main() try {
     check("hard-risk admission", hard_risk_rejection_is_synchronous_and_does_not_reserve_an_id());
     check("capital reservation lifecycle", reserved_submission_tracks_fill_lifecycle());
     check("capital reservation cancellation", cancellation_effectiveness_releases_reservation());
+    check("reserved replacement rollback", replacement_reservation_failure_rolls_back());
+    check("reservation release on expiry", expiry_releases_order_reservation());
     check("stale quote diagnostic", stale_quote_stops_with_a_distinct_diagnostic());
     check("quote-age boundary", stale_quote_policy_obeys_age_boundary_and_allow_action());
     check("allowed locked quote", explicit_allow_mode_passes_locked_quotes_to_execution_policy());
@@ -2005,6 +2223,7 @@ int main() try {
     check("trade-print capacity and priority", trade_print_stops_at_capacity_and_keeps_order_priority());
     check("trade-print size states", trade_print_distinguishes_zero_from_unknown());
     check("callback intent batch arbitration", callback_intent_batch_coalesces_arbitrates_and_rechecks_risk());
+    check("generated-order capital reservations", generated_order_paths_commit_reservations());
     return passed ? 0 : 1;
 } catch (...) {
     std::fputs("Execution replay test threw unexpectedly\n", stderr);

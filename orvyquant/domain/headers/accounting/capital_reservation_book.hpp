@@ -160,6 +160,26 @@ namespace orvyquant {
         ~CapitalReservationBook() = default;
 
         /**
+         * @brief Validates a reserve proposal without allocating or changing state.
+         * @param amounts Per-currency reserves proposed for one accepted order.
+         * @return A proposal error, or `std::nullopt` when the input is valid.
+         */
+        [[nodiscard]] static std::optional<CapitalReservationError> validate_amounts(
+                const std::span<const Money> amounts) noexcept {
+            for (auto current = amounts.begin(); current != amounts.end(); ++current) {
+                if (current->scaled_units() < 0) {
+                    return CapitalReservationError::NegativeAmount;
+                }
+                for (auto previous = amounts.begin(); previous != current; ++previous) {
+                    if (previous->currency_id() == current->currency_id()) {
+                        return CapitalReservationError::DuplicateCurrency;
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        /**
          * @brief Stages the exact reserves held by one order after a transition.
          * @param order_id Accepted order whose reserve changes.
          * @param amounts Nonnegative per-currency amounts; empty releases the reserve.
