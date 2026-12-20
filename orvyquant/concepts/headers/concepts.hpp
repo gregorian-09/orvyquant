@@ -20,14 +20,30 @@
 #include "orvyquant/domain/headers/orders/target_rebalance_policy.hpp"
 
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace orvyquant {
+
+    struct IntentConflictPair;
+    enum class IntentArbitrationError : std::uint8_t;
+
+    /// Resolves caller-classified conflicts without mutating candidate or portfolio state.
+    template <typename Arbitrator>
+    concept IntentArbitratorPolicy = requires(
+            const Arbitrator &arbitrator,
+            const std::span<const RiskCandidate> candidates,
+            const std::span<const IntentConflictPair> conflicts) {
+        { arbitrator.resolve(candidates, conflicts) } noexcept
+                -> std::same_as<Result<std::vector<std::size_t>, IntentArbitrationError>>;
+    };
 
     /// Policy contract used to validate or normalize an order before acceptance.
     template <typename Policy>
