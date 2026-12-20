@@ -1663,6 +1663,72 @@ namespace {
         return true;
     }
 
+    bool callback_intent_batch_coalesces_arbitrates_and_rechecks_risk() {
+        constexpr OrderSubmissionId equivalent_one{.sequence = 101, .submitter = OrderSubmitterId{7}};
+        constexpr OrderSubmissionId equivalent_two{.sequence = 102, .submitter = OrderSubmitterId{7}};
+        constexpr OrderSubmissionId conflict_one{.sequence = 103, .submitter = OrderSubmitterId{7}};
+        constexpr OrderSubmissionId conflict_two{.sequence = 104, .submitter = OrderSubmitterId{7}};
+        constexpr OrderSubmissionId independent{.sequence = 105, .submitter = OrderSubmitterId{7}};
+        constexpr IntentTimes timing{.known_at = open_time, .effective_at = open_time};
+        const auto ten = must_have_value(Quantity::from_scaled_units(10));
+        const auto request = must_have_value(OrderRequest::market(stock, OrderSide::Buy, ten));
+        const std::array intents{
+                DirectOrderIntent{.submission_id = equivalent_one, .timing = timing, .request = request},
+                DirectOrderIntent{.submission_id = equivalent_two, .timing = timing, .request = request},
+                DirectOrderIntent{.submission_id = conflict_one, .timing = timing, .request = request},
+                DirectOrderIntent{.submission_id = conflict_two, .timing = timing, .request = request},
+                DirectOrderIntent{.submission_id = close_signal, .timing = timing, .request = request},
+                DirectOrderIntent{.submission_id = independent, .timing = timing, .request = request},
+        };
+        constexpr std::array equivalent_indices{std::size_t{0}, std::size_t{1}};
+        const std::array equivalent_groups{
+                IntentEquivalentCandidateGroup{.candidate_indices = equivalent_indices},
+        };
+        constexpr std::array conflicts{
+                IntentConflictPair{.first = 2, .second = 3},
+                IntentConflictPair{.first = 4, .second = 5},
+        };
+        std::size_t evaluations{};
+        bool snapshot_is_valid = true;
+        const HardRiskGate gate{RiskAdmissionProbe{.evaluations = &evaluations,
+                                                   .snapshot_is_valid = &snapshot_is_valid}};
+
+        bool valid = true;
+        bool called{};
+        const auto replayed = replay_with_execution(
+                feed, next_bar_open_fill,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    const auto *bar = std::get_if<BarEvent>(&event.payload());
+                    if (called || bar == nullptr || bar->bar().close.scaled_units() != 101) {
+                        return;
+                    }
+                    called = true;
+                    const auto batch = context.submit_intent_batch(intents, equivalent_groups, conflicts);
+                    if (!batch) {
+                        valid = false;
+                        return;
+                    }
+                    const auto &receipt = batch.value();
+                    valid = receipt.submissions.size() == 2U &&
+                            receipt.submissions.at(0).representative_index == 0U &&
+                            receipt.submissions.at(0).result &&
+                            receipt.submissions.at(0).provenance.provenance_index_count() == 2U &&
+                            receipt.submissions.at(1).representative_index == 5U &&
+                            receipt.preflight_rejections.size() == 1U &&
+                            receipt.coalesced_representatives.size() == 4U &&
+                            receipt.arbitration.selected_indices.size() == 2U &&
+                            receipt.arbitration.diagnostics.size() == 2U;
+                    const std::array alias_only{intents.at(1)};
+                    const auto alias_retry = context.submit_intent_batch(alias_only, {}, {});
+                    valid = valid && alias_retry && alias_retry.value().submissions.size() == 1U &&
+                            !alias_retry.value().submissions.at(0).result.value().is_new &&
+                            alias_retry.value().submissions.at(0).result.value().order_id ==
+                                    receipt.submissions.at(0).result.value().order_id;
+                    valid = valid && evaluations == 8U && snapshot_is_valid;
+                }, 0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed.has_value() && called && valid;
+    }
+
 } // namespace
 
 int main() try {
@@ -1728,6 +1794,7 @@ int main() try {
     check("trade-print source order", trade_print_preserves_source_order_for_equal_times());
     check("trade-print capacity and priority", trade_print_stops_at_capacity_and_keeps_order_priority());
     check("trade-print size states", trade_print_distinguishes_zero_from_unknown());
+    check("callback intent batch arbitration", callback_intent_batch_coalesces_arbitrates_and_rechecks_risk());
     return passed ? 0 : 1;
 } catch (...) {
     std::fputs("Execution replay test threw unexpectedly\n", stderr);

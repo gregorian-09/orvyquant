@@ -11,6 +11,8 @@
 #include "orvyquant/domain/headers/market_data/quote_quality.hpp"
 #include "orvyquant/domain/headers/orders/order_cancellation.hpp"
 #include "orvyquant/domain/headers/orders/order_group.hpp"
+#include "orvyquant/domain/headers/orders/intent_arbitration.hpp"
+#include "orvyquant/domain/headers/orders/intent_coalescing.hpp"
 #include "orvyquant/domain/headers/orders/order_replacement.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/orders/order_validation.hpp"
@@ -610,6 +612,40 @@ namespace orvyquant {
             std::variant<OrderReplaceFailure, OrderCancelError, OrderSubmissionError,
                          HardRiskGateError, RiskGateDecision>;
 
+    /// Invalid batch input before any order is admitted.
+    enum class IntentBatchReplayFailure : std::uint8_t {
+        IntentNotYetAvailable, ///< An intent is not known or effective at callback time.
+        DuplicateSubmissionId, ///< A batch repeats a direct-order identity.
+        BatchTooLarge, ///< A source index cannot be represented by range difference type.
+        InProgress, ///< Another submission or callback batch is evaluating mutable state.
+    };
+
+    /// Structural failures while preparing a callback's direct-order batch.
+    using IntentBatchReplayError =
+            std::variant<IntentBatchReplayFailure, IntentCoalescingError,
+                         IntentArbitrationError, HardRiskGateError>;
+
+    /// One candidate rejected before arbitration by validation or hard risk.
+    struct IntentBatchPreflightRejection {
+        std::size_t candidate_index; ///< Source position in the callback batch.
+        RiskSubmissionError reason; ///< Validation or hard-risk diagnostic.
+    };
+
+    /// One representative's submission outcome and original source provenance.
+    struct IntentBatchOrderResult {
+        std::size_t representative_index; ///< Index of the direct intent that supplies the order key.
+        CoalescedIntentCandidate provenance; ///< All equivalent source indices for this submission.
+        RiskSubmissionResult result; ///< Successful admission or its typed rejection.
+    };
+
+    /// Outcomes from one callback's coalescing, arbitration, and order admission.
+    struct IntentBatchReplayReceipt {
+        std::vector<IntentBatchOrderResult> submissions; ///< Representative and exact-retry outcomes.
+        std::vector<IntentBatchPreflightRejection> preflight_rejections; ///< Validation/risk exclusions.
+        std::vector<std::size_t> coalesced_representatives; ///< Source index for each arbitration index.
+        IntentArbitrationDecision arbitration; ///< Selected and excluded coalesced candidates.
+    };
+
     namespace detail {
         struct BuiltinTriggerOnly {};
         struct NoHardRiskGate {};
@@ -663,6 +699,43 @@ namespace orvyquant {
          */
         [[nodiscard]] RiskSubmissionResult
         submit(OrderSubmissionId key, const OrderRequest &request) const;
+
+        /**
+         * @brief Coalesces and arbitrates one callback's direct-order intents.
+         * @tparam Arbitrator User policy selecting mutually compatible candidates.
+         * @param intents Direct order intents in callback-emission order.
+         * @param equivalent_groups Producer-classified equivalent request groups.
+         * @param conflicts Producer-classified conflicts between source candidates.
+         * @param arbitrator Conflict-resolution policy.
+         * @note Input identities must be unique; use `IntentBatch` to collapse exact duplicates.
+         * @return Per-selected-candidate admission results and arbitration diagnostics.
+         * @throws std::bad_alloc If temporary or retained batch storage cannot be allocated.
+         * Preflight uses one risk snapshot; reductions precede coalescing and
+         * arbitration. Timing and identities are validated before mutation;
+         * conflicts are remapped after coalescing, and selected requests receive
+         * a fresh risk check before admission. The default excludes conflicted
+         * candidates; custom policies may choose. Each admission commits independently.
+         */
+        template <IntentArbitratorPolicy Arbitrator>
+        [[nodiscard]] Result<IntentBatchReplayReceipt, IntentBatchReplayError>
+        submit_intent_batch(
+                const std::span<const DirectOrderIntent> intents,
+                const std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
+                const std::span<const IntentConflictPair> conflicts,
+                const Arbitrator &arbitrator) const {
+            return submit_intent_batch_impl(intents, equivalent_groups, conflicts,
+                                            std::addressof(arbitrator));
+        }
+
+        /** @brief Uses OrvyQuant's generic reject-all-conflicted default. */
+        [[nodiscard]] Result<IntentBatchReplayReceipt, IntentBatchReplayError>
+        submit_intent_batch(
+                const std::span<const DirectOrderIntent> intents,
+                const std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
+                const std::span<const IntentConflictPair> conflicts) const {
+            return submit_intent_batch_impl<intents_dummy_policy>(intents, equivalent_groups,
+                                                                   conflicts, nullptr);
+        }
 
         /**
          * @brief Cancels an accepted order under the current zero-latency profile.
@@ -760,6 +833,16 @@ namespace orvyquant {
 
     private:
         friend class detail::ExecutionReplayState;
+
+        struct intents_dummy_policy {};
+
+        template <typename Arbitrator>
+        [[nodiscard]] Result<IntentBatchReplayReceipt, IntentBatchReplayError>
+        submit_intent_batch_impl(
+                std::span<const DirectOrderIntent> intents,
+                std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
+                std::span<const IntentConflictPair> conflicts,
+                const Arbitrator *arbitrator) const;
 
         ExecutionReplayContext(detail::ExecutionReplayState &state,
                                const MarketTimestamp now,
@@ -1059,6 +1142,28 @@ namespace orvyquant {
                    OrderLifecycleFeeKind lifecycle_kind = OrderLifecycleFeeKind::Accepted,
                    const WorkingOrder *lifecycle_before = nullptr,
                    bool defer_lifecycle_fee = false);
+
+            [[nodiscard]] Result<OrderRequest, OrderSubmissionError>
+            prepare_batch_request(const OrderRequest &request, MarketTimestamp now) const;
+
+            [[nodiscard]] std::optional<RiskSubmissionResult>
+            retry_batch_submission(OrderSubmissionId key,
+                                   const OrderRequest &request,
+                                   const IntentTimes &timing) const;
+
+            [[nodiscard]] RiskSubmissionResult submit_batch_intent(
+                    const DirectOrderIntent &representative,
+                    std::span<const DirectOrderIntent> coalesced_sources,
+                    MarketTimestamp now, const ReplayContext &replay);
+
+            [[nodiscard]] bool try_begin_intent_batch() noexcept {
+                if (submitting_ || batch_preflighting_) {
+                    return false;
+                }
+                batch_preflighting_ = true;
+                return true;
+            }
+            void end_intent_batch() noexcept { batch_preflighting_ = false; }
 
             [[nodiscard]] Result<void, OrderGroupError>
             create_oco_group(OcoGroupDefinition definition);
@@ -2677,7 +2782,6 @@ namespace orvyquant {
                 }
                 auto *group_state = static_cast<OcoGroupState *>(nullptr);
                 auto group_filled_after = Quantity{};
-                auto group_exhausted = false;
                 std::span<const OrderId> group_members;
                 std::optional<OrderId> bracket_parent_to_cancel;
                 auto *bracket_activation_group = static_cast<OcoGroupState *>(nullptr);
@@ -2721,6 +2825,7 @@ namespace orvyquant {
                         return Outcome::failure(ApplyFillError::OrderGroupCapacityExceeded);
                     }
                     group_filled_after = *total;
+                    auto group_exhausted = false;
                     const auto bracket_parent =
                             bracket_parents_by_group_.find(membership->second);
                     if (bracket_parent != bracket_parents_by_group_.end()) {
@@ -2969,6 +3074,11 @@ namespace orvyquant {
                 return Outcome::success();
             }
 
+            struct BatchIntentAlias {
+                OrderSubmissionId canonical_key;
+                IntentTimes timing;
+            };
+
             OrderSubmissions orders_;
             DefaultOrderValidationPolicy default_order_validation_{};
             std::map<InstrumentId, std::deque<PendingOrder>> pending_;
@@ -2991,10 +3101,12 @@ namespace orvyquant {
                     visible_positions_;
             std::map<ExecutionId, PendingVisibility> pending_visibility_;
             std::map<OrderSubmissionId, RiskSubmissionDecision> risk_decisions_;
+            std::map<OrderSubmissionId, BatchIntentAlias> batch_intent_aliases_;
             const void *hard_risk_model_{};
             HardRiskEvaluator evaluate_hard_risk_{};
             std::uint64_t last_execution_{0};
             bool submitting_{false};
+            bool batch_preflighting_{false};
             bool canceling_{false};
             bool queue_working_orders_{false};
             ReplayInputCapabilities capabilities_;
@@ -3044,6 +3156,318 @@ namespace orvyquant {
         };
 
     } // namespace detail
+
+    template <typename Arbitrator>
+    Result<IntentBatchReplayReceipt, IntentBatchReplayError>
+    ExecutionReplayContext::submit_intent_batch_impl(
+            const std::span<const DirectOrderIntent> intents,
+            const std::span<const IntentEquivalentCandidateGroup> equivalent_groups,
+            const std::span<const IntentConflictPair> conflicts,
+            const Arbitrator *arbitrator) const {
+        using Outcome = Result<IntentBatchReplayReceipt, IntentBatchReplayError>;
+        if (std::cmp_greater(intents.size(), std::numeric_limits<std::ptrdiff_t>::max())) {
+            return Outcome::failure(IntentBatchReplayFailure::BatchTooLarge);
+        }
+        for (const auto &intent : intents) {
+            if (intent.timing.effective_at < intent.timing.known_at ||
+                intent.timing.known_at > now_ || intent.timing.effective_at > now_) {
+                return Outcome::failure(IntentBatchReplayFailure::IntentNotYetAvailable);
+            }
+        }
+
+        IntentBatchReplayReceipt receipt{
+                .submissions = {},
+                .preflight_rejections = {},
+                .coalesced_representatives = {},
+                .arbitration = {},
+        };
+        std::vector<OrderSubmissionId> identities;
+        identities.reserve(intents.size());
+        std::vector<RiskCandidate> candidates;
+        candidates.reserve(intents.size());
+        std::vector<std::uint8_t> validated_candidates(intents.size(), 1U);
+        std::vector<std::optional<OrderSubmissionError>> validation_rejected(intents.size());
+        std::vector<std::optional<RiskSubmissionResult>> retries(intents.size());
+        for (const auto &intent : intents) {
+            identities.push_back(intent.submission_id);
+            candidates.push_back(RiskCandidate{
+                    .source = intent.submission_id,
+                    .request = intent.request,
+            });
+        }
+        std::ranges::sort(identities);
+        for (std::size_t index = 1; index < identities.size(); ++index) {
+            if (identities.at(index - 1U) == identities.at(index)) {
+                return Outcome::failure(IntentBatchReplayFailure::DuplicateSubmissionId);
+            }
+        }
+        if (const auto valid = detail::validate_conflicts(candidates.size(), conflicts); !valid) {
+            return Outcome::failure(valid.error());
+        }
+
+        std::vector<std::uint8_t> group_membership(intents.size(), 0U);
+        for (const auto &group : equivalent_groups) {
+            if (group.candidate_indices.size() < 2U) {
+                return Outcome::failure(IntentCoalescingError::InvalidGroup);
+            }
+            const auto first_index = group.candidate_indices.front();
+            if (first_index >= intents.size()) {
+                return Outcome::failure(IntentCoalescingError::InvalidGroup);
+            }
+            const auto &first = *std::ranges::next(
+                    intents.begin(), static_cast<std::ptrdiff_t>(first_index));
+            for (const auto index : group.candidate_indices) {
+                if (index >= intents.size()) {
+                    return Outcome::failure(IntentCoalescingError::InvalidGroup);
+                }
+                if (group_membership.at(index) != 0U) {
+                    return Outcome::failure(IntentCoalescingError::DuplicateMembership);
+                }
+                group_membership.at(index) = 1U;
+                const auto &candidate = *std::ranges::next(
+                        intents.begin(), static_cast<std::ptrdiff_t>(index));
+                if (candidate.request != first.request) {
+                    return Outcome::failure(IntentCoalescingError::IncompatibleRequests);
+                }
+            }
+        }
+
+        if (!state_.try_begin_intent_batch()) {
+            return Outcome::failure(IntentBatchReplayFailure::InProgress);
+        }
+        struct BatchGuard {
+            explicit BatchGuard(detail::ExecutionReplayState &owner) noexcept : state{owner} {}
+            BatchGuard(const BatchGuard &) = delete;
+            BatchGuard &operator=(const BatchGuard &) = delete;
+            BatchGuard(BatchGuard &&) = delete;
+            BatchGuard &operator=(BatchGuard &&) = delete;
+            detail::ExecutionReplayState &state;
+            ~BatchGuard() noexcept { state.end_intent_batch(); }
+        } batch_guard{state_};
+
+        receipt.preflight_rejections.reserve(intents.size());
+        for (std::size_t index = 0; index < candidates.size(); ++index) {
+            const auto &intent = *std::ranges::next(
+                    intents.begin(), static_cast<std::ptrdiff_t>(index));
+            retries.at(index) = state_.retry_batch_submission(
+                    intent.submission_id, intent.request, intent.timing);
+            if (retries.at(index)) {
+                validated_candidates.at(index) = 0U;
+                continue;
+            }
+            auto prepared = state_.prepare_batch_request(
+                    candidates.at(index).request, now_);
+            if (!prepared) {
+                validated_candidates.at(index) = 0U;
+                validation_rejected.at(index) = prepared.error();
+                receipt.preflight_rejections.push_back(IntentBatchPreflightRejection{
+                        .candidate_index = index,
+                        .reason = RiskSubmissionError{prepared.error()},
+                });
+                continue;
+            }
+            candidates.at(index).request = std::move(prepared).value();
+        }
+
+        std::vector<std::size_t> eligible_source_indices;
+        std::vector<RiskCandidate> eligible_candidates;
+        eligible_source_indices.reserve(intents.size());
+        eligible_candidates.reserve(intents.size());
+        receipt.preflight_rejections.reserve(intents.size());
+        for (std::size_t index = 0; index < candidates.size(); ++index) {
+            if (validated_candidates.at(index) == 0U) {
+                continue;
+            }
+            auto assessed = state_.evaluate_hard_risk(candidates.at(index), now_);
+            if (!assessed) {
+                return Outcome::failure(assessed.error());
+            }
+            auto decision = std::move(assessed).value();
+            if (decision.disposition == RiskGateDisposition::Rejected) {
+                if (decision.maximum_quantity || decision.diagnostics.empty()) {
+                    return Outcome::failure(HardRiskGateError::InvalidAssessment);
+                }
+                receipt.preflight_rejections.push_back(IntentBatchPreflightRejection{
+                        .candidate_index = index,
+                        .reason = RiskSubmissionError{std::move(decision)},
+                });
+                continue;
+            }
+            if (decision.disposition == RiskGateDisposition::Reduced &&
+                (!decision.maximum_quantity || decision.diagnostics.empty() ||
+                 decision.maximum_quantity->scaled_units() == 0 ||
+                 decision.maximum_quantity->scaled_units() >=
+                         candidates.at(index).request.quantity().scaled_units())) {
+                return Outcome::failure(HardRiskGateError::InvalidAssessment);
+            }
+            if (decision.disposition == RiskGateDisposition::Reduced) {
+                const auto reduced = candidates.at(index).request.with_quantity(
+                        *decision.maximum_quantity);
+                if (!reduced) {
+                    return Outcome::failure(HardRiskGateError::InvalidAssessment);
+                }
+                candidates.at(index).request = *reduced;
+            }
+            eligible_source_indices.push_back(index);
+            eligible_candidates.push_back(candidates.at(index));
+        }
+
+        std::vector<std::size_t> source_to_eligible(candidates.size(), candidates.size());
+        for (std::size_t index = 0; index < eligible_source_indices.size(); ++index) {
+            source_to_eligible.at(eligible_source_indices.at(index)) = index;
+        }
+        std::vector<std::vector<std::size_t>> remapped_group_storage;
+        remapped_group_storage.reserve(equivalent_groups.size());
+        for (const auto &group : equivalent_groups) {
+            std::vector<std::size_t> mapped;
+            mapped.reserve(group.candidate_indices.size());
+            for (const auto source_index : group.candidate_indices) {
+                const auto eligible_index = source_to_eligible.at(source_index);
+                if (eligible_index != candidates.size()) {
+                    mapped.push_back(eligible_index);
+                }
+            }
+            if (mapped.size() > 1U) {
+                remapped_group_storage.push_back(std::move(mapped));
+            }
+        }
+        std::vector<IntentEquivalentCandidateGroup> remapped_groups;
+        remapped_groups.reserve(remapped_group_storage.size());
+        for (const auto &group : remapped_group_storage) {
+            remapped_groups.push_back(IntentEquivalentCandidateGroup{
+                    .candidate_indices = std::span<const std::size_t>{group},
+            });
+        }
+        std::vector<IntentConflictPair> eligible_conflicts;
+        eligible_conflicts.reserve(conflicts.size());
+        for (const auto &conflict : conflicts) {
+            const auto first = source_to_eligible.at(conflict.first);
+            const auto second = source_to_eligible.at(conflict.second);
+            if (first != candidates.size() && second != candidates.size()) {
+                eligible_conflicts.push_back(IntentConflictPair{.first = first, .second = second});
+            }
+        }
+
+        auto coalesced = coalesce_equivalent_intents(eligible_candidates, remapped_groups);
+        if (!coalesced) {
+            return Outcome::failure(coalesced.error());
+        }
+
+        std::vector<std::size_t> source_to_coalesced(eligible_candidates.size(),
+                                                     eligible_candidates.size());
+        std::vector<RiskCandidate> coalesced_candidates;
+        coalesced_candidates.reserve(coalesced.value().size());
+        for (std::size_t index = 0; index < coalesced.value().size(); ++index) {
+            const auto &group = coalesced.value().at(index);
+            coalesced_candidates.push_back(eligible_candidates.at(group.representative_index));
+            for (std::size_t source_index = 0;
+                 source_index < group.provenance_index_count(); ++source_index) {
+                source_to_coalesced.at(group.provenance_index_at(source_index)) = index;
+            }
+        }
+
+        std::vector<IntentConflictPair> coalesced_conflicts;
+        coalesced_conflicts.reserve(eligible_conflicts.size());
+        for (const auto &conflict : eligible_conflicts) {
+            const auto first = source_to_coalesced.at(conflict.first);
+            const auto second = source_to_coalesced.at(conflict.second);
+            if (first == second) {
+                return Outcome::failure(IntentArbitrationError::InvalidConflictGraph);
+            }
+            coalesced_conflicts.push_back(IntentConflictPair{
+                    .first = std::min(first, second),
+                    .second = std::max(first, second),
+            });
+        }
+        std::ranges::sort(coalesced_conflicts, [](const auto &left, const auto &right) {
+            return left.first < right.first ||
+                   (left.first == right.first && left.second < right.second);
+        });
+        coalesced_conflicts.erase(std::ranges::unique(coalesced_conflicts).begin(),
+                                  coalesced_conflicts.end());
+
+        auto arbitration = [&] {
+            if constexpr (std::same_as<Arbitrator, intents_dummy_policy>) {
+                return arbitrate_intents(coalesced_candidates, coalesced_conflicts);
+            } else {
+                return arbitrate_intents(*arbitrator, coalesced_candidates,
+                                         coalesced_conflicts);
+            }
+        }();
+        if (!arbitration) {
+            return Outcome::failure(arbitration.error());
+        }
+
+        receipt.arbitration = std::move(arbitration).value();
+        receipt.coalesced_representatives.reserve(coalesced.value().size());
+        for (const auto &group : coalesced.value()) {
+            receipt.coalesced_representatives.push_back(
+                    eligible_source_indices.at(group.representative_index));
+        }
+        std::vector<std::optional<CoalescedIntentCandidate>> selected_groups(intents.size());
+        std::vector<std::vector<DirectOrderIntent>> selected_sources(intents.size());
+        for (const auto selected_index : receipt.arbitration.selected_indices) {
+            const auto &group = coalesced.value().at(selected_index);
+            const auto representative = eligible_source_indices.at(group.representative_index);
+            CoalescedIntentCandidate provenance{
+                    .representative_index = representative,
+                    .additional_provenance_indices = {},
+            };
+            provenance.additional_provenance_indices.reserve(
+                    group.additional_provenance_indices.size());
+            for (const auto source_index : group.additional_provenance_indices) {
+                provenance.additional_provenance_indices.push_back(
+                        eligible_source_indices.at(source_index));
+            }
+            selected_groups.at(representative) = std::move(provenance);
+            auto &sources = selected_sources.at(representative);
+            sources.reserve(group.provenance_index_count());
+            sources.push_back(*std::ranges::next(
+                    intents.begin(), static_cast<std::ptrdiff_t>(representative)));
+            for (const auto source_index : group.additional_provenance_indices) {
+                const auto original_index = eligible_source_indices.at(source_index);
+                sources.push_back(*std::ranges::next(
+                        intents.begin(), static_cast<std::ptrdiff_t>(original_index)));
+            }
+        }
+
+        receipt.submissions.reserve(intents.size());
+        for (std::size_t index = 0; index < intents.size(); ++index) {
+            const auto &intent = *std::ranges::next(
+                    intents.begin(), static_cast<std::ptrdiff_t>(index));
+            if (retries.at(index)) {
+                receipt.submissions.push_back(IntentBatchOrderResult{
+                        .representative_index = index,
+                        .provenance = CoalescedIntentCandidate{
+                                .representative_index = index,
+                                .additional_provenance_indices = {},
+                        },
+                        .result = std::move(*retries.at(index)),
+                });
+                continue;
+            }
+            if (validation_rejected.at(index)) {
+                receipt.submissions.push_back(IntentBatchOrderResult{
+                        .representative_index = index,
+                        .provenance = CoalescedIntentCandidate{
+                                .representative_index = index,
+                                .additional_provenance_indices = {},
+                        },
+                        .result = RiskSubmissionResult::failure(*validation_rejected.at(index)),
+                });
+                continue;
+            }
+            if (selected_groups.at(index)) {
+                receipt.submissions.push_back(IntentBatchOrderResult{
+                        .representative_index = index,
+                        .provenance = std::move(*selected_groups.at(index)),
+                        .result = state_.submit_batch_intent(
+                                intent, selected_sources.at(index), now_, replay_),
+                });
+            }
+        }
+        return Outcome::success(std::move(receipt));
+    }
 
     /**
      * @brief Replays observations with a caller-selected execution policy.

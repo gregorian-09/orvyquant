@@ -33,6 +33,107 @@ namespace orvyquant {
         return state_.submit(key, request, now_, replay_);
     }
 
+    Result<OrderRequest, OrderSubmissionError>
+    detail::ExecutionReplayState::prepare_batch_request(
+            const OrderRequest &request, const MarketTimestamp now) const {
+        using Outcome = Result<OrderRequest, OrderSubmissionError>;
+        const InstrumentTermsRevision *revision = nullptr;
+        if (terms_catalog_ != nullptr) {
+            const auto found = terms_catalog_->find(request.instrument_id(), now, now);
+            if (!found) {
+                return Outcome::failure(OrderSubmissionError::MissingInstrumentTerms);
+            }
+            revision = found.value();
+        }
+        if (validate_order_ == nullptr) {
+            return Outcome::success(request);
+        }
+        const auto validated = validate_order_(validation_policy_, request, revision, now);
+        if (!validated) {
+            const auto reason = [&] {
+                switch (validated.error()) {
+                case OrderValidationError::PriceOffTick:
+                    return OrderSubmissionError::PriceOffTick;
+                case OrderValidationError::QuantityOffIncrement:
+                    return OrderSubmissionError::QuantityOffIncrement;
+                case OrderValidationError::MissingInstrumentTerms:
+                    return OrderSubmissionError::MissingInstrumentTerms;
+                case OrderValidationError::InvalidEffectiveRequest:
+                    return OrderSubmissionError::InvalidEffectiveRequest;
+                case OrderValidationError::PolicyRejected:
+                    return OrderSubmissionError::OrderValidationRejected;
+                }
+                return OrderSubmissionError::OrderValidationRejected;
+            }();
+            return Outcome::failure(reason);
+        }
+        const auto &effective = validated.value();
+        if (effective.instrument_id() != request.instrument_id() ||
+            effective.side() != request.side() || effective.type() != request.type() ||
+            effective.stop_trigger_source() != request.stop_trigger_source() ||
+            effective.trailing_offset() != request.trailing_offset() ||
+            effective.validity() != request.validity() ||
+            effective.reduce_only() != request.reduce_only()) {
+            return Outcome::failure(OrderSubmissionError::InvalidEffectiveRequest);
+        }
+        return Outcome::success(effective);
+    }
+
+    std::optional<RiskSubmissionResult>
+    detail::ExecutionReplayState::retry_batch_submission(
+            const OrderSubmissionId key, const OrderRequest &request,
+            const IntentTimes &timing) const {
+        auto canonical_key = key;
+        if (const auto alias = batch_intent_aliases_.find(key);
+            alias != batch_intent_aliases_.end()) {
+            if (alias->second.timing != timing) {
+                return RiskSubmissionResult::failure(OrderSubmissionError::ConflictingRequest);
+            }
+            canonical_key = alias->second.canonical_key;
+        }
+        const auto prior = orders_.retry_decision(canonical_key, request);
+        if (!prior) {
+            return std::nullopt;
+        }
+        if (!*prior) {
+            return RiskSubmissionResult::failure(prior->error());
+        }
+        const auto stored_decision = risk_decisions_.find(canonical_key);
+        const auto decision = stored_decision != risk_decisions_.end()
+                                     ? stored_decision->second
+                                     : RiskSubmissionDecision{};
+        return RiskSubmissionResult::success(
+                RiskSubmissionReceipt{prior->value(), decision});
+    }
+
+    RiskSubmissionResult detail::ExecutionReplayState::submit_batch_intent(
+            const DirectOrderIntent &representative,
+            const std::span<const DirectOrderIntent> coalesced_sources,
+            const MarketTimestamp now, const ReplayContext &replay) {
+        std::map<OrderSubmissionId, BatchIntentAlias> staged_aliases;
+        for (const auto &source : coalesced_sources) {
+            staged_aliases.emplace(
+                    source.submission_id,
+                    BatchIntentAlias{.canonical_key = representative.submission_id,
+                                     .timing = source.timing});
+        }
+        batch_preflighting_ = false;
+        RiskSubmissionResult result = [&] {
+            try {
+                return submit(representative.submission_id, representative.request, now, replay);
+            } catch (...) {
+                batch_preflighting_ = true;
+                throw;
+            }
+        }();
+        batch_preflighting_ = true;
+        if (orders_.retry_decision(representative.submission_id,
+                                   representative.request)) {
+            batch_intent_aliases_.merge(staged_aliases);
+        }
+        return result;
+    }
+
     Result<void, OrderGroupError> ExecutionReplayContext::create_oco_group(
             const OcoGroupDefinition definition) const {
         return state_.create_oco_group(definition);
@@ -165,6 +266,10 @@ namespace orvyquant {
                 const OrderLifecycleFeeKind lifecycle_kind, const WorkingOrder *lifecycle_before,
                 const bool defer_lifecycle_fee) {
             using Outcome = RiskSubmissionResult;
+            if (const auto alias = batch_intent_aliases_.find(key);
+                alias != batch_intent_aliases_.end()) {
+                return *retry_batch_submission(key, original_request, alias->second.timing);
+            }
             if (const auto prior = orders_.retry_decision(key, original_request)) {
                 if (!*prior) {
                     return Outcome::failure(prior->error());
@@ -175,7 +280,7 @@ namespace orvyquant {
                                               : RiskSubmissionDecision{};
                 return Outcome::success(RiskSubmissionReceipt{prior->value(), decision});
             }
-            if (submitting_) {
+            if (submitting_ || batch_preflighting_) {
                 return Outcome::failure(OrderSubmissionError::InProgress);
             }
             const BooleanFlagReset guard{submitting_};
