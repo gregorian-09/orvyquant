@@ -14,6 +14,7 @@
 #include "orvyquant/domain/headers/instruments/instrument_lifecycle.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 #include "orvyquant/domain/headers/orders/order_validation.hpp"
+#include "orvyquant/domain/headers/orders/hard_risk.hpp"
 #include "orvyquant/domain/headers/orders/portfolio_allocator.hpp"
 #include "orvyquant/domain/headers/orders/target_order_template.hpp"
 #include "orvyquant/domain/headers/orders/target_rebalance_policy.hpp"
@@ -72,6 +73,21 @@ namespace orvyquant {
         requires PortfolioDecisionSnapshot<Snapshot>;
         { allocator.allocate(target_set, snapshot) }
           -> std::same_as<Result<PortfolioAllocationResult, PortfolioAllocationError>>;
+    };
+
+    /// Point-in-time immutable input surface supplied to hard-risk constraints.
+    template <typename Snapshot>
+    concept RiskDecisionSnapshot = requires(const Snapshot &snapshot) {
+        { snapshot.as_of() } -> std::same_as<MarketTimestamp>;
+    };
+
+    /// Non-mutating assessment contract used by the hard-risk gate.
+    template <typename Constraint, typename Snapshot>
+    concept HardRiskConstraint = requires(const Constraint &constraint,
+                                          const RiskCandidate &candidate,
+                                          const Snapshot &snapshot) {
+        requires RiskDecisionSnapshot<Snapshot>;
+        { constraint.assess(candidate, snapshot) } noexcept -> std::same_as<RiskAssessment>;
     };
 
     /// Observable state returned by a user-supplied trading calendar.
