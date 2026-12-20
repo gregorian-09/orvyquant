@@ -14,6 +14,7 @@
 #include "orvyquant/domain/headers/instruments/instrument_lifecycle.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 #include "orvyquant/domain/headers/orders/order_validation.hpp"
+#include "orvyquant/domain/headers/orders/portfolio_allocator.hpp"
 #include "orvyquant/domain/headers/orders/target_order_template.hpp"
 #include "orvyquant/domain/headers/orders/target_rebalance_policy.hpp"
 
@@ -49,6 +50,28 @@ namespace orvyquant {
     concept TargetRebalancePolicy = requires(
             Policy &policy, const TargetRebalanceEvent &event) {
         { policy.should_reconcile(event) } noexcept -> std::same_as<bool>;
+    };
+
+    /// Point-in-time allocation inputs expose the simulated decision time.
+    template <typename Snapshot>
+    concept PortfolioDecisionSnapshot = requires(const Snapshot &snapshot) {
+        { snapshot.as_of() } -> std::same_as<MarketTimestamp>;
+    };
+
+    /**
+     * @brief Allocates a versioned portfolio target using immutable caller-defined inputs.
+     *
+     * The policy selects valuation, FX conversion, exposure, leverage,
+     * normalization, and rounding. Missing inputs use typed allocation errors;
+     * OrvyQuant supplies no universal formula.
+     */
+    template <typename Allocator, typename Snapshot>
+    concept PortfolioTargetAllocator = requires(const Allocator &allocator,
+                                                const PortfolioTargetSet &target_set,
+                                                const Snapshot &snapshot) {
+        requires PortfolioDecisionSnapshot<Snapshot>;
+        { allocator.allocate(target_set, snapshot) }
+          -> std::same_as<Result<PortfolioAllocationResult, PortfolioAllocationError>>;
     };
 
     /// Observable state returned by a user-supplied trading calendar.
