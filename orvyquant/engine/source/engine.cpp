@@ -33,6 +33,14 @@ namespace orvyquant {
         return state_.submit(key, request, now_, replay_);
     }
 
+    RiskSubmissionResult ExecutionReplayContext::submit_reserved(
+            const OrderSubmissionId key, const OrderRequest &request,
+            const std::span<const Money> reserve_amounts) const {
+        return state_.submit(key, request, now_, replay_, std::nullopt,
+                             OrderLifecycleFeeKind::Accepted, nullptr, false,
+                             reserve_amounts);
+    }
+
     Result<OrderRequest, OrderSubmissionError>
     detail::ExecutionReplayState::prepare_batch_request(
             const OrderRequest &request, const MarketTimestamp now) const {
@@ -264,11 +272,15 @@ namespace orvyquant {
                 const OrderSubmissionId key, const OrderRequest &original_request, const MarketTimestamp now,
                 const ReplayContext &replay, const std::optional<OrderGroupId> group_id,
                 const OrderLifecycleFeeKind lifecycle_kind, const WorkingOrder *lifecycle_before,
-                const bool defer_lifecycle_fee) {
+                const bool defer_lifecycle_fee, const std::span<const Money> reserve_amounts) {
             using Outcome = RiskSubmissionResult;
             if (const auto alias = batch_intent_aliases_.find(key);
                 alias != batch_intent_aliases_.end()) {
-                return *retry_batch_submission(key, original_request, alias->second.timing);
+                auto retry = retry_batch_submission(key, original_request, alias->second.timing);
+                if (!retry) {
+                    return Outcome::failure(OrderSubmissionError::InProgress);
+                }
+                return std::move(retry).value();
             }
             if (const auto prior = orders_.retry_decision(key, original_request)) {
                 if (!*prior) {
@@ -577,6 +589,16 @@ namespace orvyquant {
                 if (receipt && receipt.value().is_new && receipt.value().order_id) {
                     eligibility_reserved = false;
                     admitted_id = receipt.value().order_id;
+                    std::optional<CapitalReservationBook::PreparedChange> staged_reservation;
+                    if (!reserve_amounts.empty()) {
+                        auto reservation = reservations_.prepare_replace(
+                                *receipt.value().order_id, reserve_amounts);
+                        if (!reservation) {
+                            rollback_admission();
+                            return Outcome::failure(reservation.error());
+                        }
+                        staged_reservation.emplace(std::move(reservation).value());
+                    }
                     if (pending_reserved) {
                         pending_entry->second.back().id = *receipt.value().order_id;
                     }
@@ -602,12 +624,18 @@ namespace orvyquant {
                                                           ? OrderClosureReason::Replacement
                                                           : OrderClosureReason::None,
                         };
-                        const auto finalize = [] noexcept {};
+                        const auto finalize = [&staged_reservation] noexcept {
+                            if (staged_reservation) {
+                                staged_reservation->commit();
+                            }
+                        };
                         if (const auto fees = commit_lifecycle_transition(transition, replay, finalize);
                             !fees) {
                             rollback_admission();
                             return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
                         }
+                    } else if (staged_reservation) {
+                        staged_reservation->commit();
                     }
                     if (expiry_reserved) {
                         ++active_expiring_orders_;
@@ -1267,6 +1295,18 @@ namespace orvyquant {
                     cancel_requests_.erase(decision);
                     return Outcome::failure(OrderCancelError::SchedulingRejected);
                 }
+                std::optional<CapitalReservationBook::PreparedReleaseBatch>
+                        reservation_release;
+                if (result == OrderCancelResult::Canceled &&
+                    !reservations_.for_order(order_id).empty()) {
+                    const std::array order_ids{order_id};
+                    auto staged_release = reservations_.prepare_release_many(order_ids);
+                    if (!staged_release) {
+                        cancel_requests_.erase(decision);
+                        return Outcome::failure(OrderCancelError::ReservationFailed);
+                    }
+                    reservation_release.emplace(std::move(staged_release).value());
+                }
                 const OrderLifecycleFeeEvent requested{
                         .id = {.kind = OrderLifecycleFeeKind::CancellationRequested, .source = request_id, .order_id = order_id},
                         .request = before->request(),
@@ -1293,6 +1333,9 @@ namespace orvyquant {
                     }
                     if (result == OrderCancelResult::Canceled && prepared) {
                         prepared->commit();
+                        if (reservation_release) {
+                            reservation_release->commit();
+                        }
                         retire_expiry_order(order_id);
                     }
                 };
@@ -1470,7 +1513,34 @@ namespace orvyquant {
                     return Outcome::failure(queued.error());
                 }
             }
+            std::vector<OrderId> reserved_terminal_orders;
+            const auto stage_terminal_reserve = [&](const WorkingOrder &terminal) {
+                if (is_terminal(terminal.status()) &&
+                    !reservations_.for_order(terminal.id()).empty()) {
+                    reserved_terminal_orders.push_back(terminal.id());
+                }
+            };
+            stage_terminal_reserve(staged.after());
+            for (const auto &update : staged.closure_reports()) {
+                if (const auto id = update.order_id()) {
+                    if (const auto *after = staged.after_order(*id)) {
+                        stage_terminal_reserve(*after);
+                    }
+                }
+            }
+            std::optional<CapitalReservationBook::PreparedReleaseBatch>
+                    staged_reservation_releases;
+            if (!reserved_terminal_orders.empty()) {
+                auto releases = reservations_.prepare_release_many(reserved_terminal_orders);
+                if (!releases) {
+                    return Outcome::failure(ExecutionReplayFailure::CapitalReservationFailed);
+                }
+                staged_reservation_releases.emplace(std::move(releases).value());
+            }
             auto visibility = stage_visibility(fill, staged.before(), staged.after());
+            if (staged_reservation_releases) {
+                staged_reservation_releases->commit();
+            }
             staged.commit();
             if (is_terminal(staged.after().status())) {
                 retire_expiry_order(staged.after().id());

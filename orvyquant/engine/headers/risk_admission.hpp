@@ -4,6 +4,7 @@
 #include "orvyquant/domain/headers/orders/hard_risk.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
+#include "orvyquant/domain/headers/accounting/capital_reservation_book.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -75,6 +76,22 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Visits committed capital reservations without materializing a snapshot.
+         * @tparam Visitor Non-throwing callback receiving one immutable reserve row.
+         * @param visitor Callback invoked in order-ID then currency-ID order.
+         * @return False when the replay state is unavailable.
+         */
+        template <typename Visitor>
+            requires std::is_nothrow_invocable_v<Visitor &, const CapitalReservation &>
+        [[nodiscard]] bool visit_reservations(Visitor &&visitor) const noexcept {
+            if (reservations_ == nullptr) {
+                return false;
+            }
+            reservations_->visit(visitor);
+            return true;
+        }
+
+        /**
          * @brief Visits committed currency balances in currency-ID order.
          * @tparam Visitor Non-throwing callback receiving currency and amount.
          * @param visitor Read-only callback invoked once per opened currency.
@@ -90,12 +107,14 @@ namespace orvyquant {
         friend class detail::ExecutionReplayState;
 
         ExecutionRiskSnapshot(const MarketTimestamp as_of, const PortfolioLedger *ledger,
-                              const OrderSubmissions *orders) noexcept
-            : as_of_{as_of}, ledger_{ledger}, orders_{orders} {}
+                              const OrderSubmissions *orders,
+                              const CapitalReservationBook *reservations) noexcept
+            : as_of_{as_of}, ledger_{ledger}, orders_{orders}, reservations_{reservations} {}
 
         MarketTimestamp as_of_;
         const PortfolioLedger *ledger_{};
         const OrderSubmissions *orders_{};
+        const CapitalReservationBook *reservations_{};
     };
 
     /**
@@ -107,7 +126,8 @@ namespace orvyquant {
      * diagnostics. Risk failures do not record a submission or consume an ID.
      */
     using RiskSubmissionError =
-            std::variant<OrderSubmissionError, HardRiskGateError, RiskGateDecision>;
+            std::variant<OrderSubmissionError, HardRiskGateError, RiskGateDecision,
+                         CapitalReservationError>;
 
     /** @brief Immutable diagnostics shared by the first receipt and exact retries. */
     class RiskSubmissionDiagnostics {
@@ -153,7 +173,7 @@ namespace orvyquant {
 
         RiskSubmissionDecision() noexcept = default;
 
-        explicit RiskSubmissionDecision(RiskGateDecision &&decision)
+        explicit RiskSubmissionDecision(RiskGateDecision decision)
             : disposition{decision.disposition}, maximum_quantity{decision.maximum_quantity},
               diagnostics{std::move(decision.diagnostics)} {}
     };

@@ -36,6 +36,7 @@ namespace orvyquant {
         SchedulingRejected,        ///< The cancellation report could not enter the replay queue.
         MutationInProgress,        ///< A reentrant order mutation was rejected.
         LifecycleFeePostingFailed, ///< Lifecycle fee accounting rejected cancellation.
+        ReservationFailed,         ///< Capital reservation release could not be staged.
     };
 
     /// Receipt for a cancellation request and an exact retry.

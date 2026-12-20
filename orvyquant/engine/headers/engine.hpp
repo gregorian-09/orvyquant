@@ -4,6 +4,7 @@
 #include "orvyquant/concepts/headers/concepts.hpp"
 #include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
 #include "orvyquant/domain/headers/accounting/fee_posting.hpp"
+#include "orvyquant/domain/headers/accounting/capital_reservation_book.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
 #include "orvyquant/domain/headers/execution/execution_policy_bundle.hpp"
 #include "orvyquant/domain/headers/market_data/depth_book.hpp"
@@ -592,6 +593,7 @@ namespace orvyquant {
                                     ///< evidence.
         InvalidTrailingCalculation, ///< A trailing threshold could not be represented
                                     ///< exactly.
+        CapitalReservationFailed,   ///< A reservation lifecycle transition could not be staged.
     };
 
     using ExecutionReplayError =
@@ -607,10 +609,10 @@ namespace orvyquant {
                          StopTriggerPolicyDiagnostic>;
     using OrderBracketError =
             std::variant<OrderBracketIssue, OrderGroupError, OrderSubmissionError,
-                         HardRiskGateError, RiskGateDecision>;
+                         HardRiskGateError, RiskGateDecision, CapitalReservationError>;
     using RiskAwareOrderReplaceError =
             std::variant<OrderReplaceFailure, OrderCancelError, OrderSubmissionError,
-                         HardRiskGateError, RiskGateDecision>;
+                         HardRiskGateError, RiskGateDecision, CapitalReservationError>;
 
     /// Invalid batch input before any order is admitted.
     enum class IntentBatchReplayFailure : std::uint8_t {
@@ -699,6 +701,21 @@ namespace orvyquant {
          */
         [[nodiscard]] RiskSubmissionResult
         submit(OrderSubmissionId key, const OrderRequest &request) const;
+
+        /**
+         * @brief Submits an order while atomically holding caller-supplied reserves.
+         * @param key Caller-assigned submission identity used for idempotent retries.
+         * @param request Order instructions to validate and admit.
+         * @param reserve_amounts Nonnegative per-currency reserves for the admitted order.
+         * @return The admission receipt or a typed order/reservation error.
+         * @note Empty input means no capital is reserved; estimating reserves and
+         *       enforcing affordability remain caller responsibilities at this stage.
+         *       On an exact retry, the original admission and reserve proposal win;
+         *       retry arguments do not replace committed state.
+         */
+        [[nodiscard]] RiskSubmissionResult submit_reserved(
+                OrderSubmissionId key, const OrderRequest &request,
+                std::span<const Money> reserve_amounts) const;
 
         /**
          * @brief Coalesces and arbitrates one callback's direct-order intents.
@@ -1061,7 +1078,8 @@ namespace orvyquant {
                             .diagnostics = {},
                     });
                 }
-                const ExecutionRiskSnapshot snapshot{as_of, ledger_, std::addressof(orders_)};
+                const ExecutionRiskSnapshot snapshot{as_of, ledger_, std::addressof(orders_),
+                                                     std::addressof(reservations_)};
                 return evaluate_hard_risk_(hard_risk_model_, candidate, snapshot);
             }
 
@@ -1141,7 +1159,8 @@ namespace orvyquant {
                    std::optional<OrderGroupId> group = std::nullopt,
                    OrderLifecycleFeeKind lifecycle_kind = OrderLifecycleFeeKind::Accepted,
                    const WorkingOrder *lifecycle_before = nullptr,
-                   bool defer_lifecycle_fee = false);
+                   bool defer_lifecycle_fee = false,
+                   std::span<const Money> reserve_amounts = {});
 
             [[nodiscard]] Result<OrderRequest, OrderSubmissionError>
             prepare_batch_request(const OrderRequest &request, MarketTimestamp now) const;
@@ -1990,6 +2009,16 @@ namespace orvyquant {
                 if (!submission) {
                     return Outcome::failure(ApplyFillError::UnknownOrder);
                 }
+                std::optional<CapitalReservationBook::PreparedReleaseBatch>
+                        reservation_release;
+                if (!reservations_.for_order(id).empty()) {
+                    const std::array terminal_order_ids{id};
+                    auto staged_release = reservations_.prepare_release_many(terminal_order_ids);
+                    if (!staged_release) {
+                        return Outcome::failure(ApplyFillError::AdmissionInProgress);
+                    }
+                    reservation_release.emplace(std::move(staged_release).value());
+                }
                 auto lifecycle_kind = OrderLifecycleFeeKind::CancellationEffective;
                 if (reason == OrderClosureReason::RunEnded) {
                     lifecycle_kind = OrderLifecycleFeeKind::RunEnded;
@@ -2015,6 +2044,9 @@ namespace orvyquant {
                         std::terminate();
                     }
                     closure.commit();
+                    if (reservation_release) {
+                        reservation_release->commit();
+                    }
                     if (closure.update()) {
                         retire_expiry_order(id);
                     }
@@ -2968,6 +3000,32 @@ namespace orvyquant {
                     return Outcome::failure(ApplyFillError::UnknownOrder);
                 }
 
+                std::vector<OrderId> reserved_terminal_orders;
+                const auto stage_terminal_reserve = [&](const WorkingOrder &terminal) {
+                    if (is_terminal(terminal.status()) &&
+                        !reservations_.for_order(terminal.id()).empty()) {
+                        reserved_terminal_orders.push_back(terminal.id());
+                    }
+                };
+                stage_terminal_reserve(staged.after());
+                for (const auto &update : staged.closure_reports()) {
+                    if (const auto id = update.order_id()) {
+                        if (const auto *after = staged.after_order(*id)) {
+                            stage_terminal_reserve(*after);
+                        }
+                    }
+                }
+                std::optional<CapitalReservationBook::PreparedReleaseBatch>
+                        staged_reservation_releases;
+                if (!reserved_terminal_orders.empty()) {
+                    auto releases = reservations_.prepare_release_many(reserved_terminal_orders);
+                    if (!releases) {
+                        return Outcome::failure(
+                                ExecutionReplayFailure::CapitalReservationFailed);
+                    }
+                    staged_reservation_releases.emplace(std::move(releases).value());
+                }
+
                 if constexpr (OrderLifecycleFeeModel<Model>) {
                     lifecycle_proposals.reserve(lifecycle_events.size());
                     lifecycle_batches.reserve(lifecycle_events.size());
@@ -3043,6 +3101,9 @@ namespace orvyquant {
                     for (auto &lifecycle_proposal : lifecycle_proposals) {
                         fee_model.commit(std::move(lifecycle_proposal));
                     }
+                    if (staged_reservation_releases) {
+                        staged_reservation_releases->commit();
+                    }
                     staged.commit();
                     if (is_terminal(staged.after().status())) {
                         retire_expiry_order(staged.after().id());
@@ -3080,6 +3141,7 @@ namespace orvyquant {
             };
 
             OrderSubmissions orders_;
+            CapitalReservationBook reservations_;
             DefaultOrderValidationPolicy default_order_validation_{};
             std::map<InstrumentId, std::deque<PendingOrder>> pending_;
             std::vector<ExpiringOrder> expiry_heap_;
@@ -3302,7 +3364,7 @@ namespace orvyquant {
             }
             if (decision.disposition == RiskGateDisposition::Reduced) {
                 const auto reduced = candidates.at(index).request.with_quantity(
-                        *decision.maximum_quantity);
+                        decision.maximum_quantity.value());
                 if (!reduced) {
                     return Outcome::failure(HardRiskGateError::InvalidAssessment);
                 }
@@ -3435,32 +3497,35 @@ namespace orvyquant {
         for (std::size_t index = 0; index < intents.size(); ++index) {
             const auto &intent = *std::ranges::next(
                     intents.begin(), static_cast<std::ptrdiff_t>(index));
-            if (retries.at(index)) {
+            auto retry = std::move(retries.at(index));
+            if (retry.has_value()) {
                 receipt.submissions.push_back(IntentBatchOrderResult{
                         .representative_index = index,
                         .provenance = CoalescedIntentCandidate{
                                 .representative_index = index,
                                 .additional_provenance_indices = {},
                         },
-                        .result = std::move(*retries.at(index)),
+                        .result = std::move(retry).value(),
                 });
                 continue;
             }
-            if (validation_rejected.at(index)) {
+            auto validation_error = std::move(validation_rejected.at(index));
+            if (validation_error.has_value()) {
                 receipt.submissions.push_back(IntentBatchOrderResult{
                         .representative_index = index,
                         .provenance = CoalescedIntentCandidate{
                                 .representative_index = index,
                                 .additional_provenance_indices = {},
                         },
-                        .result = RiskSubmissionResult::failure(*validation_rejected.at(index)),
+                        .result = RiskSubmissionResult::failure(std::move(validation_error).value()),
                 });
                 continue;
             }
-            if (selected_groups.at(index)) {
+            auto selected_group = std::move(selected_groups.at(index));
+            if (selected_group.has_value()) {
                 receipt.submissions.push_back(IntentBatchOrderResult{
                         .representative_index = index,
-                        .provenance = std::move(*selected_groups.at(index)),
+                        .provenance = std::move(selected_group).value(),
                         .result = state_.submit_batch_intent(
                                 intent, selected_sources.at(index), now_, replay_),
                 });

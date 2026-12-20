@@ -123,6 +123,44 @@ namespace {
                book.for_order(OrderId{7}).front() == initial.at(0);
     }
 
+    /** @brief Batch release commits all terminal orders together and rolls back as a unit. */
+    bool terminal_release_batches_are_atomic() {
+        CapitalReservationBook book;
+        const std::array first{money(usd, 100)};
+        const std::array second{money(eur, 200)};
+        auto first_reserve = book.prepare_replace(OrderId{1}, first);
+        if (!first_reserve) {
+            return false;
+        }
+        first_reserve.value().commit();
+        auto second_reserve = book.prepare_replace(OrderId{2}, second);
+        if (!second_reserve) {
+            return false;
+        }
+        second_reserve.value().commit();
+
+        const std::array duplicate_order_ids{OrderId{2}, OrderId{1}, OrderId{2}};
+        {
+            auto staged = book.prepare_release_many(duplicate_order_ids);
+            if (!staged || book.order_count() != 2 || !book.mutation_active()) {
+                return false;
+            }
+        }
+        if (book.mutation_active() || book.order_count() != 2) {
+            return false;
+        }
+
+        auto release = book.prepare_release_many(duplicate_order_ids);
+        if (!release || book.order_count() != 2) {
+            return false;
+        }
+        release.value().commit();
+        const std::array invalid_order_ids{OrderId{}, OrderId{1}};
+        const auto invalid = book.prepare_release_many(invalid_order_ids);
+        return book.order_count() == 0 && !book.mutation_active() && !invalid &&
+               invalid.error() == CapitalReservationError::InvalidOrder;
+    }
+
 } // namespace
 
 int main() {
@@ -133,6 +171,10 @@ int main() {
         }
         if (!invalid_or_abandoned_changes_leave_state_unchanged()) {
             std::fputs("Capital reservation rollback or validation failed\n", stderr);
+            return 1;
+        }
+        if (!terminal_release_batches_are_atomic()) {
+            std::fputs("Capital reservation batch release was not atomic\n", stderr);
             return 1;
         }
     } catch (...) {

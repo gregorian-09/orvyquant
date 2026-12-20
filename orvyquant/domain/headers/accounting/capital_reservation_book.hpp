@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <new>
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -104,6 +106,52 @@ namespace orvyquant {
             Entries::node_type insertion_;
         };
 
+        /**
+         * @brief Atomic no-allocation release of multiple terminal orders.
+         * @note Borrows its originating book and must be destroyed before that book.
+         */
+        class PreparedReleaseBatch {
+        public:
+            PreparedReleaseBatch(const PreparedReleaseBatch &) = delete;
+            PreparedReleaseBatch &operator=(const PreparedReleaseBatch &) = delete;
+            PreparedReleaseBatch &operator=(PreparedReleaseBatch &&) = delete;
+
+            PreparedReleaseBatch(PreparedReleaseBatch &&other) noexcept
+                : owner_{std::exchange(other.owner_, nullptr)},
+                  order_ids_{std::move(other.order_ids_)} {}
+
+            ~PreparedReleaseBatch() { rollback(); }
+
+            /// Releases all staged orders without allocation.
+            void commit() noexcept {
+                if (owner_ == nullptr) {
+                    return;
+                }
+                for (const auto order_id : order_ids_) {
+                    owner_->entries_.erase(order_id);
+                }
+                owner_->mutation_active_ = false;
+                owner_ = nullptr;
+            }
+
+        private:
+            friend class CapitalReservationBook;
+
+            PreparedReleaseBatch(CapitalReservationBook *owner,
+                                 std::vector<OrderId> order_ids) noexcept
+                : owner_{owner}, order_ids_{std::move(order_ids)} {}
+
+            void rollback() noexcept {
+                if (owner_ != nullptr) {
+                    owner_->mutation_active_ = false;
+                    owner_ = nullptr;
+                }
+            }
+
+            CapitalReservationBook *owner_{};
+            std::vector<OrderId> order_ids_;
+        };
+
         CapitalReservationBook() = default;
         CapitalReservationBook(const CapitalReservationBook &) = delete;
         CapitalReservationBook &operator=(const CapitalReservationBook &) = delete;
@@ -177,11 +225,63 @@ namespace orvyquant {
             }
         }
 
+        /**
+         * @brief Stages release of every listed order as one atomic transition.
+         * @param order_ids Terminal accepted orders whose reserves should be released.
+         * @return A prepared batch; abandoning it leaves all reservations intact.
+         */
+        [[nodiscard]] Result<PreparedReleaseBatch, CapitalReservationError>
+        prepare_release_many(const std::span<const OrderId> order_ids) {
+            using Outcome = Result<PreparedReleaseBatch, CapitalReservationError>;
+            if (mutation_active_) {
+                return Outcome::failure(CapitalReservationError::MutationInProgress);
+            }
+            mutation_active_ = true;
+            try {
+                std::vector<OrderId> staged;
+                staged.reserve(order_ids.size());
+                for (const auto order_id : order_ids) {
+                    if (order_id == OrderId{}) {
+                        mutation_active_ = false;
+                        return Outcome::failure(CapitalReservationError::InvalidOrder);
+                    }
+                    if (entries_.contains(order_id)) {
+                        staged.push_back(order_id);
+                    }
+                }
+                std::ranges::sort(staged);
+                staged.erase(std::ranges::unique(staged).begin(), staged.end());
+                return Outcome::success(PreparedReleaseBatch{this, std::move(staged)});
+            } catch (const std::bad_alloc &) {
+                mutation_active_ = false;
+                return Outcome::failure(CapitalReservationError::AllocationFailure);
+            } catch (const std::length_error &) {
+                mutation_active_ = false;
+                return Outcome::failure(CapitalReservationError::AllocationFailure);
+            }
+        }
+
         /// Returns one order's committed reserves, borrowed until its next committed change.
         [[nodiscard]] std::span<const Money> for_order(const OrderId order_id) const noexcept {
             const auto found = entries_.find(order_id);
             return found == entries_.end() ? std::span<const Money>{}
                                            : std::span<const Money>{found->second};
+        }
+
+        /**
+         * @brief Visits committed per-currency reserves in order and currency order.
+         * @tparam Visitor Non-throwing callback receiving an immutable reservation row.
+         * @param visitor Callback invoked once per committed currency reserve.
+         */
+        template <typename Visitor>
+            requires std::is_nothrow_invocable_v<Visitor &, const CapitalReservation &>
+        void visit(Visitor &visitor) const noexcept {
+            for (const auto &[order_id, amounts] : entries_) {
+                for (const auto amount : amounts) {
+                    std::invoke(visitor, CapitalReservation{.order_id = order_id,
+                                                            .amount = amount});
+                }
+            }
         }
 
         /**
