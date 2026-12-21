@@ -707,6 +707,7 @@ namespace orvyquant {
          * @param key Caller-assigned submission identity used for idempotent retries.
          * @param request Order instructions to validate and admit.
          * @param reserve_amounts Nonnegative per-currency reserves for the admitted order.
+         * @param remainder_policy Proportional open-quantity scaling or retention until terminal.
          * @return The admission receipt or a typed order/reservation error.
          * @note Empty input means no capital is reserved; estimating reserves and
          *       enforcing affordability remain caller responsibilities at this stage.
@@ -715,7 +716,9 @@ namespace orvyquant {
          */
         [[nodiscard]] RiskSubmissionResult submit_reserved(
                 OrderSubmissionId key, const OrderRequest &request,
-                std::span<const Money> reserve_amounts) const;
+                std::span<const Money> reserve_amounts,
+                CapitalReservationRemainderPolicy remainder_policy =
+                        CapitalReservationRemainderPolicy::ProportionalToOpenQuantity) const;
 
         /**
          * @brief Coalesces and arbitrates one callback's direct-order intents.
@@ -830,6 +833,7 @@ namespace orvyquant {
          * @param old_order_id Accepted order being replaced.
          * @param requested_total Desired total quantity across the order chain.
          * @param reserve_amounts Nonnegative reserve rows held for the replacement.
+         * @param remainder_policy How the replacement reserve responds to partial fills.
          * @return Cancellation and replacement receipts, or a typed failure.
          * @note Cancellation commits before replacement admission. If the replacement
          *       is rejected, its order ID and reserve roll back while the old order
@@ -838,7 +842,9 @@ namespace orvyquant {
         [[nodiscard]] Result<OrderReplaceReceipt, RiskAwareOrderReplaceError>
         replace_reserved(OrderCancelRequestId cancel_id, OrderSubmissionId submission_id,
                          OrderId old_order_id, const OrderRequest &requested_total,
-                         std::span<const Money> reserve_amounts) const;
+                         std::span<const Money> reserve_amounts,
+                         CapitalReservationRemainderPolicy remainder_policy =
+                                 CapitalReservationRemainderPolicy::ProportionalToOpenQuantity) const;
 
         /**
          * @brief Declares a generic OCO group with shared cumulative fill capacity.
@@ -871,12 +877,15 @@ namespace orvyquant {
          * @param key Idempotency key for this member.
          * @param request Member order request.
          * @param reserve_amounts Nonnegative per-currency reserves attached to admission.
+         * @param remainder_policy How the member reserve responds to partial fills.
          * @return The order receipt or typed submission, risk, or reservation failure.
          */
         [[nodiscard]] RiskSubmissionResult
         submit_oco_member_reserved(OrderGroupId group_id, OrderSubmissionId key,
                                    const OrderRequest &request,
-                                   std::span<const Money> reserve_amounts) const;
+                                   std::span<const Money> reserve_amounts,
+                                   CapitalReservationRemainderPolicy remainder_policy =
+                                           CapitalReservationRemainderPolicy::ProportionalToOpenQuantity) const;
 
         /**
          * @brief Attaches two contingent reduce-only exits to an accepted parent
@@ -1238,7 +1247,9 @@ namespace orvyquant {
                    OrderLifecycleFeeKind lifecycle_kind = OrderLifecycleFeeKind::Accepted,
                    const WorkingOrder *lifecycle_before = nullptr,
                    bool defer_lifecycle_fee = false,
-                   std::span<const Money> reserve_amounts = {});
+                   std::span<const Money> reserve_amounts = {},
+                   CapitalReservationRemainderPolicy remainder_policy =
+                           CapitalReservationRemainderPolicy::ProportionalToOpenQuantity);
 
             [[nodiscard]] Result<OrderRequest, OrderSubmissionError>
             prepare_batch_request(const OrderRequest &request, MarketTimestamp now) const;
@@ -1252,7 +1263,9 @@ namespace orvyquant {
                     const DirectOrderIntent &representative,
                     std::span<const DirectOrderIntent> coalesced_sources,
                     MarketTimestamp now, const ReplayContext &replay,
-                    std::span<const Money> reserve_amounts = {});
+                    std::span<const Money> reserve_amounts = {},
+                    CapitalReservationRemainderPolicy remainder_policy =
+                            CapitalReservationRemainderPolicy::ProportionalToOpenQuantity);
 
             [[nodiscard]] bool try_begin_intent_batch() noexcept {
                 if (submitting_ || batch_preflighting_) {
@@ -1270,7 +1283,9 @@ namespace orvyquant {
                               const OrderRequest &request, MarketTimestamp now,
                               const ReplayContext &replay,
                               bool defer_lifecycle_fee = false,
-                              std::span<const Money> reserve_amounts = {});
+                              std::span<const Money> reserve_amounts = {},
+                              CapitalReservationRemainderPolicy remainder_policy =
+                                      CapitalReservationRemainderPolicy::ProportionalToOpenQuantity);
             [[nodiscard]] Result<void, OrderBracketError>
             create_bracket(
                     const BracketDefinition &definition, MarketTimestamp now,
@@ -2091,7 +2106,7 @@ namespace orvyquant {
                 if (!submission) {
                     return Outcome::failure(ApplyFillError::UnknownOrder);
                 }
-                std::optional<CapitalReservationBook::PreparedReleaseBatch>
+                std::optional<CapitalReservationBook::PreparedReservationTransition>
                         reservation_release;
                 if (!reservations_.for_order(id).empty()) {
                     const std::array terminal_order_ids{id};
@@ -3097,10 +3112,15 @@ namespace orvyquant {
                         }
                     }
                 }
-                std::optional<CapitalReservationBook::PreparedReleaseBatch>
+                std::optional<CapitalReservationBook::PreparedReservationTransition>
                         staged_reservation_releases;
-                if (!reserved_terminal_orders.empty()) {
-                    auto releases = reservations_.prepare_release_many(reserved_terminal_orders);
+                if (!reserved_terminal_orders.empty() ||
+                    !reservations_.for_order(staged.after().id()).empty()) {
+                    auto releases = reservations_.prepare_fill_transition(
+                            staged.after().id(),
+                            staged.before().open_quantity().scaled_units(),
+                            staged.after().open_quantity().scaled_units(),
+                            reserved_terminal_orders);
                     if (!releases) {
                         return Outcome::failure(
                                 ExecutionReplayFailure::CapitalReservationFailed);
@@ -3349,12 +3369,15 @@ namespace orvyquant {
         struct IndexedReserveProposal {
             OrderSubmissionId submission_id{};
             std::span<const Money> amounts;
+            CapitalReservationRemainderPolicy remainder_policy{
+                    CapitalReservationRemainderPolicy::ProportionalToOpenQuantity};
         };
         std::vector<IndexedReserveProposal> indexed_reservations;
         indexed_reservations.reserve(reservations.size());
         for (const auto &proposal : reservations) {
             if (proposal.submission_id == OrderSubmissionId{} ||
-                !std::ranges::binary_search(identities, proposal.submission_id)) {
+                !std::ranges::binary_search(identities, proposal.submission_id) ||
+                !CapitalReservationBook::valid_remainder_policy(proposal.remainder_policy)) {
                 return Outcome::failure(IntentBatchReplayFailure::InvalidReservationProposal);
             }
             if (CapitalReservationBook::validate_amounts(proposal.amounts)) {
@@ -3363,6 +3386,7 @@ namespace orvyquant {
             indexed_reservations.push_back(IndexedReserveProposal{
                     .submission_id = proposal.submission_id,
                     .amounts = proposal.amounts,
+                    .remainder_policy = proposal.remainder_policy,
             });
         }
         std::ranges::sort(indexed_reservations, {}, &IndexedReserveProposal::submission_id);
@@ -3378,6 +3402,13 @@ namespace orvyquant {
             return proposal != indexed_reservations.end() && proposal->submission_id == id
                            ? proposal->amounts
                            : std::span<const Money>{};
+        };
+        const auto remainder_policy_for = [&indexed_reservations](const OrderSubmissionId id) {
+            const auto proposal = std::ranges::lower_bound(
+                    indexed_reservations, id, {}, &IndexedReserveProposal::submission_id);
+            return proposal != indexed_reservations.end() && proposal->submission_id == id
+                           ? proposal->remainder_policy
+                           : CapitalReservationRemainderPolicy::ProportionalToOpenQuantity;
         };
         const auto same_reserve = [](const std::span<const Money> left,
                                      const std::span<const Money> right) noexcept {
@@ -3491,8 +3522,11 @@ namespace orvyquant {
                 return Outcome::failure(HardRiskGateError::InvalidAssessment);
             }
             if (decision.disposition == RiskGateDisposition::Reduced) {
-                const auto reduced = candidates.at(index).request.with_quantity(
-                        decision.maximum_quantity.value());
+                const auto maximum_quantity = decision.maximum_quantity;
+                if (!maximum_quantity) {
+                    return Outcome::failure(HardRiskGateError::InvalidAssessment);
+                }
+                const auto reduced = candidates.at(index).request.with_quantity(*maximum_quantity);
                 if (!reduced) {
                     return Outcome::failure(HardRiskGateError::InvalidAssessment);
                 }
@@ -3562,7 +3596,9 @@ namespace orvyquant {
                 const auto source_intent = *std::ranges::next(
                         intents.begin(), static_cast<std::ptrdiff_t>(original_index));
                 const auto source_reserve = reserve_for(source_intent.submission_id);
-                if (!same_reserve(representative_reserve, source_reserve)) {
+                if (!same_reserve(representative_reserve, source_reserve) ||
+                    remainder_policy_for(representative_intent.submission_id) !=
+                            remainder_policy_for(source_intent.submission_id)) {
                     return Outcome::failure(
                             IntentBatchReplayFailure::InvalidReservationProposal);
                 }
@@ -3670,7 +3706,8 @@ namespace orvyquant {
                         .provenance = std::move(selected_group).value(),
                         .result = state_.submit_batch_intent(
                                 intent, selected_sources.at(index), now_, replay_,
-                                reserve_for(intent.submission_id)),
+                                reserve_for(intent.submission_id),
+                                remainder_policy_for(intent.submission_id)),
                 });
             }
         }

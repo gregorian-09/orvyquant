@@ -1,9 +1,11 @@
 #include "orvyquant/domain/headers/accounting/capital_reservation_book.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -23,6 +25,19 @@ namespace {
         return *result;
     }
 
+    bool reservation_is(const CapitalReservationBook &book, const OrderId order_id,
+                        const Money expected) {
+        const std::array amounts{expected};
+        return std::ranges::equal(book.for_order(order_id), amounts);
+    }
+    template <typename Prepared>
+    bool commit_prepared(Prepared prepared) {
+        if (!prepared) {
+            return false;
+        }
+        prepared.value().commit();
+        return true;
+    }
     /** @brief Commits, replaces, and releases per-order reservations deterministically. */
     bool committed_reservation_transitions_are_idempotent() {
         CapitalReservationBook book;
@@ -161,6 +176,53 @@ namespace {
                invalid.error() == CapitalReservationError::InvalidOrder;
     }
 
+    /** @brief Partial fills proportionally release reserves only when committed. */
+    bool partial_fill_updates_are_atomic_and_conservative() {
+        CapitalReservationBook book;
+        const std::array initial{money(usd, 600'000)};
+        if (!commit_prepared(book.prepare_replace(OrderId{11}, initial))) {
+            return false;
+        }
+        {
+            auto abandoned = book.prepare_fill_transition(OrderId{11}, 100, 70, {});
+            if (!abandoned || !reservation_is(book, OrderId{11}, initial.at(0))) {
+                return false;
+            }
+        }
+        if (book.mutation_active() || !reservation_is(book, OrderId{11}, initial.at(0))) {
+            return false;
+        }
+        auto first_fill = book.prepare_fill_transition(OrderId{11}, 100, 70, {});
+        if (!first_fill || !reservation_is(book, OrderId{11}, initial.at(0))) {
+            return false;
+        }
+        first_fill.value().commit();
+        if (!reservation_is(book, OrderId{11}, money(usd, 420'000))) {
+            return false;
+        }
+        if (!commit_prepared(book.prepare_fill_transition(OrderId{11}, 70, 20, {})) ||
+            !reservation_is(book, OrderId{11}, money(usd, 120'000))) {
+            return false;
+        }
+        // Rounding is upward: 5 scaled units * 3 / 4 is reserved as 4.
+        const std::array fractional{money(usd, 5)};
+        if (!commit_prepared(book.prepare_replace(OrderId{12}, fractional))) {
+            return false;
+        }
+        if (!commit_prepared(book.prepare_fill_transition(OrderId{12}, 4, 3, {})) ||
+            !reservation_is(book, OrderId{12}, money(usd, 4))) {
+            return false;
+        }
+        const auto max_units = std::numeric_limits<std::int64_t>::max();
+        const auto max_quantity = std::numeric_limits<std::uint64_t>::max();
+        const std::array reserve{money(usd, max_units)};
+        if (!commit_prepared(book.prepare_replace(OrderId{31}, reserve)) ||
+            !commit_prepared(book.prepare_fill_transition(
+                    OrderId{31}, max_quantity, max_quantity / 2U, {}))) {
+            return false;
+        }
+        return reservation_is(book, OrderId{31}, money(usd, (max_units / 2) + 1));
+    }
 } // namespace
 
 int main() {
@@ -175,6 +237,10 @@ int main() {
         }
         if (!terminal_release_batches_are_atomic()) {
             std::fputs("Capital reservation batch release was not atomic\n", stderr);
+            return 1;
+        }
+        if (!partial_fill_updates_are_atomic_and_conservative()) {
+            std::fputs("Capital reservation partial-fill transition failed\n", stderr);
             return 1;
         }
     } catch (...) {

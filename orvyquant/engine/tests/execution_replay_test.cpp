@@ -38,6 +38,10 @@ namespace {
     using namespace std::chrono_literals;
     using test_support::must_have_value;
 
+    constexpr OrderCancelRequestId cancel_request_id(
+            const OrderSubmitterId submitter = {}) noexcept {
+        return {.sequence = 1, .submitter = submitter};
+    }
     constexpr InstrumentId stock{42};
     constexpr InstrumentId other_stock{43};
     constexpr std::array stop_input_capabilities{
@@ -93,12 +97,13 @@ namespace {
     };
 
     struct ReservationSnapshotProbe {
-        std::span<std::size_t> counts{};
-        std::span<std::int64_t> units{};
+        std::span<std::size_t> counts;
+        std::span<std::int64_t> units;
         std::size_t *evaluations{};
 
-        [[nodiscard]] RiskAssessment assess(const RiskCandidate &,
+        [[nodiscard]] RiskAssessment assess(const RiskCandidate &candidate,
                                             const ExecutionRiskSnapshot &snapshot) const noexcept {
+            static_cast<void>(candidate);
             std::size_t count = 0;
             std::int64_t total = 0;
             static_cast<void>(snapshot.visit_reservations(
@@ -120,9 +125,10 @@ namespace {
     };
 
     struct RejectLimitValidation {
-        [[nodiscard]] Result<OrderRequest, OrderValidationError> validate(
-                const OrderRequest &request, const InstrumentTermsRevision *,
-                MarketTimestamp) const noexcept {
+        [[nodiscard]] static Result<OrderRequest, OrderValidationError> validate(
+                const OrderRequest &request,
+                const InstrumentTermsRevision *instrument_terms_revision [[maybe_unused]],
+                MarketTimestamp timestamp [[maybe_unused]]) noexcept {
             if (request.type() == OrderType::Limit) {
                 return Result<OrderRequest, OrderValidationError>::failure(
                         OrderValidationError::PolicyRejected);
@@ -600,6 +606,65 @@ namespace {
                reserve_units == std::array<std::int64_t, 4>{0, 0, 5'000, 0};
     }
 
+    /** @brief Partial fill reserves shrink before the next admission sees buying power. */
+    bool partial_fill_reservation_updates_are_visible_and_configurable() {
+        constexpr auto fill_time = open_time + 1ns;
+        constexpr std::array input{close(open_time, 101), quote(fill_time, 100, 101)};
+        constexpr auto ten = must_have_value(Quantity::from_scaled_units(10));
+        constexpr auto five = must_have_value(Quantity::from_scaled_units(5));
+        constexpr auto ten_share_buy = must_have_value(OrderRequest::market(stock, OrderSide::Buy, ten));
+        constexpr OrderSubmissionId observer_key{.sequence = 44, .submitter = OrderSubmitterId{1}};
+        const auto reserve = must_have_value(Money::from_scaled_units(CurrencyId{1}, 6'000, 2));
+        const std::array reserve_amounts{reserve};
+        const auto run = [&](const CapitalReservationRemainderPolicy remainder_policy,
+                             const std::int64_t expected_reserve) {
+            std::array<std::size_t, 2> reserve_counts{};
+            std::array<std::int64_t, 2> reserve_units{};
+            std::size_t evaluations = 0;
+            const HardRiskGate gate{ReservationSnapshotProbe{.counts = reserve_counts,
+                                                             .units = reserve_units,
+                                                             .evaluations = &evaluations}};
+            bool order_was_partial = false;
+            bool observer_was_accepted = false;
+            bool emitted_partial_fill = false;
+            const auto partial_policy = [&](const ReplayEvent &event, const WorkingOrder &order,
+                                            MarketTimestamp, OrderAcceptanceCutoff,
+                                            const ExecutionId execution) -> std::optional<Fill> {
+                if (!std::holds_alternative<QuoteEvent>(event.payload()) ||
+                    emitted_partial_fill) {
+                    return std::nullopt;
+                }
+                emitted_partial_fill = true;
+                return must_have_value(Fill::from_execution(
+                        execution, order.id(), stock, OrderSide::Buy, price(101), five,
+                        event.available_at()));
+            };
+            const auto replayed = replay_with_execution(
+                    input, partial_policy,
+                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                        if (std::holds_alternative<BarEvent>(event.payload())) {
+                            const auto accepted = context.submit_reserved(
+                                    close_signal, ten_share_buy, reserve_amounts, remainder_policy);
+                            observer_was_accepted = accepted && accepted.value().is_new &&
+                                                    accepted.value().order_id == OrderId{1};
+                        } else if (std::holds_alternative<Fill>(event.payload())) {
+                            const auto order = context.order(OrderId{1});
+                            order_was_partial = order &&
+                                                order->status() == OrderStatus::PartiallyFilled &&
+                                                order->open_quantity() == five;
+                            const auto observer = context.submit(observer_key, buy);
+                            observer_was_accepted = observer_was_accepted && observer &&
+                                                    observer.value().is_new;
+                        }
+                    },
+                    0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+            return replayed && order_was_partial && observer_was_accepted &&
+                   evaluations == 2U && reserve_counts == std::array<std::size_t, 2>{0U, 1U} &&
+                   reserve_units == std::array<std::int64_t, 2>{0, expected_reserve};
+        };
+        return run(CapitalReservationRemainderPolicy::ProportionalToOpenQuantity, 3'000) &&
+               run(CapitalReservationRemainderPolicy::RetainUntilTerminal, 6'000);
+    }
     /** @brief Cancellation releases its reservation atomically before the next submission. */
     bool cancellation_effectiveness_releases_reservation() {
         constexpr auto quote_time = open_time + 1ns;
@@ -636,7 +701,7 @@ namespace {
                         visible_before_cancel = second && reserve_counts.at(1) == 1 &&
                                                 reserve_units.at(1) == 2'500;
                         const auto cancellation = reserved_order
-                                                          ? context.cancel(OrderCancelRequestId{1}, *reserved_order)
+                                                          ? context.cancel(cancel_request_id(), *reserved_order)
                                                           : Result<OrderCancelReceipt, OrderCancelError>::failure(
                                                                     OrderCancelError::UnknownOrder);
                         cancel_requested = cancellation && cancellation.value().is_new;
@@ -692,7 +757,7 @@ namespace {
                         return;
                     }
                     const auto failed = context.replace_reserved(
-                            OrderCancelRequestId{1, OrderSubmitterId{1}}, replacement_signal,
+                            cancel_request_id(OrderSubmitterId{1}), replacement_signal,
                             *old_id, buy, invalid_amounts);
                     const auto old_after_failure = context.order(*old_id);
                     const auto *reserve_error = failed
@@ -703,13 +768,13 @@ namespace {
                                               old_after_failure &&
                                               old_after_failure->status() == OrderStatus::Canceled;
                     const auto cancel_retry = context.cancel(
-                            OrderCancelRequestId{1, OrderSubmitterId{1}}, *old_id);
+                            cancel_request_id(OrderSubmitterId{1}), *old_id);
                     replacement_rolled_back = replacement_rolled_back && cancel_retry &&
                                               !cancel_retry.value().is_new &&
                                               cancel_retry.value().result == OrderCancelResult::Canceled;
 
                     const auto replaced = context.replace_reserved(
-                            OrderCancelRequestId{1, OrderSubmitterId{1}}, replacement_signal,
+                            cancel_request_id(OrderSubmitterId{1}), replacement_signal,
                             *old_id, buy, new_amounts);
                     replacement_retried = replaced && replaced.value().replacement &&
                                           replaced.value().replacement->is_new &&
@@ -2203,6 +2268,7 @@ int main() try {
     check("strict quote-quality diagnostic", strict_quote_quality_returns_diagnostic_without_waiting_orders());
     check("hard-risk admission", hard_risk_rejection_is_synchronous_and_does_not_reserve_an_id());
     check("capital reservation lifecycle", reserved_submission_tracks_fill_lifecycle());
+    check("partial-fill reserve update", partial_fill_reservation_updates_are_visible_and_configurable());
     check("capital reservation cancellation", cancellation_effectiveness_releases_reservation());
     check("reserved replacement rollback", replacement_reservation_failure_rolls_back());
     check("reservation release on expiry", expiry_releases_order_reservation());

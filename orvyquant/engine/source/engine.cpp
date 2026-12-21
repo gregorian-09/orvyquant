@@ -35,10 +35,11 @@ namespace orvyquant {
 
     RiskSubmissionResult ExecutionReplayContext::submit_reserved(
             const OrderSubmissionId key, const OrderRequest &request,
-            const std::span<const Money> reserve_amounts) const {
+            const std::span<const Money> reserve_amounts,
+            const CapitalReservationRemainderPolicy remainder_policy) const {
         return state_.submit(key, request, now_, replay_, std::nullopt,
                              OrderLifecycleFeeKind::Accepted, nullptr, false,
-                             reserve_amounts);
+                             reserve_amounts, remainder_policy);
     }
 
     Result<OrderRequest, OrderSubmissionError>
@@ -118,7 +119,8 @@ namespace orvyquant {
             const DirectOrderIntent &representative,
             const std::span<const DirectOrderIntent> coalesced_sources,
             const MarketTimestamp now, const ReplayContext &replay,
-            const std::span<const Money> reserve_amounts) {
+            const std::span<const Money> reserve_amounts,
+            const CapitalReservationRemainderPolicy remainder_policy) {
         std::map<OrderSubmissionId, BatchIntentAlias> staged_aliases;
         for (const auto &source : coalesced_sources) {
             staged_aliases.emplace(
@@ -131,7 +133,7 @@ namespace orvyquant {
             try {
                 return submit(representative.submission_id, representative.request, now, replay,
                               std::nullopt, OrderLifecycleFeeKind::Accepted, nullptr, false,
-                              reserve_amounts);
+                              reserve_amounts, remainder_policy);
             } catch (...) {
                 batch_preflighting_ = true;
                 throw;
@@ -157,9 +159,10 @@ namespace orvyquant {
 
     RiskSubmissionResult ExecutionReplayContext::submit_oco_member_reserved(
             const OrderGroupId group_id, const OrderSubmissionId key, const OrderRequest &request,
-            const std::span<const Money> reserve_amounts) const {
+            const std::span<const Money> reserve_amounts,
+            const CapitalReservationRemainderPolicy remainder_policy) const {
         return state_.submit_oco_member(group_id, key, request, now_, replay_, false,
-                                        reserve_amounts);
+                                        reserve_amounts, remainder_policy);
     }
 
     Result<void, OrderBracketError> ExecutionReplayContext::create_bracket(
@@ -176,6 +179,9 @@ namespace orvyquant {
         for (const auto &proposal : reservations) {
             if (const auto error = CapitalReservationBook::validate_amounts(proposal.amounts)) {
                 return Outcome::failure(*error);
+            }
+            if (!CapitalReservationBook::valid_remainder_policy(proposal.remainder_policy)) {
+                return Outcome::failure(CapitalReservationError::InvalidRemainderPolicy);
             }
             if (proposal.submission_id == definition.first_exit_key && !first_seen) {
                 first_seen = true;
@@ -203,8 +209,12 @@ namespace orvyquant {
     ExecutionReplayContext::replace_reserved(
             const OrderCancelRequestId cancel_id, const OrderSubmissionId submission_id,
             const OrderId old_order_id, const OrderRequest &requested_total,
-            const std::span<const Money> reserve_amounts) const {
+            const std::span<const Money> reserve_amounts,
+            const CapitalReservationRemainderPolicy remainder_policy) const {
         using Outcome = Result<OrderReplaceReceipt, RiskAwareOrderReplaceError>;
+        if (!CapitalReservationBook::valid_remainder_policy(remainder_policy)) {
+            return Outcome::failure(CapitalReservationError::InvalidRemainderPolicy);
+        }
         const auto previous = state_.registered_order(old_order_id);
         if (!previous) {
             return Outcome::failure(OrderCancelError::UnknownOrder);
@@ -241,7 +251,7 @@ namespace orvyquant {
             const auto submitted = state_.submit(submission_id, *adjusted, now_, replay_, std::nullopt,
                                                  OrderLifecycleFeeKind::Replaced,
                                                  lifecycle_before ? std::addressof(*lifecycle_before) : nullptr,
-                                                 false, reserve_amounts);
+                                                 false, reserve_amounts, remainder_policy);
             if (!submitted) {
                 return Outcome::failure(std::visit(
                         [](const auto &error) -> RiskAwareOrderReplaceError { return error; },
@@ -312,7 +322,8 @@ namespace orvyquant {
                 const OrderSubmissionId key, const OrderRequest &original_request, const MarketTimestamp now,
                 const ReplayContext &replay, const std::optional<OrderGroupId> group_id,
                 const OrderLifecycleFeeKind lifecycle_kind, const WorkingOrder *lifecycle_before,
-                const bool defer_lifecycle_fee, const std::span<const Money> reserve_amounts) {
+                const bool defer_lifecycle_fee, const std::span<const Money> reserve_amounts,
+                const CapitalReservationRemainderPolicy remainder_policy) {
             using Outcome = RiskSubmissionResult;
             if (const auto alias = batch_intent_aliases_.find(key);
                 alias != batch_intent_aliases_.end()) {
@@ -632,7 +643,7 @@ namespace orvyquant {
                     std::optional<CapitalReservationBook::PreparedChange> staged_reservation;
                     if (!reserve_amounts.empty()) {
                         auto reservation = reservations_.prepare_replace(
-                                *receipt.value().order_id, reserve_amounts);
+                                *receipt.value().order_id, reserve_amounts, remainder_policy);
                         if (!reservation) {
                             rollback_admission();
                             return Outcome::failure(reservation.error());
@@ -758,7 +769,8 @@ namespace orvyquant {
         RiskSubmissionResult ExecutionReplayState::submit_oco_member(
                 const OrderGroupId group_id, const OrderSubmissionId key, const OrderRequest &request,
                 const MarketTimestamp now, const ReplayContext &replay,
-                const bool defer_lifecycle_fee, const std::span<const Money> reserve_amounts) {
+                const bool defer_lifecycle_fee, const std::span<const Money> reserve_amounts,
+                const CapitalReservationRemainderPolicy remainder_policy) {
             using Outcome = RiskSubmissionResult;
             if (const auto accepted = orders_.accepted_order(key)) {
                 const auto membership = order_groups_.find(*accepted);
@@ -767,7 +779,7 @@ namespace orvyquant {
                 }
                 return submit(key, request, now, replay, group_id,
                               OrderLifecycleFeeKind::Accepted, nullptr, defer_lifecycle_fee,
-                              reserve_amounts);
+                              reserve_amounts, remainder_policy);
             }
             if (const auto prior = orders_.retry_decision(key, request)) {
                 if (!*prior) {
@@ -880,7 +892,7 @@ namespace orvyquant {
             try {
                 auto receipt = submit(key, request, now, replay, group_id,
                                       OrderLifecycleFeeKind::Accepted, nullptr, defer_lifecycle_fee,
-                                      reserve_amounts);
+                                      reserve_amounts, remainder_policy);
                 if (!receipt.has_value()) {
                     order_groups_.erase(membership);
                     return receipt;
@@ -967,6 +979,14 @@ namespace orvyquant {
                 return proposal == reservations.end() ? std::span<const Money>{}
                                                       : proposal->amounts;
             };
+            const auto remainder_policy_for = [&reservations](
+                                                      const OrderSubmissionId key) noexcept {
+                const auto proposal = std::ranges::find(
+                        reservations, key, &OrderCapitalReservationProposal::submission_id);
+                return proposal == reservations.end()
+                               ? CapitalReservationRemainderPolicy::ProportionalToOpenQuantity
+                               : proposal->remainder_policy;
+            };
 
             // Allocate the final relationship nodes before accepting either child.
             std::map<OrderId, OrderGroupId> staged_parent_link;
@@ -1029,7 +1049,8 @@ namespace orvyquant {
             };
             const auto first = submit_oco_member(
                     definition.id, definition.first_exit_key, definition.first_exit, now, replay, true,
-                    reserve_for(definition.first_exit_key));
+                    reserve_for(definition.first_exit_key),
+                    remainder_policy_for(definition.first_exit_key));
             if (!first) {
                 static_cast<void>(rollback_child(definition.first_exit_key, std::nullopt));
                 oco_groups_.erase(definition.id);
@@ -1038,7 +1059,8 @@ namespace orvyquant {
             const auto first_id = first.value().order_id;
             const auto second = submit_oco_member(
                     definition.id, definition.second_exit_key, definition.second_exit, now, replay, true,
-                    reserve_for(definition.second_exit_key));
+                    reserve_for(definition.second_exit_key),
+                    remainder_policy_for(definition.second_exit_key));
             if (!second) {
                 static_cast<void>(rollback_child(definition.second_exit_key, std::nullopt));
                 static_cast<void>(rollback_child(definition.first_exit_key, first_id));
@@ -1351,7 +1373,7 @@ namespace orvyquant {
                     cancel_requests_.erase(decision);
                     return Outcome::failure(OrderCancelError::SchedulingRejected);
                 }
-                std::optional<CapitalReservationBook::PreparedReleaseBatch>
+                std::optional<CapitalReservationBook::PreparedReservationTransition>
                         reservation_release;
                 if (result == OrderCancelResult::Canceled &&
                     !reservations_.for_order(order_id).empty()) {
@@ -1584,10 +1606,15 @@ namespace orvyquant {
                     }
                 }
             }
-            std::optional<CapitalReservationBook::PreparedReleaseBatch>
+            std::optional<CapitalReservationBook::PreparedReservationTransition>
                     staged_reservation_releases;
-            if (!reserved_terminal_orders.empty()) {
-                auto releases = reservations_.prepare_release_many(reserved_terminal_orders);
+            if (!reserved_terminal_orders.empty() ||
+                !reservations_.for_order(staged.after().id()).empty()) {
+                auto releases = reservations_.prepare_fill_transition(
+                        staged.after().id(),
+                        staged.before().open_quantity().scaled_units(),
+                        staged.after().open_quantity().scaled_units(),
+                        reserved_terminal_orders);
                 if (!releases) {
                     return Outcome::failure(ExecutionReplayFailure::CapitalReservationFailed);
                 }

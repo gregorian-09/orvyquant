@@ -22,6 +22,12 @@
 
 namespace orvyquant {
 
+    /// How a working order's reserve changes as its open quantity decreases.
+    enum class CapitalReservationRemainderPolicy : std::uint8_t {
+        ProportionalToOpenQuantity, ///< Scale each amount by remaining / prior open quantity.
+        RetainUntilTerminal,        ///< Keep the original reserve until completion or closure.
+    };
+
     /// A mark the capital policy may use, with its information-availability time.
     struct CapitalMark {
         InstrumentId instrument_id{}; ///< Instrument whose normalized price is marked.
@@ -154,6 +160,8 @@ namespace orvyquant {
     struct OrderCapitalReservationProposal {
         OrderSubmissionId submission_id; ///< Submission identity receiving this proposal.
         std::span<const Money> amounts;   ///< Nonnegative per-currency amounts held on admission.
+        CapitalReservationRemainderPolicy remainder_policy{
+                CapitalReservationRemainderPolicy::ProportionalToOpenQuantity};
     };
 
     /// Buying-power view and reserve proposal for one candidate; this is not a commitment.

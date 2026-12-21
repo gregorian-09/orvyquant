@@ -183,7 +183,7 @@ namespace orvyquant {
             EvaluationState state;
             std::vector<RiskDiagnostic> diagnostics;
             try {
-                std::apply([this, &candidate, &snapshot, &state, &diagnostics](const auto &...constraints) {
+                std::apply([&candidate, &snapshot, &state, &diagnostics](const auto &...constraints) {
                     (assess_one(constraints, candidate, snapshot, state, diagnostics), ...);
                 },
                            constraints_);

@@ -122,6 +122,26 @@ namespace {
         }
     };
 
+    struct ReservationAuditGate {
+        std::array<std::int64_t, 2> *reserved_units{};
+        std::size_t *calls{};
+        [[nodiscard]] RiskAssessment assess(const RiskCandidate &,
+                                            const ExecutionRiskSnapshot &snapshot) const noexcept {
+            std::int64_t total = 0;
+            static_cast<void>(snapshot.visit_reservations(
+                    [&total](const CapitalReservation &reservation) noexcept {
+                        total += reservation.amount.scaled_units();
+                    }));
+            if (*calls >= reserved_units->size()) {
+                return RiskAssessment::reject(
+                        RiskDiagnostic{.constraint_id = RiskConstraintId{1},
+                                       .reason_code = RiskReasonCode{1}});
+            }
+            reserved_units->at(*calls) = total;
+            ++*calls;
+            return RiskAssessment::allow();
+        }
+    };
     [[nodiscard]] std::optional<Fill>
     fill_at_market(const ReplayEvent &event, const WorkingOrder &order,
                    [[maybe_unused]] const MarketTimestamp accepted_at,
@@ -178,6 +198,54 @@ namespace {
                actual->decimal_places() == expected.decimal_places();
     }
 
+    /** @brief Accounted partial fills update reserves before the next risk admission. */
+    bool accounted_partial_fill_updates_the_risk_snapshot() {
+        constexpr auto one_share = must_have_value(Quantity::from_scaled_units(1));
+        constexpr auto observer_key = OrderSubmissionId{.sequence = 2, .submitter = OrderSubmitterId{1}};
+        constexpr auto observer_request = must_have_value(
+                OrderRequest::market(stock, OrderSide::Buy, one_share));
+        const auto reserve = must_have_value(Money::from_scaled_units(usd, 6'000, 2));
+        const std::array reserves{reserve};
+        constexpr auto no_fee = must_have_value(Money::from_scaled_units(usd, 0, 2));
+        const auto cash_model = [](const Fill &fill, const WorkingOrder &, const WorkingOrder &) {
+            return trade_cash_per_share(fill);
+        };
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        std::array<std::int64_t, 2> observed_reserves{};
+        std::size_t gate_calls = 0;
+        const HardRiskGate gate{ReservationAuditGate{.reserved_units = &observed_reserves,
+                                                     .calls = &gate_calls}};
+        ObservedFeeModel fees{no_fee};
+        bool accepted = false, partial_state_visible = false;
+        const auto replayed = replay_with_accounting(
+                feed, fill_one_share_at_market, cash_model, fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (event.available_at() == accepted_at) {
+                        accepted = context.submit_reserved(
+                                                  submission, request, reserves,
+                                                  CapitalReservationRemainderPolicy::ProportionalToOpenQuantity)
+                                           .has_value();
+                        return;
+                    }
+                    if (std::holds_alternative<Fill>(event.payload())) {
+                        const auto order = context.order(OrderId{1});
+                        const auto cash = context.cash(usd);
+                        const auto position = context.position(stock);
+                        partial_state_visible = order &&
+                                                order->status() == OrderStatus::PartiallyFilled &&
+                                                order->open_quantity().scaled_units() == 1U &&
+                                                cash && cash->scaled_units() == 99'000 &&
+                                                position && position->quantity().scaled_units() == 1U;
+                        static_cast<void>(context.submit(observer_key, observer_request));
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed && accepted && partial_state_visible && gate_calls == 2U &&
+               observed_reserves == std::array<std::int64_t, 2>{0, 3'000};
+    }
     [[nodiscard]] bool is_ledger_error(const TradePostingError &error,
                                        const LedgerError expected) {
         const auto *ledger_error = std::get_if<LedgerError>(&error);
@@ -756,6 +824,7 @@ int main() try {
     if (!check("strategy visibility", strategy_visibility_advances_one_fill_report_at_a_time()) ||
         !check("market fill accounting", successful_replay_commits_accounting_before_strategy_observes_it(
                                                  feed, fill_at_market)) ||
+        !check("accounted partial reserve update", accounted_partial_fill_updates_the_risk_snapshot()) ||
         !check("trade print accounting", successful_replay_commits_accounting_before_strategy_observes_it(
                                                  print_feed, print_policy)) ||
         !check("fee rollback", rejected_fee_rolls_back_trade_and_does_not_publish_a_fill()) ||
