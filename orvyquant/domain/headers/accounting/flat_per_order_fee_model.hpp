@@ -106,6 +106,31 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Estimates the remaining unposted charge for one working order.
+         * @param event Order state and capital decision time.
+         * @return A borrowed one-element view for a possible positive fee, or empty.
+         * @note The view borrows this model's configured amount and is valid
+         *       only while the model remains alive and unmoved.
+         */
+        [[nodiscard]] std::span<const Money> estimate_reserve(
+                const FeeReserveEstimateEvent &event) const & noexcept {
+            if (amount_.scaled_units() <= 0 || is_terminal(event.order.status())) {
+                return {};
+            }
+            bool fee_remains_possible = false;
+            switch (timing_) {
+            case FlatPerOrderFeeTiming::FirstFill:
+                fee_remains_possible = event.order.filled_quantity().scaled_units() == 0;
+                break;
+            case FlatPerOrderFeeTiming::OrderFilled:
+                fee_remains_possible = true;
+                break;
+            }
+            return fee_remains_possible ? std::span<const Money>{&amount_, 1}
+                                        : std::span<const Money>{};
+        }
+
+        /**
          * @brief Leaves order lifecycle transitions uncharged by this fill-only model.
          * @param event Accepted, rejected, or terminal order transition.
          * @return An empty proposal; the configured flat amount is posted on fills only.

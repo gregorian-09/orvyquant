@@ -16,6 +16,8 @@ namespace {
     using orvyquant::FeeCategoryId;
     using orvyquant::FeeModel;
     using orvyquant::FeeModelEvent;
+    using orvyquant::FeeReserveEstimateEvent;
+    using orvyquant::FeeReserveEstimateModel;
     using orvyquant::Fill;
     using orvyquant::FlatPerOrderFeeModel;
     using orvyquant::FlatPerOrderFeeTiming;
@@ -85,11 +87,28 @@ namespace {
         void commit([[maybe_unused]] Proposal proposal) noexcept {}
     };
 
+    struct WrongFeeEstimateModel {
+        using Proposal = FlatPerOrderFeeModel::Proposal;
+
+        [[nodiscard]] static Proposal prepare(const FeeModelEvent & /*unused*/) {
+            return {};
+        }
+        static void commit([[maybe_unused]] Proposal &&proposal) noexcept {}
+        [[nodiscard]] static std::span<const int> estimate_reserve(
+                const FeeReserveEstimateEvent & /*unused*/) noexcept {
+            return {};
+        }
+    };
+
     static_assert(FeeModel<FlatPerOrderFeeModel>);
+    static_assert(FeeReserveEstimateModel<FlatPerOrderFeeModel>);
+    static_assert(!FeeReserveEstimateModel<int>);
     static_assert(OrderLifecycleFeeModel<FlatPerOrderFeeModel>);
     static_assert(!FeeModel<MutablePreparationModel>);
     static_assert(!FeeModel<ThrowingCommitModel>);
     static_assert(!FeeModel<WrongPostingModel>);
+    static_assert(FeeModel<WrongFeeEstimateModel>);
+    static_assert(!FeeReserveEstimateModel<WrongFeeEstimateModel>);
 
     [[nodiscard]] bool apply_fill(WorkingOrder &order, const Fill &fill) noexcept {
         return order.apply_fill(fill).has_value();
@@ -101,9 +120,78 @@ namespace {
                 execution_id, order_id, stock, OrderSide::Buy, price, five_shares, time));
     }
 
+    /** @brief Covers fee reserves before fills, across partial fills, and after terminal states. */
+    [[nodiscard]] bool fee_reserve_estimates_follow_order_state() {
+        constexpr auto request =
+                must_value(OrderRequest::market(stock, OrderSide::Buy, ten_shares));
+        const auto initial = WorkingOrder::from_accepted(order_id, request);
+        auto partial = initial;
+        if (!apply_fill(partial, make_fill(ExecutionId{1}, first_time))) {
+            return false;
+        }
+        auto complete = partial;
+        if (!apply_fill(complete, make_fill(ExecutionId{2}, second_time))) {
+            return false;
+        }
+        auto canceled = initial;
+        if (!canceled.cancel()) {
+            return false;
+        }
+        auto pending_cancel = initial;
+        if (!pending_cancel.request_cancel()) {
+            return false;
+        }
+
+        const FlatPerOrderFeeModel first_fill_fee{fee_amount, commission};
+        const auto first_fill_initial = first_fill_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = initial, .as_of = first_time});
+        const auto first_fill_partial = first_fill_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = partial, .as_of = second_time});
+        const auto first_fill_canceled = first_fill_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = canceled, .as_of = second_time});
+        const auto first_fill_pending_cancel = first_fill_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = pending_cancel, .as_of = second_time});
+        if (first_fill_initial.size() != 1 || first_fill_initial.front() != fee_amount ||
+            !first_fill_partial.empty() || !first_fill_canceled.empty() ||
+            first_fill_pending_cancel.size() != 1 ||
+            first_fill_pending_cancel.front() != fee_amount) {
+            return false;
+        }
+
+        const FlatPerOrderFeeModel completion_fee{
+                fee_amount, commission, FlatPerOrderFeeTiming::OrderFilled};
+        const auto completion_initial = completion_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = initial, .as_of = first_time});
+        const auto completion_partial = completion_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = partial, .as_of = second_time});
+        const auto completion_filled = completion_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = complete, .as_of = second_time});
+        const auto completion_canceled = completion_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = canceled, .as_of = second_time});
+        const auto completion_pending_cancel = completion_fee.estimate_reserve(
+                FeeReserveEstimateEvent{.order = pending_cancel, .as_of = second_time});
+        if (completion_initial.size() != 1 || completion_initial.front() != fee_amount ||
+            completion_partial.size() != 1 || completion_partial.front() != fee_amount ||
+            !completion_filled.empty() || !completion_canceled.empty() ||
+            completion_pending_cancel.size() != 1 ||
+            completion_pending_cancel.front() != fee_amount) {
+            return false;
+        }
+
+        const auto rebate_amount = must_value(Money::from_scaled_units(usd, -100, 2));
+        const FlatPerOrderFeeModel rebate{rebate_amount, commission};
+        const auto rebate_estimate = rebate.estimate_reserve(
+                FeeReserveEstimateEvent{.order = initial, .as_of = first_time});
+        return rebate_estimate.empty();
+    }
+
 } // namespace
 
 int main() noexcept try {
+    if (!fee_reserve_estimates_follow_order_state()) {
+        return 10;
+    }
+
     constexpr auto request =
             must_value(OrderRequest::market(stock, OrderSide::Buy, ten_shares));
     const auto first_fill = make_fill(ExecutionId{1}, first_time);

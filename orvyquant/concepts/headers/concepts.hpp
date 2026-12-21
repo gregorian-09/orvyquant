@@ -276,6 +276,25 @@ namespace orvyquant {
             };
 
     /**
+     * @brief Optional read-only estimate of remaining fee liabilities per currency.
+     *
+     * The returned input range contains nonnegative `Money` charges only;
+     * expected rebates do not increase buying power before posting. An empty
+     * range means no additional fee liability is estimated for this order.
+     * The estimate must account for the model's committed state and must not
+     * mutate it. Any borrowed range must remain valid until the caller has
+     * consumed it.
+     * @tparam Model Fee model implementing `estimate_reserve()`.
+     */
+    template <typename Model>
+    concept FeeReserveEstimateModel =
+            FeeModel<Model> && requires(const Model &model, const FeeReserveEstimateEvent &event) {
+                { model.estimate_reserve(event) } -> std::ranges::input_range;
+                requires std::same_as<
+                        std::ranges::range_value_t<decltype(model.estimate_reserve(event))>, Money>;
+            };
+
+    /**
      * @brief Optional fee-model extension for order lifecycle transitions.
      *
      * Lifecycle-aware models use the same proposal and no-throw commit

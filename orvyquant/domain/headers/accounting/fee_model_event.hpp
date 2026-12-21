@@ -2,6 +2,7 @@
 #define ORVYQUANT_DOMAIN_FEE_MODEL_EVENT_HPP
 
 #include "orvyquant/domain/headers/execution/fill.hpp"
+#include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/orders/order_cancellation.hpp"
 #include "orvyquant/domain/headers/orders/order_request.hpp"
 #include "orvyquant/domain/headers/orders/order_submission_id.hpp"
@@ -83,6 +84,19 @@ namespace orvyquant {
         const WorkingOrder &order_before; ///< Order state before this execution.
         // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members): these snapshots are borrowed only during fee preparation.
         const WorkingOrder &order_after; ///< Staged order state after this execution.
+    };
+
+    /**
+     * @brief Borrowed point-in-time facts for estimating one order's remaining fee reserve.
+     *
+     * The fee model may inspect its committed state and the working order to
+     * report charges that remain possible, including fees accrued but not yet
+     * posted. The estimate must not mutate that state or retain this reference.
+     */
+    struct FeeReserveEstimateEvent {
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members): borrowed for one read-only estimate call.
+        const WorkingOrder &order; ///< Accepted order, including partial fills and current status.
+        MarketTimestamp as_of;     ///< Capital decision time for the estimate.
     };
 
 } // namespace orvyquant
