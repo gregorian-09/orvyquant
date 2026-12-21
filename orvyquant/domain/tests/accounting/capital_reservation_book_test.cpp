@@ -223,6 +223,141 @@ namespace {
         }
         return reservation_is(book, OrderId{31}, money(usd, (max_units / 2) + 1));
     }
+
+    /** @brief Scales capital only while replacing the fee component atomically. */
+    bool fee_components_reconcile_with_partial_fill_reserves() {
+        CapitalReservationBook book;
+        const std::array capital{money(eur, 500), money(usd, 10'000)};
+        const std::array initial_fees{money(usd, 500)};
+        auto initial = book.prepare_replace_components(
+                OrderId{41}, CapitalReservationBook::ReserveComponents{
+                                     .capital = capital, .fees = initial_fees});
+        if (!initial || book.order_count() != 0) {
+            return false;
+        }
+        initial.value().commit();
+        const std::array initial_total{money(usd, 10'500), money(eur, 500)};
+        if (!std::ranges::equal(book.for_order(OrderId{41}), initial_total)) {
+            return false;
+        }
+
+        const std::array updated_fees{money(usd, 300), money(eur, 100)};
+        const std::optional<std::span<const Money>> fee_update{
+                std::span<const Money>{updated_fees}};
+        {
+            auto abandoned = book.prepare_fill_transition(OrderId{41}, 10, 5, {}, fee_update);
+            if (!abandoned ||
+                !std::ranges::equal(book.for_order(OrderId{41}), initial_total)) {
+                return false;
+            }
+        }
+        if (book.mutation_active() ||
+            !std::ranges::equal(book.for_order(OrderId{41}), initial_total)) {
+            return false;
+        }
+        auto partial = book.prepare_fill_transition(OrderId{41}, 10, 5, {}, fee_update);
+        if (!partial || !std::ranges::equal(book.for_order(OrderId{41}), initial_total)) {
+            return false;
+        }
+        partial.value().commit();
+        const std::array updated_total{money(usd, 5'300), money(eur, 350)};
+        const auto snapshot = book.snapshot();
+        if (!std::ranges::equal(book.for_order(OrderId{41}), updated_total) ||
+            snapshot.size() != updated_total.size() ||
+            snapshot.at(0).amount != updated_total.at(0) ||
+            snapshot.at(1).amount != updated_total.at(1)) {
+            return false;
+        }
+
+        const std::optional<std::span<const Money>> clear_fee_update{
+                std::span<const Money>{}};
+        auto clear_fee = book.prepare_fill_transition(OrderId{41}, 5, 3, {}, clear_fee_update);
+        if (!clear_fee) {
+            return false;
+        }
+        clear_fee.value().commit();
+        const std::array capital_only{money(usd, 3'000), money(eur, 150)};
+        if (!std::ranges::equal(book.for_order(OrderId{41}), capital_only)) {
+            return false;
+        }
+
+        const std::array terminal{OrderId{41}};
+        auto released = book.prepare_fill_transition(OrderId{41}, 3, 0, terminal,
+                                                     std::span<const Money>{});
+        if (!released || book.for_order(OrderId{41}).empty()) {
+            return false;
+        }
+        released.value().commit();
+        if (!book.for_order(OrderId{41}).empty() || book.order_count() != 0) {
+            return false;
+        }
+
+        CapitalReservationBook fee_only_book;
+        const std::array fee_only{money(eur, 125)};
+        if (!commit_prepared(fee_only_book.prepare_replace_components(
+                    OrderId{42}, CapitalReservationBook::ReserveComponents{
+                                         .capital = {}, .fees = fee_only})) ||
+            fee_only_book.for_order(OrderId{42}).size() != 1 || fee_only_book.order_count() != 1) {
+            return false;
+        }
+        auto clear_fee_only = fee_only_book.prepare_fill_transition(
+                OrderId{42}, 1, 1, {}, clear_fee_update);
+        if (!clear_fee_only) {
+            return false;
+        }
+        clear_fee_only.value().commit();
+        return fee_only_book.for_order(OrderId{42}).empty() &&
+               fee_only_book.order_count() == 0;
+    }
+
+    /** @brief Retained capital, component scales, and overflow checks preserve state. */
+    bool fee_component_validation_and_retained_capital_are_safe() {
+        CapitalReservationBook book;
+        const std::array capital{money(usd, 10'000)};
+        const std::array fees{money(usd, 500)};
+        if (!commit_prepared(book.prepare_replace_components(
+                    OrderId{51}, CapitalReservationBook::ReserveComponents{.capital = capital, .fees = fees},
+                    CapitalReservationRemainderPolicy::RetainUntilTerminal))) {
+            return false;
+        }
+        const std::array updated_fee{money(usd, 250)};
+        const std::optional<std::span<const Money>> fee_update{
+                std::span<const Money>{updated_fee}};
+        auto partial = book.prepare_fill_transition(OrderId{51}, 10, 5, {}, fee_update);
+        if (!partial) {
+            return false;
+        }
+        partial.value().commit();
+        if (!reservation_is(book, OrderId{51}, money(usd, 10'250))) {
+            return false;
+        }
+
+        const auto scale_three = Money::from_scaled_units(usd, 1, 3);
+        if (!scale_three) {
+            return false;
+        }
+        const std::array mismatched_fee{scale_three.value()};
+        const auto scale_mismatch = book.prepare_replace_components(
+                OrderId{52}, CapitalReservationBook::ReserveComponents{
+                                     .capital = capital, .fees = mismatched_fee});
+        const std::array maximum_capital{money(usd, std::numeric_limits<std::int64_t>::max())};
+        const std::array overflow_fee{money(usd, 1)};
+        const auto overflow = book.prepare_replace_components(
+                OrderId{53}, CapitalReservationBook::ReserveComponents{
+                                     .capital = maximum_capital, .fees = overflow_fee});
+        const std::array invalid_fees{money(usd, -1)};
+        const auto negative = book.prepare_replace_components(
+                OrderId{54}, CapitalReservationBook::ReserveComponents{
+                                     .capital = capital, .fees = invalid_fees});
+        const auto missing = book.prepare_fill_transition(OrderId{55}, 10, 5, {}, fee_update);
+        const auto retained = book.snapshot();
+        return !scale_mismatch &&
+               scale_mismatch.error() == CapitalReservationError::ScaleMismatch && !overflow &&
+               overflow.error() == CapitalReservationError::AmountOutOfRange && !negative &&
+               negative.error() == CapitalReservationError::NegativeAmount &&
+               !missing && missing.error() == CapitalReservationError::MissingReservation &&
+               retained.size() == 1 && retained.at(0).amount == money(usd, 10'250);
+    }
 } // namespace
 
 int main() {
@@ -241,6 +376,14 @@ int main() {
         }
         if (!partial_fill_updates_are_atomic_and_conservative()) {
             std::fputs("Capital reservation partial-fill transition failed\n", stderr);
+            return 1;
+        }
+        if (!fee_components_reconcile_with_partial_fill_reserves()) {
+            std::fputs("Capital reservation fee component transition failed\n", stderr);
+            return 1;
+        }
+        if (!fee_component_validation_and_retained_capital_are_safe()) {
+            std::fputs("Capital reservation fee component validation failed\n", stderr);
             return 1;
         }
     } catch (...) {

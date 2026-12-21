@@ -22,10 +22,12 @@ namespace orvyquant {
     /// Errors reported while preparing an order's capital reservation.
     enum class CapitalReservationError : std::uint8_t {
         InvalidOrder,           ///< The reservation must belong to an accepted, nonzero order ID.
+        MissingReservation,     ///< A fee component cannot update an order without a reservation.
         MutationInProgress,     ///< Another reservation transaction is active.
         NegativeAmount,         ///< Reservations cannot be negative.
         DuplicateCurrency,      ///< An order can hold at most one reserve per currency.
         AmountOutOfRange,       ///< Proportional reserve update could not be represented.
+        ScaleMismatch,          ///< Capital and fee components use different scales for one currency.
         InvalidRemainderPolicy, ///< An unsupported reserve remainder policy was supplied.
         AllocationFailure,      ///< Staging storage could not be allocated.
     };
@@ -39,13 +41,20 @@ namespace orvyquant {
      * destroyed before the book. Empty replacement input releases the order's reserve.
      */
     class CapitalReservationBook {
+        struct OpenQuantities {
+            std::uint64_t prior{};
+            std::uint64_t remaining{};
+        };
+
         struct ReservationEntry {
             ReservationEntry() = default;
-            ReservationEntry(std::vector<Money> values,
+            ReservationEntry(std::vector<Money> values, std::vector<Money> fees,
                              const CapitalReservationRemainderPolicy policy) noexcept
-                : amounts{std::move(values)}, remainder_policy{policy} {}
+                : amounts{std::move(values)}, fee_amounts{std::move(fees)},
+                  remainder_policy{policy} {}
 
             std::vector<Money> amounts;
+            std::vector<Money> fee_amounts;
             CapitalReservationRemainderPolicy remainder_policy{
                     CapitalReservationRemainderPolicy::ProportionalToOpenQuantity};
         };
@@ -53,6 +62,12 @@ namespace orvyquant {
         using Entries = std::map<OrderId, ReservationEntry>;
 
     public:
+        /** Named pair of nonnegative capital and fee reserve ranges. */
+        struct ReserveComponents {
+            std::span<const Money> capital; ///< Trade and other non-fee reserve.
+            std::span<const Money> fees;    ///< Estimated unposted fee liability.
+        };
+
         /**
          * @brief Move-only staged change that borrows its originating reservation book.
          * @note The book must outlive this object. Do not return, store, or move
@@ -136,13 +151,14 @@ namespace orvyquant {
             PreparedReservationTransition(PreparedReservationTransition &&other) noexcept
                 : owner_{std::exchange(other.owner_, nullptr)},
                   order_ids_{std::move(other.order_ids_)},
-                  scale_order_id_{other.scale_order_id_},
+                  update_order_id_{other.update_order_id_},
+                  replacement_{std::move(other.replacement_)},
                   prior_open_quantity_{other.prior_open_quantity_},
                   remaining_open_quantity_{other.remaining_open_quantity_} {}
 
             ~PreparedReservationTransition() { rollback(); }
 
-            /// Applies a scaled reserve and releases terminal orders without allocation.
+            /// Replaces staged reserve components and releases terminal orders without allocation.
             void commit() noexcept {
                 if (owner_ == nullptr) {
                     return;
@@ -150,20 +166,32 @@ namespace orvyquant {
                 for (const auto order_id : order_ids_) {
                     owner_->entries_.erase(order_id);
                 }
-                if (scale_order_id_ != OrderId{}) {
-                    const auto found = owner_->entries_.find(scale_order_id_);
+                if (replacement_) {
+                    const auto found = owner_->entries_.find(update_order_id_);
                     if (found == owner_->entries_.end()) {
                         std::terminate();
                     }
+                    std::swap(found->second, *replacement_);
+                } else if (update_order_id_ != OrderId{}) {
+                    const auto found = owner_->entries_.find(update_order_id_);
+                    if (found == owner_->entries_.end()) {
+                        std::terminate();
+                    }
+                    auto fee = found->second.fee_amounts.begin();
                     for (auto &amount : found->second.amounts) {
-                        const auto scaled = CapitalReservationBook::proportional_remaining(
-                                amount.scaled_units(), remaining_open_quantity_,
-                                prior_open_quantity_);
-                        if (!scaled) {
-                            std::terminate();
+                        while (fee != found->second.fee_amounts.end() &&
+                               fee->currency_id() < amount.currency_id()) {
+                            ++fee;
                         }
-                        const auto updated = Money::from_scaled_units(
-                                amount.currency_id(), *scaled, amount.decimal_places());
+                        const auto *fee_amount =
+                                fee != found->second.fee_amounts.end() &&
+                                                fee->currency_id() == amount.currency_id()
+                                        ? &*fee
+                                        : nullptr;
+                        const auto updated =
+                                CapitalReservationBook::scaled_total_amount_value(
+                                        amount, fee_amount, remaining_open_quantity_,
+                                        prior_open_quantity_);
                         if (!updated) {
                             std::terminate();
                         }
@@ -179,13 +207,14 @@ namespace orvyquant {
 
             PreparedReservationTransition(CapitalReservationBook *owner,
                                           std::vector<OrderId> order_ids,
-                                          const OrderId scale_order_id = {},
-                                          const std::pair<std::uint64_t, std::uint64_t>
-                                                  open_quantities = {}) noexcept
+                                          const OrderId update_order_id = {},
+                                          std::optional<ReservationEntry> replacement = std::nullopt,
+                                          const OpenQuantities open_quantities =
+                                                  OpenQuantities{.prior = 0, .remaining = 0}) noexcept
                 : owner_{owner}, order_ids_{std::move(order_ids)},
-                  scale_order_id_{scale_order_id},
-                  prior_open_quantity_{open_quantities.first},
-                  remaining_open_quantity_{open_quantities.second} {}
+                  update_order_id_{update_order_id}, replacement_{std::move(replacement)},
+                  prior_open_quantity_{open_quantities.prior},
+                  remaining_open_quantity_{open_quantities.remaining} {}
 
             void rollback() noexcept {
                 if (owner_ != nullptr) {
@@ -196,7 +225,8 @@ namespace orvyquant {
 
             CapitalReservationBook *owner_{};
             std::vector<OrderId> order_ids_;
-            OrderId scale_order_id_{};
+            OrderId update_order_id_{};
+            std::optional<ReservationEntry> replacement_;
             std::uint64_t prior_open_quantity_{};
             std::uint64_t remaining_open_quantity_{};
         };
@@ -238,6 +268,7 @@ namespace orvyquant {
          * @brief Stages the exact reserves held by one order after a transition.
          * @param order_id Accepted order whose reserve changes.
          * @param amounts Nonnegative per-currency amounts; empty releases the reserve.
+         * @param remainder_policy Scaling behavior for this order's reserve after partial fills.
          * @return A transaction or an input, reentry, or allocation error.
          * @throws No exception; allocation failures are returned as an error.
          *
@@ -247,6 +278,25 @@ namespace orvyquant {
          */
         [[nodiscard]] Result<PreparedChange, CapitalReservationError> prepare_replace(
                 const OrderId order_id, const std::span<const Money> amounts,
+                const CapitalReservationRemainderPolicy remainder_policy =
+                        CapitalReservationRemainderPolicy::ProportionalToOpenQuantity) {
+            return prepare_replace_components(
+                    order_id, ReserveComponents{.capital = amounts, .fees = {}},
+                    remainder_policy);
+        }
+
+        /**
+         * @brief Stages capital and fee reserves as separate components for one order.
+         * @param order_id Accepted order whose reserve changes.
+         * @param components Nonnegative trade-capital and fee-liability amounts by currency.
+         * @param remainder_policy Scaling rule for capital amounts after partial fills.
+         * @return A transaction or an input, scale, reentry, arithmetic, or allocation error.
+         * @note Public reservation views contain the checked sum of both components.
+         *       Destruction without commit preserves the prior components.
+         */
+        [[nodiscard]] Result<PreparedChange, CapitalReservationError>
+        prepare_replace_components(
+                const OrderId order_id, const ReserveComponents &components,
                 const CapitalReservationRemainderPolicy remainder_policy =
                         CapitalReservationRemainderPolicy::ProportionalToOpenQuantity) {
             using Outcome = Result<PreparedChange, CapitalReservationError>;
@@ -265,29 +315,31 @@ namespace orvyquant {
                 return Outcome::failure(error);
             };
             try {
-                std::vector<Money> replacement;
-                replacement.reserve(amounts.size());
-                for (const auto amount : amounts) {
-                    if (amount.scaled_units() < 0) {
-                        return fail(CapitalReservationError::NegativeAmount);
-                    }
-                    replacement.push_back(amount);
+                auto capital = normalize_amounts(components.capital);
+                if (!capital) {
+                    return fail(capital.error());
                 }
-                std::ranges::sort(replacement, {}, &Money::currency_id);
-                if (std::ranges::adjacent_find(replacement, [](const Money left, const Money right) {
-                        return left.currency_id() == right.currency_id();
-                    }) != replacement.end()) {
-                    return fail(CapitalReservationError::DuplicateCurrency);
+                auto fees = normalize_amounts(components.fees);
+                if (!fees) {
+                    return fail(fees.error());
+                }
+                auto combined = fees.value().empty()
+                                        ? Result<std::vector<Money>, CapitalReservationError>::success(
+                                                  std::move(capital).value())
+                                        : combine_amounts(capital.value(), fees.value());
+                if (!combined) {
+                    return fail(combined.error());
                 }
 
                 const auto existing = entries_.find(order_id);
-                if (replacement.empty()) {
+                if (combined.value().empty()) {
                     const auto action = existing == entries_.end()
                                                 ? PreparedChange::Action::Noop
                                                 : PreparedChange::Action::Erase;
                     return Outcome::success(PreparedChange{this, order_id, action});
                 }
-                ReservationEntry staged_entry{std::move(replacement), remainder_policy};
+                ReservationEntry staged_entry{std::move(combined).value(),
+                                              std::move(fees).value(), remainder_policy};
                 if (existing != entries_.end()) {
                     return Outcome::success(PreparedChange{
                             this, order_id, PreparedChange::Action::Replace,
@@ -312,13 +364,18 @@ namespace orvyquant {
          * @param prior_open_quantity Open units before the committed fill.
          * @param remaining_open_quantity Open units after the fill.
          * @param terminal_order_ids Orders closed by this fill, including `order_id` if terminal.
+         * @param updated_fee_amounts New fee reserves, or `std::nullopt` to retain the current estimate.
          * @return A transaction, or a validation, arithmetic, reentry, or allocation error.
-         * @note Proportional amounts round upward. Abandoning the transaction rolls back all changes.
+         * @note An empty fee range clears the fee component. Capital amounts scale
+         *       proportionally and round upward; fee amounts are not scaled.
+         *       Abandoning the transaction rolls back all changes.
          */
         [[nodiscard]] Result<PreparedReservationTransition, CapitalReservationError>
         prepare_fill_transition(const OrderId order_id, const std::uint64_t prior_open_quantity,
                                 const std::uint64_t remaining_open_quantity,
-                                const std::span<const OrderId> terminal_order_ids) {
+                                const std::span<const OrderId> terminal_order_ids,
+                                const std::optional<std::span<const Money>> &updated_fee_amounts =
+                                        std::nullopt) {
             using Outcome = Result<PreparedReservationTransition, CapitalReservationError>;
             if (order_id == OrderId{} || prior_open_quantity == 0 ||
                 remaining_open_quantity > prior_open_quantity) {
@@ -344,25 +401,92 @@ namespace orvyquant {
                 staged_releases.erase(std::ranges::unique(staged_releases).begin(),
                                       staged_releases.end());
 
-                auto scale_order_id = OrderId{};
+                auto update_order_id = OrderId{};
+                std::optional<ReservationEntry> replacement;
                 const auto existing = entries_.find(order_id);
+                if (updated_fee_amounts && !updated_fee_amounts->empty() &&
+                    existing == entries_.end()) {
+                    mutation_active_ = false;
+                    return Outcome::failure(CapitalReservationError::MissingReservation);
+                }
                 if (remaining_open_quantity != 0 && existing != entries_.end() &&
-                    existing->second.remainder_policy ==
-                            CapitalReservationRemainderPolicy::ProportionalToOpenQuantity &&
                     !std::ranges::binary_search(staged_releases, order_id)) {
-                    for (const auto amount : existing->second.amounts) {
-                        const auto scaled = proportional_remaining(
-                                amount.scaled_units(), remaining_open_quantity,
-                                prior_open_quantity);
-                        if (!scaled) {
+                    const bool scale_capital =
+                            existing->second.remainder_policy ==
+                            CapitalReservationRemainderPolicy::ProportionalToOpenQuantity;
+                    if (updated_fee_amounts) {
+                        auto capital = capital_component(existing->second);
+                        if (!capital) {
                             mutation_active_ = false;
-                            return Outcome::failure(CapitalReservationError::AmountOutOfRange);
+                            return Outcome::failure(capital.error());
                         }
+                        if (scale_capital) {
+                            for (auto &amount : capital.value()) {
+                                const auto scaled = proportional_remaining(
+                                        amount.scaled_units(), remaining_open_quantity,
+                                        prior_open_quantity);
+                                if (!scaled) {
+                                    mutation_active_ = false;
+                                    return Outcome::failure(
+                                            CapitalReservationError::AmountOutOfRange);
+                                }
+                                const auto updated = Money::from_scaled_units(
+                                        amount.currency_id(), *scaled, amount.decimal_places());
+                                if (!updated) {
+                                    mutation_active_ = false;
+                                    return Outcome::failure(
+                                            CapitalReservationError::AmountOutOfRange);
+                                }
+                                amount = *updated;
+                            }
+                        }
+                        auto fees = normalize_amounts(*updated_fee_amounts);
+                        if (!fees) {
+                            mutation_active_ = false;
+                            return Outcome::failure(fees.error());
+                        }
+                        auto combined = fees.value().empty()
+                                                ? Result<std::vector<Money>, CapitalReservationError>::success(
+                                                          std::move(capital).value())
+                                                : combine_amounts(capital.value(), fees.value());
+                        if (!combined) {
+                            mutation_active_ = false;
+                            return Outcome::failure(combined.error());
+                        }
+                        if (combined.value().empty()) {
+                            staged_releases.push_back(order_id);
+                        } else {
+                            replacement.emplace(ReservationEntry{
+                                    std::move(combined).value(), std::move(fees).value(),
+                                    existing->second.remainder_policy});
+                            update_order_id = order_id;
+                        }
+                    } else if (scale_capital) {
+                        for (const auto amount : existing->second.amounts) {
+                            const auto fee = std::ranges::lower_bound(
+                                    existing->second.fee_amounts, amount.currency_id(), {},
+                                    &Money::currency_id);
+                            const auto fee_amount =
+                                    fee != existing->second.fee_amounts.end() &&
+                                                    fee->currency_id() == amount.currency_id()
+                                            ? std::optional{*fee}
+                                            : std::nullopt;
+                            const auto scaled = scaled_total_amount(
+                                    amount, fee_amount, remaining_open_quantity,
+                                    prior_open_quantity);
+                            if (!scaled) {
+                                mutation_active_ = false;
+                                return Outcome::failure(scaled.error());
+                            }
+                        }
+                        update_order_id = order_id;
                     }
-                    scale_order_id = order_id;
                 }
                 return Outcome::success(PreparedReservationTransition{
-                        this, std::move(staged_releases), scale_order_id, {prior_open_quantity, remaining_open_quantity}});
+                        this, std::move(staged_releases), update_order_id,
+                        std::move(replacement),
+                        OpenQuantities{.prior = prior_open_quantity,
+                                       .remaining = remaining_open_quantity}});
             } catch (const std::bad_alloc &) {
                 mutation_active_ = false;
                 return Outcome::failure(CapitalReservationError::AllocationFailure);
@@ -460,6 +584,130 @@ namespace orvyquant {
         [[nodiscard]] bool mutation_active() const noexcept { return mutation_active_; }
 
     private:
+        [[nodiscard]] static Result<std::vector<Money>, CapitalReservationError>
+        normalize_amounts(const std::span<const Money> amounts) {
+            using Outcome = Result<std::vector<Money>, CapitalReservationError>;
+            if (const auto invalid = validate_amounts(amounts)) {
+                return Outcome::failure(*invalid);
+            }
+            std::vector<Money> normalized;
+            normalized.reserve(amounts.size());
+            for (const auto amount : amounts) {
+                normalized.push_back(amount);
+            }
+            std::ranges::sort(normalized, {}, &Money::currency_id);
+            return Outcome::success(std::move(normalized));
+        }
+
+        [[nodiscard]] static Result<std::vector<Money>, CapitalReservationError>
+        combine_amounts(const std::span<const Money> capital,
+                        const std::span<const Money> fees) {
+            using Outcome = Result<std::vector<Money>, CapitalReservationError>;
+            if (capital.size() > std::numeric_limits<std::size_t>::max() - fees.size()) {
+                return Outcome::failure(CapitalReservationError::AllocationFailure);
+            }
+            std::vector<Money> combined;
+            combined.reserve(capital.size() + fees.size());
+            auto capital_value = capital.begin();
+            auto fee_value = fees.begin();
+            while (capital_value != capital.end() || fee_value != fees.end()) {
+                if (fee_value == fees.end() ||
+                    (capital_value != capital.end() &&
+                     capital_value->currency_id() < fee_value->currency_id())) {
+                    combined.push_back(*capital_value);
+                    ++capital_value;
+                    continue;
+                }
+                if (capital_value == capital.end() ||
+                    fee_value->currency_id() < capital_value->currency_id()) {
+                    combined.push_back(*fee_value);
+                    ++fee_value;
+                    continue;
+                }
+                if (capital_value->decimal_places() != fee_value->decimal_places()) {
+                    return Outcome::failure(CapitalReservationError::ScaleMismatch);
+                }
+                const auto sum = capital_value->checked_add(*fee_value);
+                if (!sum) {
+                    return Outcome::failure(CapitalReservationError::AmountOutOfRange);
+                }
+                combined.push_back(*sum);
+                ++capital_value;
+                ++fee_value;
+            }
+            return Outcome::success(std::move(combined));
+        }
+
+        [[nodiscard]] static Result<std::vector<Money>, CapitalReservationError>
+        capital_component(const ReservationEntry &entry) {
+            using Outcome = Result<std::vector<Money>, CapitalReservationError>;
+            std::vector<Money> capital;
+            capital.reserve(entry.amounts.size());
+            for (const auto total : entry.amounts) {
+                const auto fee = std::ranges::lower_bound(
+                        entry.fee_amounts, total.currency_id(), {}, &Money::currency_id);
+                if (fee == entry.fee_amounts.end() || fee->currency_id() != total.currency_id()) {
+                    capital.push_back(total);
+                    continue;
+                }
+                if (fee->decimal_places() != total.decimal_places()) {
+                    return Outcome::failure(CapitalReservationError::ScaleMismatch);
+                }
+                const auto remainder = total.checked_subtract(*fee);
+                if (!remainder || remainder->scaled_units() < 0) {
+                    return Outcome::failure(CapitalReservationError::AmountOutOfRange);
+                }
+                if (remainder->scaled_units() != 0) {
+                    capital.push_back(*remainder);
+                }
+            }
+            return Outcome::success(std::move(capital));
+        }
+
+        [[nodiscard]] static Result<Money, CapitalReservationError> scaled_total_amount(
+                const Money total, const std::optional<Money> &fee,
+                const std::uint64_t remaining, const std::uint64_t prior) noexcept {
+            using Outcome = Result<Money, CapitalReservationError>;
+            if (fee && fee->decimal_places() != total.decimal_places()) {
+                return Outcome::failure(CapitalReservationError::ScaleMismatch);
+            }
+            const auto updated = scaled_total_amount_value(
+                    total, fee ? &*fee : nullptr, remaining, prior);
+            if (!updated) {
+                return Outcome::failure(CapitalReservationError::AmountOutOfRange);
+            }
+            return Outcome::success(*updated);
+        }
+
+        [[nodiscard]] static std::optional<Money> scaled_total_amount_value(
+                const Money total, const Money *fee, const std::uint64_t remaining,
+                const std::uint64_t prior) noexcept {
+            auto capital = total;
+            if (fee != nullptr) {
+                const auto remainder = total.checked_subtract(*fee);
+                if (!remainder || remainder->scaled_units() < 0) {
+                    return std::nullopt;
+                }
+                capital = *remainder;
+            }
+            const auto scaled = proportional_remaining(capital.scaled_units(), remaining, prior);
+            if (!scaled) {
+                return std::nullopt;
+            }
+            auto updated = Money::from_scaled_units(
+                    capital.currency_id(), *scaled, capital.decimal_places());
+            if (!updated) {
+                return std::nullopt;
+            }
+            if (fee != nullptr) {
+                updated = updated->checked_add(*fee);
+                if (!updated) {
+                    return std::nullopt;
+                }
+            }
+            return updated;
+        }
+
         [[nodiscard]] static std::optional<std::int64_t> proportional_remaining(
                 const std::int64_t amount, const std::uint64_t remaining,
                 const std::uint64_t prior) noexcept {
