@@ -17,6 +17,7 @@
 #include "orvyquant/domain/headers/orders/order_replacement.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
 #include "orvyquant/domain/headers/orders/order_validation.hpp"
+#include "orvyquant/domain/headers/orders/target_child_replacement.hpp"
 #include "orvyquant/domain/headers/replay/replay_capabilities.hpp"
 #include "orvyquant/domain/headers/replay/replay_feed_merge.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
@@ -35,6 +36,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -649,6 +651,26 @@ namespace orvyquant {
         IntentArbitrationDecision arbitration;                           ///< Selected and excluded coalesced candidates.
     };
 
+    /// Failures while binding target-child identity and profile before or after admission.
+    enum class TargetOrderAdmissionFailure : std::uint8_t {
+        InvalidTargetIdentity,      ///< The candidate has a zero target producer, owner, ID, or revision.
+        InvalidChildSubmissionId,   ///< The stable child submission key has a zero field.
+        ExecutionProfileMismatch,   ///< The candidate profile differs from the run's selected profile.
+        ChildSubmissionIdentityConflict, ///< A child submission key is already bound to another target revision.
+        AllocationFailure,                ///< Target provenance could not be staged before order admission.
+        InvalidAcceptedQuantity,          ///< The accepted risk-reduced quantity could not form a target child.
+    };
+
+    /// Target-admission failures include preflight errors or the normal risk/order rejection.
+    using TargetOrderAdmissionError =
+            std::variant<TargetOrderAdmissionFailure, RiskSubmissionError>;
+
+    /// Target-derived order admission result and accepted target-child association.
+    struct TargetOrderAdmissionReceipt {
+        RiskSubmissionReceipt admission;                 ///< Normal validation, risk, and order receipt.
+        std::optional<TargetChildOrderLink> child_link; ///< Present only when an order was accepted.
+    };
+
     namespace detail {
         struct BuiltinTriggerOnly {};
         struct NoHardRiskGate {};
@@ -723,6 +745,29 @@ namespace orvyquant {
         [[nodiscard]] RiskSubmissionResult submit_reserved(
                 OrderSubmissionId key, const OrderRequest &request,
                 std::span<const Money> reserve_amounts,
+                CapitalReservationRemainderPolicy remainder_policy =
+                        CapitalReservationRemainderPolicy::ProportionalToOpenQuantity) const;
+
+        /**
+         * @brief Admits a validated target child through the ordinary order flow.
+         * @param candidate Order request, target identity/revision, and selected profile.
+         * @param run_profile The single execution profile selected for this run. The first
+         *        matching target candidate pins it for subsequent target submissions.
+         * @param child_submission_id Stable idempotency key for this target revision's child;
+         *        reuse it on exact retries and use a new key for a distinct child.
+         * @param reserve_amounts Optional caller-proposed capital reserve; fee estimates are added.
+         * @param remainder_policy How the capital component changes after partial fills.
+         * @return Normal risk/order admission and, when accepted, a link retaining target provenance.
+         * @note Target registry updates, target reconciliation, and candidate creation remain
+         *       caller-policy operations. This method enforces profile matching and routes the
+         *       candidate through request validation, hard risk, fee estimation, and reservations.
+         *       All target candidates in a run must use the same profile; a mismatch is rejected.
+         */
+        [[nodiscard]] Result<TargetOrderAdmissionReceipt, TargetOrderAdmissionError>
+        submit_target_candidate(
+                const TargetOrderCandidate &candidate, ExecutionProfileId run_profile,
+                OrderSubmissionId child_submission_id,
+                std::span<const Money> reserve_amounts = {},
                 CapitalReservationRemainderPolicy remainder_policy =
                         CapitalReservationRemainderPolicy::ProportionalToOpenQuantity) const;
 
@@ -1302,7 +1347,8 @@ namespace orvyquant {
                    bool defer_lifecycle_fee = false,
                    std::span<const Money> reserve_amounts = {},
                    CapitalReservationRemainderPolicy remainder_policy =
-                           CapitalReservationRemainderPolicy::ProportionalToOpenQuantity);
+                           CapitalReservationRemainderPolicy::ProportionalToOpenQuantity,
+                   std::optional<RiskCandidateSource> candidate_source = std::nullopt);
 
             [[nodiscard]] Result<OrderRequest, OrderSubmissionError>
             prepare_batch_request(const OrderRequest &request, MarketTimestamp now) const;
@@ -1328,6 +1374,46 @@ namespace orvyquant {
                 return true;
             }
             void end_intent_batch() noexcept { batch_preflighting_ = false; }
+
+            [[nodiscard]] bool select_or_validate_target_execution_profile(
+                    const ExecutionProfileId profile) noexcept {
+                if (profile.value() == 0) {
+                    return false;
+                }
+                if (!target_execution_profile_) {
+                    target_execution_profile_ = profile;
+                }
+                return *target_execution_profile_ == profile;
+            }
+
+            enum class TargetSourceRegistration : std::uint8_t {
+                Inserted,
+                Existing,
+                Conflict,
+                AllocationFailure,
+            };
+
+            [[nodiscard]] TargetSourceRegistration register_target_submission(
+                    const OrderSubmissionId submission_id, const PositionTargetKey &target_key,
+                    const IntentRevision revision) noexcept {
+                const auto found = target_submission_sources_.find(submission_id);
+                if (found != target_submission_sources_.end()) {
+                    return found->second.first == target_key && found->second.second == revision
+                                   ? TargetSourceRegistration::Existing
+                                   : TargetSourceRegistration::Conflict;
+                }
+                try {
+                    target_submission_sources_.emplace(submission_id,
+                                                       std::pair{target_key, revision});
+                } catch (const std::bad_alloc &) {
+                    return TargetSourceRegistration::AllocationFailure;
+                }
+                return TargetSourceRegistration::Inserted;
+            }
+
+            void rollback_target_submission(const OrderSubmissionId submission_id) noexcept {
+                target_submission_sources_.erase(submission_id);
+            }
 
             [[nodiscard]] Result<void, OrderGroupError>
             create_oco_group(OcoGroupDefinition definition);
@@ -3351,6 +3437,8 @@ namespace orvyquant {
             std::map<ExecutionId, PendingVisibility> pending_visibility_;
             std::map<OrderSubmissionId, RiskSubmissionDecision> risk_decisions_;
             std::map<OrderSubmissionId, BatchIntentAlias> batch_intent_aliases_;
+            std::map<OrderSubmissionId, std::pair<PositionTargetKey, IntentRevision>>
+                    target_submission_sources_;
             const void *hard_risk_model_{};
             HardRiskEvaluator evaluate_hard_risk_{};
             std::uint64_t last_execution_{0};
@@ -3358,6 +3446,7 @@ namespace orvyquant {
             bool batch_preflighting_{false};
             bool canceling_{false};
             bool queue_working_orders_{false};
+            std::optional<ExecutionProfileId> target_execution_profile_;
             ReplayInputCapabilities capabilities_;
             OrderSessionCalendar session_calendar_;
             const InstrumentTermsCatalog *terms_catalog_{};

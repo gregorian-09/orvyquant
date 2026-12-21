@@ -15,6 +15,7 @@ static_assert(!orvyquant::MidpointSizeModel<decltype([](const auto &, const auto
 #include "orvyquant/domain/headers/execution/next_quote_at_touch.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_midpoint.hpp"
 #include "orvyquant/domain/headers/execution/next_trade_print.hpp"
+#include "orvyquant/domain/headers/orders/position_target_registry.hpp"
 #include "orvyquant/domain/tests/test_support.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
 
@@ -91,6 +92,27 @@ namespace {
             }
             return RiskAssessment::reduce_to(
                     must_have_value(Quantity::from_scaled_units(4)),
+                    RiskDiagnostic{.constraint_id = RiskConstraintId{1},
+                                   .reason_code = RiskReasonCode{2}});
+        }
+    };
+
+    struct TargetRiskAdmissionProbe {
+        const PositionTargetKey *expected_source{};
+        Quantity reduced_quantity;
+        std::size_t *evaluations{};
+        bool *source_is_valid{};
+
+        template <typename Snapshot>
+        [[nodiscard]] RiskAssessment assess(const RiskCandidate &candidate,
+                                            const Snapshot &snapshot) const noexcept {
+            static_cast<void>(snapshot);
+            ++*evaluations;
+            const auto *source = std::get_if<PositionTargetKey>(&candidate.source);
+            *source_is_valid = *source_is_valid && source != nullptr &&
+                               *source == *expected_source;
+            return RiskAssessment::reduce_to(
+                    reduced_quantity,
                     RiskDiagnostic{.constraint_id = RiskConstraintId{1},
                                    .reason_code = RiskReasonCode{2}});
         }
@@ -549,6 +571,125 @@ namespace {
         return replayed && rejected_with_diagnostic && reduced_with_first_id &&
                retry_retains_reduction && retry_shares_diagnostics &&
                evaluations == 2 && snapshot_is_valid;
+    }
+
+    /** @brief Target children use normal admission, stable retries, and target-scoped risk provenance. */
+    bool target_candidate_reaches_order_admission_and_execution() {
+        constexpr std::array input{close(open_time, 101), opening(stock)};
+        constexpr auto target_owner = must_have_value(TargetOwner::account(AccountId{7}));
+        constexpr auto target_key = must_have_value(
+                PositionTargetKey::make(IntentProducerId{3}, target_owner, PositionTargetId{11}));
+        constexpr auto revision = must_have_value(IntentRevision::from_value(2));
+        constexpr auto target_times = must_have_value(TargetIntentTiming::make(
+                IntentTimes{.known_at = open_time, .effective_at = open_time}));
+        constexpr auto two = must_have_value(Quantity::from_scaled_units(2));
+        constexpr auto four = must_have_value(Quantity::from_scaled_units(4));
+        constexpr auto desired = must_have_value(PositionTarget::make(stock, PositionSide::Long, four));
+        constexpr PositionTargetIntent intent{target_key, revision, target_times, desired};
+        constexpr auto profile = must_have_value(ExecutionProfileId::from_value(12));
+        constexpr auto other_profile = must_have_value(ExecutionProfileId::from_value(13));
+        constexpr auto order_template = must_have_value(
+                MarketTargetOrderTemplate::make(OrderValidity::good_till_canceled(), profile));
+        constexpr auto alternate_template = must_have_value(
+                MarketTargetOrderTemplate::make(OrderValidity::good_till_canceled(), other_profile));
+        constexpr OrderSubmissionId child_key{.sequence = 1, .submitter = OrderSubmitterId{9}};
+        constexpr OrderSubmissionId alternate_child_key{.sequence = 2, .submitter = OrderSubmitterId{9}};
+
+        PositionTargetRegistry registry;
+        Position flat_position{stock};
+        std::size_t risk_evaluations = 0;
+        bool target_source_seen = true;
+        const HardRiskGate gate{TargetRiskAdmissionProbe{.expected_source = &target_key,
+                                                        .reduced_quantity = two,
+                                                        .evaluations = &risk_evaluations,
+                                                        .source_is_valid = &target_source_seen}};
+        std::optional<OrderId> accepted_order;
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(
+                input, next_bar_open_fill,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (std::holds_alternative<BarEvent>(event.payload())) {
+                        const auto recorded = registry.submit(intent);
+                        const auto active = registry.active_target(target_key, context.now());
+                        valid = valid && recorded && active.has_value();
+                        if (!recorded || !active) {
+                            return;
+                        }
+                        const auto delta = reconcile_quantity_target(active->target, flat_position, {});
+                        valid = valid && delta && delta.value().has_value();
+                        if (!delta || !delta.value()) {
+                            return;
+                        }
+                        const auto candidate_result = create_target_order_candidate(
+                                order_template, *active, *delta.value());
+                        valid = valid && candidate_result;
+                        if (!candidate_result) {
+                            return;
+                        }
+                        const auto &candidate = candidate_result.value();
+                        const auto mismatch = context.submit_target_candidate(
+                                candidate, other_profile, child_key);
+                        valid = valid && !mismatch &&
+                                std::get_if<TargetOrderAdmissionFailure>(&mismatch.error()) != nullptr &&
+                                std::get<TargetOrderAdmissionFailure>(mismatch.error()) ==
+                                        TargetOrderAdmissionFailure::ExecutionProfileMismatch;
+                        const auto first = context.submit_target_candidate(candidate, profile, child_key);
+                        constexpr auto other_target_key = must_have_value(
+                                PositionTargetKey::make(IntentProducerId{3}, target_owner,
+                                                        PositionTargetId{12}));
+                        const auto other_target_candidate = TargetOrderCandidate::make(
+                                candidate.request(), profile, other_target_key, revision);
+                        const auto wrong_target_retry = other_target_candidate
+                                                                ? context.submit_target_candidate(
+                                                                          other_target_candidate.value(), profile,
+                                                                          child_key)
+                                                                : Result<TargetOrderAdmissionReceipt,
+                                                                         TargetOrderAdmissionError>::failure(
+                                                                          TargetOrderAdmissionFailure::InvalidTargetIdentity);
+                        const auto alternate_candidate = create_target_order_candidate(
+                                alternate_template, *active, *delta.value());
+                        const auto alternate = alternate_candidate
+                                                       ? context.submit_target_candidate(
+                                                                 alternate_candidate.value(), other_profile,
+                                                                 alternate_child_key)
+                                                       : Result<TargetOrderAdmissionReceipt,
+                                                                TargetOrderAdmissionError>::failure(
+                                                                 TargetOrderAdmissionFailure::InvalidTargetIdentity);
+                        const auto retry = context.submit_target_candidate(candidate, profile, child_key);
+                        valid = valid && first && retry && first.value().admission.is_new &&
+                                !retry.value().admission.is_new &&
+                                first.value().child_link && retry.value().child_link &&
+                                candidate.request().quantity() == four &&
+                                first.value().child_link->candidate().request().quantity() == two &&
+                                retry.value().child_link->candidate().request().quantity() == two &&
+                                other_target_candidate && !wrong_target_retry &&
+                                std::get_if<TargetOrderAdmissionFailure>(
+                                        &wrong_target_retry.error()) != nullptr &&
+                                std::get<TargetOrderAdmissionFailure>(wrong_target_retry.error()) ==
+                                        TargetOrderAdmissionFailure::ChildSubmissionIdentityConflict &&
+                                alternate_candidate && !alternate &&
+                                std::get_if<TargetOrderAdmissionFailure>(&alternate.error()) != nullptr &&
+                                std::get<TargetOrderAdmissionFailure>(alternate.error()) ==
+                                        TargetOrderAdmissionFailure::ExecutionProfileMismatch &&
+                                first.value().admission.order_id == retry.value().admission.order_id &&
+                                first.value().child_link->candidate().target_key() == target_key &&
+                                first.value().child_link->candidate().revision() == revision &&
+                                first.value().child_link->submission_id() == child_key;
+                        if (first) {
+                            accepted_order = first.value().admission.order_id;
+                        }
+                        return;
+                    }
+                    if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                        ++fills;
+                        valid = valid && accepted_order && fill->order_id() == *accepted_order &&
+                                fill->quantity() == two && fill->price().scaled_units() == 102;
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed && valid && accepted_order == OrderId{1} && fills == 1U &&
+               risk_evaluations == 1U && target_source_seen;
     }
 
     /** @brief Admission reserves atomically, retries do not duplicate it, and fills release it. */
@@ -2267,6 +2408,7 @@ int main() try {
     check("invalid quote visibility", quote_events_reach_policy_with_invalid_quotes_preserved());
     check("strict quote-quality diagnostic", strict_quote_quality_returns_diagnostic_without_waiting_orders());
     check("hard-risk admission", hard_risk_rejection_is_synchronous_and_does_not_reserve_an_id());
+    check("target candidate admission", target_candidate_reaches_order_admission_and_execution());
     check("capital reservation lifecycle", reserved_submission_tracks_fill_lifecycle());
     check("partial-fill reserve update", partial_fill_reservation_updates_are_visible_and_configurable());
     check("capital reservation cancellation", cancellation_effectiveness_releases_reservation());

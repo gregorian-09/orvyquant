@@ -42,6 +42,88 @@ namespace orvyquant {
                              reserve_amounts, remainder_policy);
     }
 
+    Result<TargetOrderAdmissionReceipt, TargetOrderAdmissionError>
+    ExecutionReplayContext::submit_target_candidate(
+            const TargetOrderCandidate &candidate, const ExecutionProfileId run_profile,
+            const OrderSubmissionId child_submission_id,
+            const std::span<const Money> reserve_amounts,
+            const CapitalReservationRemainderPolicy remainder_policy) const {
+        using Outcome = Result<TargetOrderAdmissionReceipt, TargetOrderAdmissionError>;
+        const auto &target_key = candidate.target_key();
+        if (target_key.producer == IntentProducerId{} || target_key.owner.value() == 0 ||
+            target_key.target == PositionTargetId{} || candidate.revision().value() == 0) {
+            return Outcome::failure(TargetOrderAdmissionFailure::InvalidTargetIdentity);
+        }
+        if (child_submission_id.sequence == 0 ||
+            child_submission_id.submitter == OrderSubmitterId{}) {
+            return Outcome::failure(TargetOrderAdmissionFailure::InvalidChildSubmissionId);
+        }
+        if (run_profile.value() == 0 || candidate.execution_profile() != run_profile) {
+            return Outcome::failure(TargetOrderAdmissionFailure::ExecutionProfileMismatch);
+        }
+        if (!state_.select_or_validate_target_execution_profile(run_profile)) {
+            return Outcome::failure(TargetOrderAdmissionFailure::ExecutionProfileMismatch);
+        }
+        const auto registration = state_.register_target_submission(
+                child_submission_id, target_key, candidate.revision());
+        if (registration == detail::ExecutionReplayState::TargetSourceRegistration::Conflict) {
+            return Outcome::failure(TargetOrderAdmissionFailure::ChildSubmissionIdentityConflict);
+        }
+        if (registration == detail::ExecutionReplayState::TargetSourceRegistration::AllocationFailure) {
+            return Outcome::failure(TargetOrderAdmissionFailure::AllocationFailure);
+        }
+
+        auto result = state_.submit(
+                child_submission_id, candidate.request(), now_, replay_, std::nullopt,
+                OrderLifecycleFeeKind::Accepted, nullptr, false, reserve_amounts,
+                remainder_policy, RiskCandidateSource{target_key});
+        if (!result) {
+            if (registration == detail::ExecutionReplayState::TargetSourceRegistration::Inserted) {
+                state_.rollback_target_submission(child_submission_id);
+            }
+            return Outcome::failure(TargetOrderAdmissionError{std::move(result).error()});
+        }
+        auto admission = std::move(result).value();
+        std::optional<TargetChildOrderLink> child_link;
+        if (admission.order_id) {
+            if (registration == detail::ExecutionReplayState::TargetSourceRegistration::Inserted &&
+                !admission.is_new) {
+                state_.rollback_target_submission(child_submission_id);
+                return Outcome::failure(
+                        TargetOrderAdmissionFailure::ChildSubmissionIdentityConflict);
+            }
+            std::optional<TargetOrderCandidate> accepted_candidate;
+            if (admission.decision.disposition == RiskGateDisposition::Reduced) {
+                if (!admission.decision.maximum_quantity) {
+                    return Outcome::failure(TargetOrderAdmissionFailure::InvalidAcceptedQuantity);
+                }
+                accepted_candidate = candidate.with_quantity(*admission.decision.maximum_quantity);
+                if (!accepted_candidate) {
+                    return Outcome::failure(TargetOrderAdmissionFailure::InvalidAcceptedQuantity);
+                }
+            } else {
+                accepted_candidate.emplace(candidate);
+            }
+            const OrderSubmissionReceipt order_receipt{
+                    .order_id = admission.order_id,
+                    .is_new = admission.is_new,
+            };
+            const auto linked = TargetChildOrderLink::from_submission(
+                    *accepted_candidate, child_submission_id, order_receipt);
+            if (!linked) {
+                return Outcome::failure(
+                        TargetOrderAdmissionFailure::InvalidTargetIdentity);
+            }
+            child_link.emplace(linked.value());
+        } else if (registration == detail::ExecutionReplayState::TargetSourceRegistration::Inserted) {
+            state_.rollback_target_submission(child_submission_id);
+        }
+        return Outcome::success(TargetOrderAdmissionReceipt{
+                .admission = std::move(admission),
+                .child_link = child_link,
+        });
+    }
+
     Result<OrderRequest, OrderSubmissionError>
     detail::ExecutionReplayState::prepare_batch_request(
             const OrderRequest &request, const MarketTimestamp now) const {
@@ -323,7 +405,8 @@ namespace orvyquant {
                 const ReplayContext &replay, const std::optional<OrderGroupId> group_id,
                 const OrderLifecycleFeeKind lifecycle_kind, const WorkingOrder *lifecycle_before,
                 const bool defer_lifecycle_fee, const std::span<const Money> reserve_amounts,
-                const CapitalReservationRemainderPolicy remainder_policy) {
+                const CapitalReservationRemainderPolicy remainder_policy,
+                const std::optional<RiskCandidateSource> candidate_source) {
             using Outcome = RiskSubmissionResult;
             if (const auto alias = batch_intent_aliases_.find(key);
                 alias != batch_intent_aliases_.end()) {
@@ -421,7 +504,10 @@ namespace orvyquant {
                                          OrderSubmissionError::InvalidEffectiveRequest);
             }
             const auto assessed_risk = evaluate_hard_risk(
-                    RiskCandidate{.source = key, .request = effective}, now);
+                    RiskCandidate{
+                            .source = candidate_source.value_or(RiskCandidateSource{key}),
+                            .request = effective},
+                    now);
             if (!assessed_risk) {
                 return Outcome::failure(assessed_risk.error());
             }
