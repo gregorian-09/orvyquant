@@ -698,19 +698,25 @@ namespace orvyquant {
          *                through the call, including during allocation callbacks.
          * @return The admission receipt or submission error.
          * @throws std::bad_alloc If order or tracking storage cannot be allocated.
+         * @note When accounting uses a fee model implementing
+         *       `FeeReserveEstimateModel`, its nonnegative fee estimate is
+         *       reserved atomically with admission.
          */
         [[nodiscard]] RiskSubmissionResult
         submit(OrderSubmissionId key, const OrderRequest &request) const;
 
         /**
-         * @brief Submits an order while atomically holding caller-supplied reserves.
+         * @brief Submits an order while atomically holding capital and fee reserves.
          * @param key Caller-assigned submission identity used for idempotent retries.
          * @param request Order instructions to validate and admit.
-         * @param reserve_amounts Nonnegative per-currency reserves for the admitted order.
+         * @param reserve_amounts Caller-proposed nonnegative capital reserves;
+         *        an accounting fee model's estimate is added separately.
          * @param remainder_policy Proportional open-quantity scaling or retention until terminal.
          * @return The admission receipt or a typed order/reservation error.
-         * @note Empty input means no capital is reserved; estimating reserves and
-         *       enforcing affordability remain caller responsibilities at this stage.
+         * @note Empty input means no caller-proposed capital is reserved. Fee
+         *       estimates are obtained from the active accounting model.
+         *       Estimating capital reserves and enforcing affordability remain
+         *       caller responsibilities at this stage.
          *       On an exact retry, the original admission and reserve proposal win;
          *       retry arguments do not replace committed state.
          */
@@ -1049,6 +1055,9 @@ namespace orvyquant {
             using LifecycleFeeHandler = Result<void, AccountingReplayError> (*)(
                     ExecutionReplayState &, void *, std::span<const OrderLifecycleFeeEvent>,
                     const ReplayContext &, LifecycleFeeFinalizer, const void *, std::size_t);
+            using FeeReserveEstimator =
+                    Result<std::vector<Money>, CapitalReservationError> (*)(
+                            const void *, const WorkingOrder &, MarketTimestamp);
 
             explicit ExecutionReplayState(PortfolioLedger *ledger) noexcept
                 : ledger_{ledger} {
@@ -1170,10 +1179,54 @@ namespace orvyquant {
                 return evaluate_hard_risk_(hard_risk_model_, candidate, snapshot);
             }
 
+            [[nodiscard]] Result<std::vector<Money>, CapitalReservationError>
+            estimate_fee_reserve(const WorkingOrder &order,
+                                 const MarketTimestamp as_of) const {
+                using Outcome =
+                        Result<std::vector<Money>, CapitalReservationError>;
+                if (fee_reserve_estimator_ == nullptr) {
+                    return Outcome::success(std::vector<Money>{});
+                }
+                return fee_reserve_estimator_(lifecycle_fee_model_, order, as_of);
+            }
+
             template <typename Model>
             void set_lifecycle_fee_model(Model &model) noexcept {
                 using Selected = std::remove_reference_t<Model>;
                 lifecycle_fee_model_ = &model;
+                if constexpr (FeeReserveEstimateModel<Selected>) {
+                    fee_reserve_estimator_ =
+                            [](const void *selected, const WorkingOrder &order,
+                               const MarketTimestamp as_of)
+                            -> Result<std::vector<Money>, CapitalReservationError> {
+                        using Estimate =
+                                Result<std::vector<Money>, CapitalReservationError>;
+                        try {
+                            const auto amounts =
+                                    static_cast<const Selected *>(selected)->estimate_reserve(
+                                            FeeReserveEstimateEvent{.order = order,
+                                                                    .as_of = as_of});
+                            std::vector<Money> copied;
+                            if constexpr (std::ranges::sized_range<decltype(amounts)>) {
+                                copied.reserve(std::ranges::size(amounts));
+                            }
+                            for (const auto amount : amounts) {
+                                if (amount.scaled_units() != 0) {
+                                    copied.push_back(amount);
+                                }
+                            }
+                            return Estimate::success(std::move(copied));
+                        } catch (const std::bad_alloc &) {
+                            return Estimate::failure(
+                                    CapitalReservationError::AllocationFailure);
+                        } catch (const std::length_error &) {
+                            return Estimate::failure(
+                                    CapitalReservationError::AllocationFailure);
+                        }
+                    };
+                } else {
+                    fee_reserve_estimator_ = nullptr;
+                }
                 lifecycle_fee_handler_ =
                         [](ExecutionReplayState &owner, void *selected,
                            const std::span<const OrderLifecycleFeeEvent> events,
@@ -1564,8 +1617,21 @@ namespace orvyquant {
                 if (event.available_at() != fee->posting_time) {
                     return Outcome::failure(LedgerError::FeePostingTimeMismatch);
                 }
+                std::optional<CapitalReservationBook::PreparedChange> staged_reserve;
+                if (const auto order_id = fee->order_id(); order_id &&
+                                                           fee->amount.scaled_units() > 0) {
+                    auto staged = reservations_.prepare_fee_settlement(*order_id, fee->amount);
+                    if (!staged) {
+                        return Outcome::failure(
+                                ExecutionReplayFailure::CapitalReservationFailed);
+                    }
+                    staged_reserve.emplace(std::move(staged).value());
+                }
                 if (const auto applied = ledger_->apply_fee(*fee); !applied) {
                     return Outcome::failure(applied.error());
+                }
+                if (staged_reserve) {
+                    staged_reserve->commit();
                 }
                 update_fee_visibility(*fee);
                 return Outcome::success();
@@ -2106,15 +2172,21 @@ namespace orvyquant {
                 if (!submission) {
                     return Outcome::failure(ApplyFillError::UnknownOrder);
                 }
-                std::optional<CapitalReservationBook::PreparedReservationTransition>
-                        reservation_release;
+                std::optional<CapitalReservationBook::PreparedChange> reservation_update;
                 if (!reservations_.for_order(id).empty()) {
-                    const std::array terminal_order_ids{id};
-                    auto staged_release = reservations_.prepare_release_many(terminal_order_ids);
-                    if (!staged_release) {
-                        return Outcome::failure(ApplyFillError::AdmissionInProgress);
+                    auto fee_estimate = estimate_fee_reserve(closure.after(), effective_at);
+                    if (!fee_estimate) {
+                        return Outcome::failure(
+                                ExecutionReplayFailure::CapitalReservationFailed);
                     }
-                    reservation_release.emplace(std::move(staged_release).value());
+                    auto staged_update = reservations_.prepare_replace_components(
+                            id, CapitalReservationBook::ReserveComponents{
+                                        .capital = {}, .fees = fee_estimate.value()});
+                    if (!staged_update) {
+                        return Outcome::failure(
+                                ExecutionReplayFailure::CapitalReservationFailed);
+                    }
+                    reservation_update.emplace(std::move(staged_update).value());
                 }
                 auto lifecycle_kind = OrderLifecycleFeeKind::CancellationEffective;
                 if (reason == OrderClosureReason::RunEnded) {
@@ -2141,8 +2213,8 @@ namespace orvyquant {
                         std::terminate();
                     }
                     closure.commit();
-                    if (reservation_release) {
-                        reservation_release->commit();
+                    if (reservation_update) {
+                        reservation_update->commit();
                     }
                     if (closure.update()) {
                         retire_expiry_order(id);
@@ -3112,15 +3184,28 @@ namespace orvyquant {
                         }
                     }
                 }
+                std::vector<Money> updated_fee_estimate;
+                std::optional<std::span<const Money>> updated_fee_amounts;
+                if (fee_reserve_estimator_ != nullptr) {
+                    auto estimate = estimate_fee_reserve(staged.after(), now);
+                    if (!estimate) {
+                        return Outcome::failure(
+                                ExecutionReplayFailure::CapitalReservationFailed);
+                    }
+                    updated_fee_estimate = std::move(estimate).value();
+                    updated_fee_amounts.emplace(
+                            std::span<const Money>{updated_fee_estimate});
+                }
                 std::optional<CapitalReservationBook::PreparedReservationTransition>
                         staged_reservation_releases;
                 if (!reserved_terminal_orders.empty() ||
-                    !reservations_.for_order(staged.after().id()).empty()) {
+                    !reservations_.for_order(staged.after().id()).empty() ||
+                    (updated_fee_amounts && !updated_fee_amounts->empty())) {
                     auto releases = reservations_.prepare_fill_transition(
                             staged.after().id(),
                             staged.before().open_quantity().scaled_units(),
                             staged.after().open_quantity().scaled_units(),
-                            reserved_terminal_orders);
+                            reserved_terminal_orders, updated_fee_amounts);
                     if (!releases) {
                         return Outcome::failure(
                                 ExecutionReplayFailure::CapitalReservationFailed);
@@ -3292,6 +3377,7 @@ namespace orvyquant {
             PortfolioLedger *ledger_{};
             void *lifecycle_fee_model_{};
             LifecycleFeeHandler lifecycle_fee_handler_{};
+            FeeReserveEstimator fee_reserve_estimator_{};
 
             [[nodiscard]] bool execution_eligible_at(
                     const OrderId id,

@@ -112,6 +112,17 @@ namespace {
                             .count = deferred_amount ? 2U : 1U};
         }
 
+        [[nodiscard]] std::span<const Money>
+        estimate_reserve(const FeeReserveEstimateEvent &event) const & noexcept {
+            if (!deferred_amount || deferred_amount->scaled_units() <= 0 ||
+                (is_terminal(event.order.status()) &&
+                 event.order.filled_quantity().scaled_units() == 0) ||
+                event.as_of >= deferred_at) {
+                return {};
+            }
+            return {&*deferred_amount, 1};
+        }
+
         void commit(
                 Proposal &&
                         proposal) noexcept { // NOLINT(cppcoreguidelines-rvalue-reference-param-not-moved):
@@ -123,10 +134,11 @@ namespace {
     };
 
     struct ReservationAuditGate {
-        std::array<std::int64_t, 2> *reserved_units{};
+        std::array<std::int64_t, 3> *reserved_units{};
         std::size_t *calls{};
-        [[nodiscard]] RiskAssessment assess(const RiskCandidate &,
+        [[nodiscard]] RiskAssessment assess(const RiskCandidate &candidate,
                                             const ExecutionRiskSnapshot &snapshot) const noexcept {
+            static_cast<void>(candidate);
             std::int64_t total = 0;
             static_cast<void>(snapshot.visit_reservations(
                     [&total](const CapitalReservation &reservation) noexcept {
@@ -202,11 +214,13 @@ namespace {
     bool accounted_partial_fill_updates_the_risk_snapshot() {
         constexpr auto one_share = must_have_value(Quantity::from_scaled_units(1));
         constexpr auto observer_key = OrderSubmissionId{.sequence = 2, .submitter = OrderSubmitterId{1}};
+        constexpr auto later_observer_key =
+                OrderSubmissionId{.sequence = 3, .submitter = OrderSubmitterId{1}};
         constexpr auto observer_request = must_have_value(
                 OrderRequest::market(stock, OrderSide::Buy, one_share));
         const auto reserve = must_have_value(Money::from_scaled_units(usd, 6'000, 2));
         const std::array reserves{reserve};
-        constexpr auto no_fee = must_have_value(Money::from_scaled_units(usd, 0, 2));
+        constexpr auto fee = must_have_value(Money::from_scaled_units(usd, 100, 2));
         const auto cash_model = [](const Fill &fill, const WorkingOrder &, const WorkingOrder &) {
             return trade_cash_per_share(fill);
         };
@@ -214,12 +228,14 @@ namespace {
         if (!ledger.open_cash_balance(opening_cash)) {
             return false;
         }
-        std::array<std::int64_t, 2> observed_reserves{};
+        std::array<std::int64_t, 3> observed_reserves{};
         std::size_t gate_calls = 0;
         const HardRiskGate gate{ReservationAuditGate{.reserved_units = &observed_reserves,
                                                      .calls = &gate_calls}};
-        ObservedFeeModel fees{no_fee};
-        bool accepted = false, partial_state_visible = false;
+        FlatPerOrderFeeModel fees{fee, commission, FlatPerOrderFeeTiming::FirstFill};
+        bool accepted = false;
+        bool partial_state_visible = false;
+        bool canceled = false;
         const auto replayed = replay_with_accounting(
                 feed, fill_one_share_at_market, cash_model, fees, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
@@ -237,15 +253,81 @@ namespace {
                         partial_state_visible = order &&
                                                 order->status() == OrderStatus::PartiallyFilled &&
                                                 order->open_quantity().scaled_units() == 1U &&
-                                                cash && cash->scaled_units() == 99'000 &&
+                                                cash && cash->scaled_units() == 98'900 &&
                                                 position && position->quantity().scaled_units() == 1U;
                         static_cast<void>(context.submit(observer_key, observer_request));
+                        canceled = context.cancel(
+                                                  OrderCancelRequestId{
+                                                          .sequence = 1,
+                                                          .submitter = OrderSubmitterId{1}},
+                                                  OrderId{1})
+                                           .has_value();
+                        static_cast<void>(context.submit(later_observer_key, observer_request));
                     }
                 },
                 0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
-        return replayed && accepted && partial_state_visible && gate_calls == 2U &&
-               observed_reserves == std::array<std::int64_t, 2>{0, 3'000};
+        return replayed && accepted && partial_state_visible && canceled && gate_calls == 3U &&
+               observed_reserves == std::array<std::int64_t, 3>{0, 3'000, 100};
     }
+
+    /** @brief Deferred fee posting releases its order reserve before strategy visibility. */
+    bool deferred_fee_posting_releases_its_reserve_before_strategy_callback() {
+        constexpr auto observer_key =
+                OrderSubmissionId{.sequence = 2, .submitter = OrderSubmitterId{1}};
+        constexpr auto later_observer_key =
+                OrderSubmissionId{.sequence = 3, .submitter = OrderSubmitterId{1}};
+        constexpr auto observer_request = must_have_value(
+                OrderRequest::market(stock, OrderSide::Buy, two_shares));
+        constexpr auto no_immediate_fee =
+                must_have_value(Money::from_scaled_units(usd, 0, 2));
+        constexpr auto deferred_amount =
+                must_have_value(Money::from_scaled_units(jpy, 100, 0));
+        constexpr auto opening_jpy =
+                must_have_value(Money::from_scaled_units(jpy, 1'000, 0));
+        constexpr auto expected_jpy =
+                must_have_value(Money::from_scaled_units(jpy, 900, 0));
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash) ||
+            !ledger.open_cash_balance(opening_jpy)) {
+            return false;
+        }
+        std::array<std::int64_t, 3> observed_reserves{};
+        std::size_t gate_calls = 0;
+        const HardRiskGate gate{ReservationAuditGate{.reserved_units = &observed_reserves,
+                                                     .calls = &gate_calls}};
+        ObservedFeeModel fees{no_immediate_fee, deferred_amount, deferred_fee_at};
+        bool submitted = false;
+        bool deferred_fee_visible = false;
+        const auto cash_model = [](const Fill &fill, const WorkingOrder &,
+                                   const WorkingOrder &) { return trade_cash(fill); };
+        const auto replayed = replay_with_accounting(
+                feed, fill_at_market, cash_model, fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (event.available_at() == accepted_at) {
+                        submitted = context.submit(submission, request).has_value();
+                    } else if (std::holds_alternative<Fill>(event.payload())) {
+                        const auto observer = context.submit(observer_key, observer_request);
+                        if (observer && must_have_value(observer).order_id) {
+                            static_cast<void>(context.cancel(
+                                    OrderCancelRequestId{.sequence = 1,
+                                                         .submitter = OrderSubmitterId{1}},
+                                    *must_have_value(observer).order_id));
+                        }
+                    } else if (const auto *fee = std::get_if<FeePosting>(&event.payload());
+                               fee != nullptr && fee->posting_time == deferred_fee_at) {
+                        const auto receipt = context.submit(later_observer_key, observer_request);
+                        const auto cash = context.cash(jpy);
+                        deferred_fee_visible = receipt.has_value() && cash &&
+                                               cash->scaled_units() == 900;
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
+        return replayed && submitted && deferred_fee_visible && fees.commits == 1 &&
+               gate_calls == 3 &&
+               observed_reserves == std::array<std::int64_t, 3>{0, 100, 0} &&
+               has_cash(ledger, expected_jpy);
+    }
+
     [[nodiscard]] bool is_ledger_error(const TradePostingError &error,
                                        const LedgerError expected) {
         const auto *ledger_error = std::get_if<LedgerError>(&error);
@@ -790,12 +872,6 @@ namespace {
         // standing quote has become stale; it must not increase committed fills.
         const bool passed = replayed && submitted && reported &&
                             policy.attempts == 3 && policy.commits == 1;
-        if (!passed) {
-            std::fprintf(stderr,
-                         "standing state: replay=%d submitted=%d reported=%d attempts=%u policy_commits=%u fee_commits=%zu\n",
-                         replayed.has_value(), submitted, reported, policy.attempts,
-                         policy.commits, fees.commits);
-        }
         return passed;
     }
 
@@ -804,7 +880,9 @@ namespace {
 int main() try {
     const auto check = [](const char *name, const bool passed) {
         if (!passed) {
-            std::fprintf(stderr, "Replay accounting check failed: %s\n", name);
+            std::fputs("Replay accounting check failed: ", stderr);
+            std::fputs(name, stderr);
+            std::fputc('\n', stderr);
         }
         return passed;
     };
@@ -825,6 +903,8 @@ int main() try {
         !check("market fill accounting", successful_replay_commits_accounting_before_strategy_observes_it(
                                                  feed, fill_at_market)) ||
         !check("accounted partial reserve update", accounted_partial_fill_updates_the_risk_snapshot()) ||
+        !check("deferred fee reserve release",
+               deferred_fee_posting_releases_its_reserve_before_strategy_callback()) ||
         !check("trade print accounting", successful_replay_commits_accounting_before_strategy_observes_it(
                                                  print_feed, print_policy)) ||
         !check("fee rollback", rejected_fee_rolls_back_trade_and_does_not_publish_a_fill()) ||

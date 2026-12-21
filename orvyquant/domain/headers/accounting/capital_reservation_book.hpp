@@ -359,6 +359,87 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Stages reduction of a reserved fee by one posted positive charge.
+         * @param order_id Order whose fee liability was posted.
+         * @param posted_fee Positive charge being settled; rebates do not consume reserves.
+         * @return A transaction preserving capital and releasing the settled fee amount.
+         */
+        [[nodiscard]] Result<PreparedChange, CapitalReservationError>
+        prepare_fee_settlement(const OrderId order_id, const Money posted_fee) {
+            using Outcome = Result<PreparedChange, CapitalReservationError>;
+            if (order_id == OrderId{}) {
+                return Outcome::failure(CapitalReservationError::InvalidOrder);
+            }
+            if (posted_fee.scaled_units() <= 0) {
+                return Outcome::success(
+                        PreparedChange{this, order_id, PreparedChange::Action::Noop});
+            }
+            if (mutation_active_) {
+                return Outcome::failure(CapitalReservationError::MutationInProgress);
+            }
+            const auto existing = entries_.find(order_id);
+            if (existing == entries_.end()) {
+                return Outcome::success(
+                        PreparedChange{this, order_id, PreparedChange::Action::Noop});
+            }
+            const auto fee = std::ranges::lower_bound(
+                    existing->second.fee_amounts, posted_fee.currency_id(), {},
+                    &Money::currency_id);
+            if (fee == existing->second.fee_amounts.end() ||
+                fee->currency_id() != posted_fee.currency_id()) {
+                return Outcome::success(
+                        PreparedChange{this, order_id, PreparedChange::Action::Noop});
+            }
+            if (fee->decimal_places() != posted_fee.decimal_places()) {
+                return Outcome::failure(CapitalReservationError::ScaleMismatch);
+            }
+
+            mutation_active_ = true;
+            const auto fail = [&](const CapitalReservationError error) {
+                mutation_active_ = false;
+                return Outcome::failure(error);
+            };
+            try {
+                auto capital = capital_component(existing->second);
+                if (!capital) {
+                    return fail(capital.error());
+                }
+                auto fees = existing->second.fee_amounts;
+                const auto staged_fee = std::ranges::lower_bound(
+                        fees, posted_fee.currency_id(), {}, &Money::currency_id);
+                if (posted_fee.scaled_units() >= staged_fee->scaled_units()) {
+                    fees.erase(staged_fee);
+                } else {
+                    const auto remaining = staged_fee->checked_subtract(posted_fee);
+                    if (!remaining) {
+                        return fail(CapitalReservationError::AmountOutOfRange);
+                    }
+                    *staged_fee = *remaining;
+                }
+                auto combined = fees.empty()
+                                        ? Result<std::vector<Money>, CapitalReservationError>::success(
+                                                  std::move(capital).value())
+                                        : combine_amounts(capital.value(), fees);
+                if (!combined) {
+                    return fail(combined.error());
+                }
+                if (combined.value().empty()) {
+                    return Outcome::success(PreparedChange{
+                            this, order_id, PreparedChange::Action::Erase});
+                }
+                ReservationEntry replacement{std::move(combined).value(), std::move(fees),
+                                             existing->second.remainder_policy};
+                return Outcome::success(PreparedChange{
+                        this, order_id, PreparedChange::Action::Replace,
+                        std::move(replacement)});
+            } catch (const std::bad_alloc &) {
+                return fail(CapitalReservationError::AllocationFailure);
+            } catch (const std::length_error &) {
+                return fail(CapitalReservationError::AllocationFailure);
+            }
+        }
+
+        /**
          * @brief Stages a partial-fill reserve update and related terminal releases.
          * @param order_id Order receiving the fill.
          * @param prior_open_quantity Open units before the committed fill.
@@ -409,8 +490,29 @@ namespace orvyquant {
                     mutation_active_ = false;
                     return Outcome::failure(CapitalReservationError::MissingReservation);
                 }
-                if (remaining_open_quantity != 0 && existing != entries_.end() &&
-                    !std::ranges::binary_search(staged_releases, order_id)) {
+                const bool current_order_terminal =
+                        std::ranges::binary_search(staged_releases, order_id);
+                if (current_order_terminal && updated_fee_amounts &&
+                    !updated_fee_amounts->empty() && existing != entries_.end()) {
+                    auto fees = normalize_amounts(*updated_fee_amounts);
+                    if (!fees) {
+                        mutation_active_ = false;
+                        return Outcome::failure(fees.error());
+                    }
+                    std::erase_if(fees.value(), [](const Money amount) {
+                        return amount.scaled_units() == 0;
+                    });
+                    if (!fees.value().empty()) {
+                        const auto release = std::ranges::lower_bound(staged_releases, order_id);
+                        if (release != staged_releases.end() && *release == order_id) {
+                            staged_releases.erase(release);
+                        }
+                        replacement.emplace(ReservationEntry{
+                                fees.value(), fees.value(), existing->second.remainder_policy});
+                        update_order_id = order_id;
+                    }
+                } else if (remaining_open_quantity != 0 && existing != entries_.end() &&
+                           !current_order_terminal) {
                     const bool scale_capital =
                             existing->second.remainder_policy ==
                             CapitalReservationRemainderPolicy::ProportionalToOpenQuantity;

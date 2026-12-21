@@ -640,10 +640,24 @@ namespace orvyquant {
                 if (receipt && receipt.value().is_new && receipt.value().order_id) {
                     eligibility_reserved = false;
                     admitted_id = receipt.value().order_id;
+                    const auto after = orders_.find(*receipt.value().order_id);
+                    if (!after) {
+                        rollback_admission();
+                        return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
+                    }
+                    auto fee_estimate = estimate_fee_reserve(*after, now);
+                    if (!fee_estimate) {
+                        rollback_admission();
+                        return Outcome::failure(fee_estimate.error());
+                    }
                     std::optional<CapitalReservationBook::PreparedChange> staged_reservation;
-                    if (!reserve_amounts.empty()) {
-                        auto reservation = reservations_.prepare_replace(
-                                *receipt.value().order_id, reserve_amounts, remainder_policy);
+                    if (!reserve_amounts.empty() || !fee_estimate.value().empty()) {
+                        auto reservation = reservations_.prepare_replace_components(
+                                *receipt.value().order_id,
+                                CapitalReservationBook::ReserveComponents{
+                                        .capital = reserve_amounts,
+                                        .fees = fee_estimate.value()},
+                                remainder_policy);
                         if (!reservation) {
                             rollback_admission();
                             return Outcome::failure(reservation.error());
@@ -658,11 +672,6 @@ namespace orvyquant {
                         std::ranges::push_heap(expiry_heap_, EarlierExpiry{});
                     }
 
-                    const auto after = orders_.find(*receipt.value().order_id);
-                    if (!after) {
-                        rollback_admission();
-                        return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
-                    }
                     if (!defer_lifecycle_fee) {
                         const OrderLifecycleFeeEvent transition{
                                 .id = {.kind = lifecycle_kind, .source = key, .order_id = receipt.value().order_id},
