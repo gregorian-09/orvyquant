@@ -875,6 +875,213 @@ namespace {
         return passed;
     }
 
+    struct RejectExecutionCapital {
+        mutable std::size_t calls{};
+
+        [[nodiscard]] CapitalExecutionResult evaluate_execution(
+                const CapitalExecutionSnapshot &snapshot,
+                const CapitalExecutionCandidate &candidate) const noexcept {
+            static_cast<void>(snapshot);
+            ++calls;
+            return CapitalExecutionResult::success(CapitalExecutionDecision::reject(
+                    CapitalPolicyDiagnostic{
+                            .error = CapitalPolicyError::InsufficientExecutionCapital,
+                            .as_of = candidate.fill.executed_at(),
+                            .instrument_id = candidate.fill.instrument_id(),
+                            .currency_id = usd,
+                    }));
+        }
+    };
+
+    /** @brief Rejects a fill without committing its staged order, fees, or ledger changes. */
+    bool execution_capital_rejection_rolls_back_fill_and_preserves_order() {
+        constexpr std::array input{observation(accepted_at, price),
+                                   observation(executed_at, price)};
+        const auto policy = [](const ReplayEvent &event, const WorkingOrder &order,
+                               [[maybe_unused]] const MarketTimestamp accepted_at,
+                               const OrderAcceptanceCutoff,
+                               const ExecutionId execution) {
+            return Fill::from_execution(execution, order.id(), stock, order.request().side(),
+                                        price, order.open_quantity(), event.available_at());
+        };
+        const auto cash_model = [](const Fill &fill, const WorkingOrder &,
+                                   const WorkingOrder &) { return trade_cash(fill); };
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        ObservedFeeModel fees{must_have_value(Money::from_scaled_units(usd, 100, 2))};
+        RejectExecutionCapital capital;
+        std::optional<OrderId> accepted_order;
+        bool observed_unfilled = false;
+        const auto replayed = replay_with_accounting(
+                input, policy, cash_model, fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (event.available_at() == accepted_at) {
+                        const auto receipt = context.submit(submission, request);
+                        if (receipt) {
+                            accepted_order = must_have_value(receipt).order_id;
+                        }
+                    } else if (event.available_at() == executed_at) {
+                        const auto order = accepted_order ? context.order(*accepted_order)
+                                                          : std::nullopt;
+                        observed_unfilled = observed_unfilled ||
+                                            (order && order->status() == OrderStatus::Working &&
+                                             order->filled_quantity().scaled_units() == 0 &&
+                                             !context.position(stock) && fees.commits == 0 &&
+                                             ledger.cash(usd) == opening_cash);
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, detail::NoHardRiskGate{},
+                capital);
+        return replayed && accepted_order == OrderId{1} && observed_unfilled &&
+               capital.calls == 1 && fees.commits == 0 && !ledger.position(stock) &&
+               ledger.cash(usd) == opening_cash;
+    }
+
+    struct ReduceExecutionCapital {
+        mutable std::array<std::uint64_t, 2> quantities{};
+        mutable std::size_t calls{};
+
+        [[nodiscard]] CapitalExecutionResult evaluate_execution(
+                const CapitalExecutionSnapshot &,
+                const CapitalExecutionCandidate &candidate) const noexcept {
+            if (calls < quantities.size()) {
+                quantities.at(calls) = candidate.fill.quantity().scaled_units();
+            }
+            ++calls;
+            if (candidate.fill.quantity().scaled_units() > 1) {
+                return CapitalExecutionResult::success(CapitalExecutionDecision::reduce_to(
+                        must_have_value(Quantity::from_scaled_units(1))));
+            }
+            return CapitalExecutionResult::success(CapitalExecutionDecision::accept());
+        }
+    };
+
+    struct FullFillObservationPolicy {
+        [[nodiscard]] bool supports_time_in_force(const OrderRequest &) const noexcept {
+            return true;
+        }
+
+        [[nodiscard]] bool execution_attempt(
+                const ReplayEvent &event, const WorkingOrder &,
+                const MarketTimestamp accepted_at, const OrderAcceptanceCutoff) const noexcept {
+            return event.available_at() > accepted_at;
+        }
+
+        [[nodiscard]] std::optional<Fill> operator()(
+                const ReplayEvent &event, const WorkingOrder &order,
+                [[maybe_unused]] const MarketTimestamp accepted_at,
+                const OrderAcceptanceCutoff, const ExecutionId execution) const noexcept {
+            return Fill::from_execution(execution, order.id(), stock, order.request().side(),
+                                        price, order.open_quantity(), event.available_at());
+        }
+    };
+
+    /** @brief Recomputes fees and commits only the affordable quantity before canceling its remainder. */
+    bool execution_capital_reduction_rebuilds_exact_fill_transaction() {
+        constexpr std::array input{observation(accepted_at, price),
+                                   observation(executed_at, price)};
+        FullFillObservationPolicy policy;
+        const auto cash_model = [](const Fill &fill, const WorkingOrder &,
+                                   const WorkingOrder &) { return trade_cash_per_share(fill); };
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        ObservedFeeModel fees{must_have_value(Money::from_scaled_units(usd, 100, 2))};
+        ReduceExecutionCapital capital;
+        std::optional<OrderId> accepted_order;
+        bool observed_partial_close = false;
+        const auto replayed = replay_with_accounting(
+                input, policy, cash_model, fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (event.available_at() == accepted_at) {
+                        const auto receipt = context.submit(submission, request);
+                        if (receipt) {
+                            accepted_order = must_have_value(receipt).order_id;
+                        }
+                    }
+                    if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                        const auto order = accepted_order ? context.order(*accepted_order)
+                                                          : std::nullopt;
+                        const auto position = context.position(stock);
+                        observed_partial_close = fill->quantity().scaled_units() == 1 && order &&
+                                                 order->status() == OrderStatus::Canceled &&
+                                                 order->closure_reason() ==
+                                                         OrderClosureReason::CapitalPolicy &&
+                                                 position &&
+                                                 position->quantity().scaled_units() == 1;
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, detail::NoHardRiskGate{},
+                capital);
+        return replayed && accepted_order == OrderId{1} && observed_partial_close &&
+               capital.calls == 2 && capital.quantities.at(0) == 2 &&
+               capital.quantities.at(1) == 1 && fees.commits == 1 &&
+               ledger.cash(usd) == must_have_value(Money::from_scaled_units(usd, 98'900, 2));
+    }
+
+    /** @brief Cancels a FOK order when capital policy will only allow a partial fill. */
+    bool execution_capital_reduction_cancels_fill_or_kill_without_filling() {
+        constexpr std::array input{observation(accepted_at, price),
+                                   observation(executed_at, price)};
+        constexpr auto fok_request = must_have_value(OrderRequest::market(
+                stock, OrderSide::Buy, two_shares, OrderValidity::fill_or_kill()));
+        FullFillObservationPolicy policy;
+        const auto cash_model = [](const Fill &fill, const WorkingOrder &,
+                                   const WorkingOrder &) { return trade_cash(fill); };
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        ObservedFeeModel fees{must_have_value(Money::from_scaled_units(usd, 100, 2))};
+        ReduceExecutionCapital capital;
+        std::optional<OrderId> accepted_order;
+        std::optional<std::size_t> submission_error;
+        bool observed_capital_cancel = false;
+        bool observed_fill = false;
+        const auto replayed = replay_with_accounting(
+                input, policy, cash_model, fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (event.available_at() == accepted_at && !accepted_order) {
+                        const auto receipt = context.submit(submission, fok_request);
+                        if (receipt) {
+                            accepted_order = must_have_value(receipt).order_id;
+                        } else {
+                            submission_error = receipt.error().index();
+                        }
+                    }
+                    if (const auto *update = std::get_if<OrderUpdate>(&event.payload())) {
+                        const auto order = update->order_id()
+                                                   ? context.order(*update->order_id())
+                                                   : std::nullopt;
+                        observed_capital_cancel =
+                                observed_capital_cancel ||
+                                (update->order_id() == accepted_order &&
+                                 update->status() == OrderStatus::Canceled &&
+                                 update->closure_reason() == OrderClosureReason::CapitalPolicy &&
+                                 order && order->status() == OrderStatus::Canceled);
+                    }
+                    observed_fill = observed_fill || std::holds_alternative<Fill>(event.payload());
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, detail::NoHardRiskGate{},
+                capital);
+        const auto final_order = accepted_order ? ledger.position(stock) : std::nullopt;
+        const bool passed = replayed && accepted_order == OrderId{1} && observed_capital_cancel &&
+                            !observed_fill && capital.calls == 1 && fees.commits == 0 &&
+                            !final_order && ledger.cash(usd) == opening_cash;
+        if (!passed) {
+            std::fprintf(stderr,
+                         "FOK capital: replay=%d order=%d submit-error=%zu cancel=%d fill=%d calls=%zu fees=%zu position=%d cash=%d\n",
+                         replayed.has_value(), accepted_order == OrderId{1},
+                         submission_error.value_or(999), observed_capital_cancel, observed_fill,
+                         capital.calls, fees.commits, final_order.has_value(),
+                         ledger.cash(usd) == opening_cash);
+        }
+        return passed;
+    }
+
 } // namespace
 
 int main() try {
@@ -914,7 +1121,13 @@ int main() try {
         !check("flat fee timing", built_in_flat_fee_waits_for_the_configured_fill_transition()) ||
         !check("crossed quote handling", accounting_replay_skips_crossed_quotes_by_default()) ||
         !check("standing quote accounting", standing_arrival_commits_accounting_before_its_report()) ||
-        !check("standing quote rollback", standing_arrival_commits_accounting_before_its_report(true))) {
+        !check("standing quote rollback", standing_arrival_commits_accounting_before_its_report(true)) ||
+        !check("execution capital rejection",
+               execution_capital_rejection_rolls_back_fill_and_preserves_order()) ||
+        !check("execution capital reduction",
+               execution_capital_reduction_rebuilds_exact_fill_transaction()) ||
+        !check("capital-reduced FOK cancellation",
+               execution_capital_reduction_cancels_fill_or_kill_without_filling())) {
         return 1;
     }
     return 0;

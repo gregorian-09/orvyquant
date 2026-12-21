@@ -608,7 +608,7 @@ namespace orvyquant {
             std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
                          ExecutionReplayFailure, TradePostingError,
                          QuoteQualityDiagnostic, LifecycleReplayError,
-                         StopTriggerPolicyDiagnostic>;
+                         StopTriggerPolicyDiagnostic, CapitalPolicyDiagnostic>;
     using OrderBracketError =
             std::variant<OrderBracketIssue, OrderGroupError, OrderSubmissionError,
                          HardRiskGateError, RiskGateDecision, CapitalReservationError>;
@@ -1208,6 +1208,17 @@ namespace orvyquant {
 
             void set_hard_risk_gate([[maybe_unused]] const detail::NoHardRiskGate &gate) noexcept {}
 
+            template <CapitalExecutionPolicy CapitalPolicyType>
+            void set_execution_capital_policy(const CapitalPolicyType &policy) noexcept {
+                execution_capital_model_ = std::addressof(policy);
+                evaluate_execution_capital_ = [](const void *model,
+                                                 const CapitalExecutionSnapshot &snapshot,
+                                                 const CapitalExecutionCandidate &candidate) {
+                    return static_cast<const CapitalPolicyType *>(model)->evaluate_execution(
+                            snapshot, candidate);
+                };
+            }
+
             [[nodiscard]] Result<RiskGateDecision, HardRiskGateError>
             evaluate_hard_risk(const RiskCandidate &candidate,
                                const MarketTimestamp as_of) const {
@@ -1222,6 +1233,17 @@ namespace orvyquant {
                 const ExecutionRiskSnapshot snapshot{as_of, ledger_, std::addressof(orders_),
                                                      std::addressof(reservations_)};
                 return evaluate_hard_risk_(hard_risk_model_, candidate, snapshot);
+            }
+
+            [[nodiscard]] CapitalExecutionResult evaluate_execution_capital(
+                    const CapitalExecutionSnapshot &snapshot,
+                    const CapitalExecutionCandidate &candidate) const {
+                if (evaluate_execution_capital_ == nullptr) {
+                    return CapitalExecutionResult::success(
+                            CapitalExecutionDecision::accept());
+                }
+                return evaluate_execution_capital_(execution_capital_model_, snapshot,
+                                                   candidate);
             }
 
             [[nodiscard]] Result<std::vector<Money>, CapitalReservationError>
@@ -1518,9 +1540,9 @@ namespace orvyquant {
                              &fee_model](const Fill &fill, const WorkingOrder &order,
                                          const ExecutionId execution,
                                          const OrderClosureReason cancel_reason) {
-                                return apply_accounted(fill, order, execution, event.available_at(),
-                                                       replay, cash_model, fee_model,
-                                                       cancel_reason);
+                                return apply_accounted_resolving_capital(
+                                        fill, order, execution, event.available_at(), replay,
+                                        cash_model, fee_model, cancel_reason);
                             },
                             [this, &event, &replay, &before_strategy] {
                                 if (auto fee = apply_fee_event(event); !fee) {
@@ -1567,8 +1589,9 @@ namespace orvyquant {
                          &fee_model](const Fill &fill, const WorkingOrder &order,
                                      const ExecutionId execution,
                                      const OrderClosureReason cancel_reason) {
-                            return apply_accounted(fill, order, execution, event.available_at(),
-                                                   replay, cash_model, fee_model, cancel_reason);
+                            return apply_accounted_resolving_capital(
+                                    fill, order, execution, event.available_at(), replay,
+                                    cash_model, fee_model, cancel_reason);
                         });
             }
 
@@ -2539,13 +2562,6 @@ namespace orvyquant {
                     if (!side) {
                         return Outcome::failure(ExecutionReplayFailure::InvalidFill);
                     }
-                    std::optional<Quantity> remainder;
-                    if (side->displayed_size) {
-                        remainder = side->displayed_size->checked_subtract(fill->quantity());
-                        if (!remainder) {
-                            return Outcome::failure(ExecutionReplayFailure::InvalidFill);
-                        }
-                    }
                     auto cancel_reason =
                             request.time_in_force() == TimeInForce::ImmediateOrCancel
                                     ? OrderClosureReason::TimeInForce
@@ -2560,8 +2576,20 @@ namespace orvyquant {
                         !applied) {
                         return applied;
                     }
+                    if (!last_fill_applied_) {
+                        continue;
+                    }
+                    const auto &committed_fill = last_applied_fill_ ? *last_applied_fill_ : *fill;
+                    std::optional<Quantity> remainder;
+                    if (side->displayed_size) {
+                        remainder = side->displayed_size->checked_subtract(
+                                committed_fill.quantity());
+                        if (!remainder) {
+                            return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                        }
+                    }
                     side->displayed_size = remainder;
-                    notify_fill_applied(policy, *fill);
+                    notify_fill_applied(policy, committed_fill);
                     ++last_execution_;
                 }
                 return Outcome::success();
@@ -2998,7 +3026,11 @@ namespace orvyquant {
                         !applied) {
                         return applied;
                     }
-                    notify_fill_applied(policy, *fill);
+                    if (!last_fill_applied_) {
+                        continue;
+                    }
+                    const auto &committed_fill = last_applied_fill_ ? *last_applied_fill_ : *fill;
+                    notify_fill_applied(policy, committed_fill);
                     ++last_execution_;
                     const auto after = orders_.find(order->id());
                     if (!after || is_terminal(after->status())) {
@@ -3036,6 +3068,9 @@ namespace orvyquant {
                             Model &fee_model,
                             OrderClosureReason cancel_reason = OrderClosureReason::None) {
                 using Outcome = Result<void, AccountingReplayError>;
+                last_fill_applied_ = true;
+                last_applied_fill_.reset();
+                capital_reduced_quantity_.reset();
                 const auto request = order.request();
                 const auto limit = request.limit_price();
                 const auto price = fill.price().scaled_units();
@@ -3337,6 +3372,138 @@ namespace orvyquant {
                     }
                 }
 
+                if (evaluate_execution_capital_ != nullptr) {
+                    auto &capital_cash = capital_cash_snapshot_;
+                    auto &capital_positions = capital_positions_snapshot_;
+                    auto &capital_reserves = capital_reserves_snapshot_;
+                    auto &capital_fees = capital_fees_snapshot_;
+                    capital_cash.clear();
+                    capital_positions.clear();
+                    capital_reserves.clear();
+                    capital_fees.clear();
+                    try {
+                        static_cast<void>(ledger_->visit_cash_balances([&](const CurrencyId &,
+                                                                           const Money amount) {
+                            capital_cash.push_back(amount);
+                        }));
+                        static_cast<void>(ledger_->visit_positions([&](const InstrumentId &,
+                                                                       const Position &position) {
+                            capital_positions.push_back(position);
+                        }));
+                        capital_reserves.reserve(reservations_.amount_count());
+                        const auto append_reservation =
+                                [&](const CapitalReservation &reservation) noexcept {
+                                    capital_reserves.push_back(reservation);
+                                };
+                        reservations_.visit(append_reservation);
+                    } catch (const std::bad_alloc &) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::AllocationFailure,
+                                .as_of = now,
+                                .instrument_id = fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    } catch (const std::length_error &) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::AllocationFailure,
+                                .as_of = now,
+                                .instrument_id = fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    }
+                    if (execution_fees.size() > capital_fees.max_size() ||
+                        lifecycle_due_fees.size() >
+                                capital_fees.max_size() - execution_fees.size()) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::AllocationFailure,
+                                .as_of = now,
+                                .instrument_id = fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    }
+                    try {
+                        capital_fees.reserve(execution_fees.size() +
+                                             lifecycle_due_fees.size());
+                        capital_fees.insert(capital_fees.end(), execution_fees.begin(),
+                                            execution_fees.end());
+                        capital_fees.insert(capital_fees.end(), lifecycle_due_fees.begin(),
+                                            lifecycle_due_fees.end());
+                    } catch (const std::bad_alloc &) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::AllocationFailure,
+                                .as_of = now,
+                                .instrument_id = fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    } catch (const std::length_error &) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::AllocationFailure,
+                                .as_of = now,
+                                .instrument_id = fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    }
+                    const InstrumentTermsRevision *active_terms = nullptr;
+                    if (terms_catalog_ != nullptr) {
+                        const auto selected = terms_catalog_->find(fill.instrument_id(), now, now);
+                        if (selected) {
+                            active_terms = selected.value();
+                        }
+                    }
+                    const auto capital_decision = evaluate_execution_capital(
+                            CapitalExecutionSnapshot{.as_of = now,
+                                                     .settled_cash = capital_cash,
+                                                     .positions = capital_positions,
+                                                     .reserves = capital_reserves},
+                            CapitalExecutionCandidate{.fill = fill,
+                                                      .trade_cash = cash_posting,
+                                                      .fees = capital_fees,
+                                                      .instrument_terms = active_terms});
+                    if (!capital_decision) {
+                        return Outcome::failure(capital_decision.error());
+                    }
+                    if ((capital_decision.value().action == CapitalExecutionAction::Accept ||
+                         capital_decision.value().action == CapitalExecutionAction::Reject) &&
+                        capital_decision.value().accepted_quantity) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::InvalidProposal,
+                                .as_of = now,
+                                .instrument_id = fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    }
+                    if (capital_decision.value().action == CapitalExecutionAction::Reject) {
+                        last_fill_applied_ = false;
+                        return Outcome::success();
+                    }
+                    if (capital_decision.value().action != CapitalExecutionAction::Accept &&
+                        capital_decision.value().action !=
+                                CapitalExecutionAction::ReduceAndCancelRemainder) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::InvalidProposal,
+                                .as_of = now,
+                                .instrument_id = fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    }
+                    if (capital_decision.value().action ==
+                        CapitalExecutionAction::ReduceAndCancelRemainder) {
+                        const auto accepted = capital_decision.value().accepted_quantity;
+                        if (!accepted || accepted->scaled_units() == 0 ||
+                            accepted->scaled_units() >= fill.quantity().scaled_units()) {
+                            return Outcome::failure(CapitalPolicyDiagnostic{
+                                    .error = CapitalPolicyError::InvalidProposal,
+                                    .as_of = now,
+                                    .instrument_id = fill.instrument_id(),
+                                    .currency_id = std::nullopt,
+                            });
+                        }
+                        capital_reduced_quantity_ = *accepted;
+                        last_fill_applied_ = false;
+                        return Outcome::success();
+                    }
+                }
+
                 const auto report = ReplayEvent::from_payload(fill, now);
                 if (!report) {
                     return Outcome::failure(ExecutionReplayFailure::InvalidFill);
@@ -3405,7 +3572,64 @@ namespace orvyquant {
                 if (!posted) {
                     return Outcome::failure(posted.error());
                 }
+                last_applied_fill_ = fill;
                 return Outcome::success();
+            }
+
+            template <CashPostingModel CashModel, FeeModel Model>
+            [[nodiscard]] Result<void, AccountingReplayError> apply_accounted_resolving_capital(
+                    const Fill &initial_fill, const WorkingOrder &order,
+                    const ExecutionId execution, const MarketTimestamp now,
+                    const ReplayContext &replay, CashModel &cash_model, Model &fee_model,
+                    const OrderClosureReason cancel_reason) {
+                using Outcome = Result<void, AccountingReplayError>;
+                auto reduced_fill = std::optional<Fill>{};
+                auto candidate = std::addressof(initial_fill);
+                auto effective_cancel_reason = cancel_reason;
+                constexpr std::size_t maximum_reductions = 32;
+                for (std::size_t attempt = 0; attempt <= maximum_reductions; ++attempt) {
+                    const auto applied = apply_accounted(
+                            *candidate, order, execution, now, replay, cash_model,
+                            fee_model, effective_cancel_reason);
+                    if (!applied || last_fill_applied_ || !capital_reduced_quantity_) {
+                        return applied;
+                    }
+                    if (order.request().time_in_force() == TimeInForce::FillOrKill) {
+                        return close_order<AccountingReplayError>(
+                                order.id(), false, OrderClosureReason::CapitalPolicy,
+                                now, now, replay);
+                    }
+                    if (attempt == maximum_reductions) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::InvalidProposal,
+                                .as_of = now,
+                                .instrument_id = initial_fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    }
+                    const auto next = Fill::from_execution(
+                            execution, order.id(), initial_fill.instrument_id(),
+                            initial_fill.side(), initial_fill.price(),
+                            *capital_reduced_quantity_, now);
+                    if (!next || next->quantity().scaled_units() == 0 ||
+                        next->quantity().scaled_units() >= candidate->quantity().scaled_units()) {
+                        return Outcome::failure(CapitalPolicyDiagnostic{
+                                .error = CapitalPolicyError::InvalidProposal,
+                                .as_of = now,
+                                .instrument_id = initial_fill.instrument_id(),
+                                .currency_id = std::nullopt,
+                        });
+                    }
+                    reduced_fill = *next;
+                    candidate = std::addressof(*reduced_fill);
+                    effective_cancel_reason = OrderClosureReason::CapitalPolicy;
+                }
+                return Outcome::failure(CapitalPolicyDiagnostic{
+                        .error = CapitalPolicyError::InvalidProposal,
+                        .as_of = now,
+                        .instrument_id = initial_fill.instrument_id(),
+                        .currency_id = std::nullopt,
+                });
             }
 
             struct BatchIntentAlias {
@@ -3423,6 +3647,18 @@ namespace orvyquant {
             std::map<OrderGroupId, OcoGroupState> oco_groups_;
             std::map<OrderId, OrderGroupId> order_groups_;
             std::map<OrderId, OrderGroupId> bracket_groups_by_parent_;
+            using ExecutionCapitalEvaluator = CapitalExecutionResult (*)(
+                    const void *, const CapitalExecutionSnapshot &,
+                    const CapitalExecutionCandidate &);
+            const void *execution_capital_model_{};
+            ExecutionCapitalEvaluator evaluate_execution_capital_{};
+            std::vector<Money> capital_cash_snapshot_;
+            std::vector<Position> capital_positions_snapshot_;
+            std::vector<CapitalReservation> capital_reserves_snapshot_;
+            std::vector<FeePosting> capital_fees_snapshot_;
+            bool last_fill_applied_{true};
+            std::optional<Fill> last_applied_fill_;
+            std::optional<Quantity> capital_reduced_quantity_;
             std::map<OrderGroupId, OrderId> bracket_parents_by_group_;
             std::map<OrderGroupId, BracketDefinition> bracket_definitions_;
             std::vector<std::uint64_t> eligibility_barriers_;
@@ -4045,6 +4281,8 @@ namespace orvyquant {
      * before risk checks.
      * @param hard_risk_gate Optional hard gate evaluated synchronously before order
      * ID assignment. Risk rejection returns diagnostics without mutating submission state.
+     * @param capital_policy Optional fill-time policy that accepts, rejects, or reduces
+     * candidate executions before their accounting transaction commits.
      * @return Success or the first replay, execution, order, or ledger failure.
      *
      * Fees effective at execution time commit atomically with trade cash and
@@ -4061,10 +4299,12 @@ namespace orvyquant {
     template <ReplayEventRange Events, typename Policy, typename CashModel,
               typename Model, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,
-              typename HardRiskGateType = detail::NoHardRiskGate>
+              typename HardRiskGateType = detail::NoHardRiskGate,
+              typename ExecutionCapitalPolicyType = UnrestrictedExecutionCapitalPolicy>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
+                 CapitalExecutionPolicy<ExecutionCapitalPolicyType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<Model>> &&
                  std::invocable<Handler &, const ReplayEvent &,
@@ -4087,7 +4327,8 @@ namespace orvyquant {
             ValidationPolicy &&order_validation = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                   // validator is reused per order.
             {},
-            const HardRiskGateType &hard_risk_gate = {}) {
+            const HardRiskGateType &hard_risk_gate = {},
+            const ExecutionCapitalPolicyType &capital_policy = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -4103,10 +4344,19 @@ namespace orvyquant {
             return Result<void, AccountingReplayError>::failure(
                     ExecutionReplayFailure::PolicyInUse);
         }
+        const detail::ReplayPolicyGuard capital_guard{capital_policy};
+        if (!capital_guard.acquired()) {
+            return Result<void, AccountingReplayError>::failure(
+                    ExecutionReplayFailure::PolicyInUse);
+        }
         detail::ExecutionReplayState state{&ledger, policy, input_capabilities,
                                            session_calendar, order_terms};
         state.set_order_validation(order_terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
+        if constexpr (!std::same_as<ExecutionCapitalPolicyType,
+                                    UnrestrictedExecutionCapitalPolicy>) {
+            state.set_execution_capital_policy(capital_policy);
+        }
         return detail::run_scheduled_replay<AccountingReplayError>(
                 std::forward<Events>(events),
                 [&](const ReplayEvent &event, const ReplayContext &replay) {

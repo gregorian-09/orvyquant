@@ -31,7 +31,8 @@ namespace orvyquant {
         InstrumentLifecycle,
         RunEnded,
         OcoGroup,
-        Replacement
+        Replacement,
+        CapitalPolicy
     };
 
     /// Returns whether the lifecycle has ended for this order.

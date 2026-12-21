@@ -657,6 +657,16 @@ namespace orvyquant {
             }
         }
 
+        /// Returns the number of committed per-currency reservation rows.
+        [[nodiscard]] std::size_t amount_count() const noexcept {
+            auto count = std::size_t{};
+            for (const auto &[order_id, amounts] : entries_) {
+                static_cast<void>(order_id);
+                count += amounts.amounts.size();
+            }
+            return count;
+        }
+
         /**
          * @brief Copies committed reserves into the flat format used by capital snapshots.
          * @return Reservations sorted by order ID, then currency ID.
