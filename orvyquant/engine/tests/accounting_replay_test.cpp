@@ -1,6 +1,9 @@
 #include "orvyquant/domain/headers/accounting/flat_per_order_fee_model.hpp"
 #include "orvyquant/domain/headers/execution/fresh_standing_quote.hpp"
 #include "orvyquant/domain/headers/execution/next_trade_print.hpp"
+#include "orvyquant/domain/headers/orders/position_target_registry.hpp"
+#include "orvyquant/domain/headers/orders/quantity_target_reconciliation.hpp"
+#include "orvyquant/domain/headers/orders/target_order_template.hpp"
 #include "orvyquant/domain/tests/test_support.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
 
@@ -1082,6 +1085,392 @@ namespace {
         return passed;
     }
 
+    struct TargetRiskReduction {
+        PositionTargetKey expected_target;
+        Quantity maximum_quantity;
+        std::size_t *evaluations{};
+        bool *source_and_time_valid{};
+
+        [[nodiscard]] RiskAssessment assess(
+                const RiskCandidate &candidate,
+                const ExecutionRiskSnapshot &snapshot) const noexcept {
+            ++*evaluations;
+            const auto *source = std::get_if<PositionTargetKey>(&candidate.source);
+            *source_and_time_valid = *source_and_time_valid && source != nullptr &&
+                                     *source == expected_target && snapshot.as_of() == accepted_at;
+            return RiskAssessment::reduce_to(
+                    maximum_quantity,
+                    RiskDiagnostic{.constraint_id = RiskConstraintId{1},
+                                   .reason_code = RiskReasonCode{1}});
+        }
+    };
+
+    struct TargetCapitalReduction {
+        mutable std::array<std::uint64_t, 2> candidate_quantities{};
+        mutable std::array<std::int64_t, 2> candidate_fees{};
+        mutable std::size_t evaluations{};
+
+        [[nodiscard]] CapitalExecutionResult evaluate_execution(
+                const CapitalExecutionSnapshot &,
+                const CapitalExecutionCandidate &candidate) const noexcept {
+            if (evaluations < candidate_quantities.size()) {
+                candidate_quantities.at(evaluations) =
+                        candidate.fill.quantity().scaled_units();
+                candidate_fees.at(evaluations) = candidate.fees.empty()
+                                                         ? 0
+                                                         : candidate.fees.front().amount.scaled_units();
+            }
+            ++evaluations;
+            if (candidate.fill.quantity().scaled_units() > 1) {
+                constexpr auto one = must_have_value(Quantity::from_scaled_units(1));
+                return CapitalExecutionResult::success(CapitalExecutionDecision::reduce_to(one));
+            }
+            return CapitalExecutionResult::success(CapitalExecutionDecision::accept());
+        }
+    };
+
+    struct QuantityFeeModel {
+        struct Proposal {
+            FeePosting posting;
+            std::uint64_t quantity_units{};
+
+            [[nodiscard]] std::span<const FeePosting> postings() const noexcept {
+                return {&posting, 1};
+            }
+        };
+
+        mutable std::array<std::uint64_t, 2> prepared_quantities{};
+        mutable std::size_t prepare_count{};
+        std::uint64_t committed_quantity{};
+        std::int64_t committed_fee{};
+        std::size_t commit_count{};
+
+        [[nodiscard]] Proposal prepare(const FeeModelEvent &event) const {
+            const auto quantity = event.fill.quantity().scaled_units();
+            if (prepare_count < prepared_quantities.size()) {
+                prepared_quantities.at(prepare_count) = quantity;
+            }
+            ++prepare_count;
+            const auto amount = Money::from_scaled_units(
+                    usd, static_cast<std::int64_t>(quantity) * 100, 2);
+            return Proposal{
+                    .posting = FeePosting{
+                            .amount = must_have_value(amount),
+                            .posting_time = event.fill.executed_at(),
+                            .attribution = event.fill.order_id(),
+                            .category_id = commission,
+                    },
+                    .quantity_units = quantity,
+            };
+        }
+
+        void commit(Proposal &&proposal) noexcept {
+            ++commit_count;
+            committed_quantity = proposal.quantity_units;
+            committed_fee = proposal.posting.amount.scaled_units();
+        }
+    };
+
+    /** @brief Connects target reconciliation, risk, retries, capital reduction, fees, and accounting. */
+    bool target_risk_and_capital_reduction_commit_one_exact_fill() {
+        constexpr auto target_owner = must_have_value(TargetOwner::account(AccountId{7}));
+        constexpr auto target_key = must_have_value(
+                PositionTargetKey::make(IntentProducerId{3}, target_owner, PositionTargetId{11}));
+        constexpr auto revision = must_have_value(IntentRevision::from_value(2));
+        constexpr auto timing = must_have_value(TargetIntentTiming::make(
+                IntentTimes{.known_at = accepted_at, .effective_at = accepted_at}));
+        constexpr auto four = must_have_value(Quantity::from_scaled_units(4));
+        constexpr auto two = must_have_value(Quantity::from_scaled_units(2));
+        constexpr auto desired = must_have_value(
+                PositionTarget::make(stock, PositionSide::Long, four));
+        constexpr PositionTargetIntent intent{target_key, revision, timing, desired};
+        constexpr auto profile = must_have_value(ExecutionProfileId::from_value(12));
+        constexpr auto order_template = must_have_value(
+                MarketTargetOrderTemplate::make(OrderValidity::good_till_canceled(), profile));
+        constexpr OrderSubmissionId child_key{.sequence = 42, .submitter = OrderSubmitterId{9}};
+        constexpr auto input = std::array{observation(accepted_at, price),
+                                          observation(executed_at, price)};
+
+        PositionTargetRegistry targets;
+        const Position flat_position{stock};
+        std::size_t risk_evaluations = 0;
+        bool source_and_time_valid = true;
+        const HardRiskGate risk_gate{TargetRiskReduction{.expected_target = target_key,
+                                                        .maximum_quantity = two,
+                                                        .evaluations = &risk_evaluations,
+                                                        .source_and_time_valid =
+                                                                &source_and_time_valid}};
+        FullFillObservationPolicy execution;
+        TargetCapitalReduction capital;
+        QuantityFeeModel fees;
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        constexpr auto cash_per_share = std::int64_t{1'000};
+        const auto cash_model = [](const Fill &fill, const WorkingOrder &,
+                                   const WorkingOrder &) {
+            const auto units = -cash_per_share *
+                               static_cast<std::int64_t>(fill.quantity().scaled_units());
+            return CashPosting{.amount = must_have_value(Money::from_scaled_units(usd, units, 2)),
+                               .source = fill.execution_id(),
+                               .posting_time = fill.executed_at()};
+        };
+        std::optional<TargetOrderAdmissionReceipt> first_receipt;
+        bool retry_was_idempotent = false;
+        bool fill_was_exact_and_visible = false;
+        std::size_t fill_reports = 0;
+        const auto replayed = replay_with_accounting(
+                input, execution, cash_model, fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (event.available_at() == accepted_at && !first_receipt) {
+                        const auto recorded = targets.submit(intent);
+                        const auto active = targets.active_target(target_key, context.now());
+                        if (!recorded || !active) {
+                            return;
+                        }
+                        const auto delta = reconcile_quantity_target(active->target,
+                                                                     flat_position, {});
+                        if (!delta || !delta.value()) {
+                            return;
+                        }
+                        const auto candidate = create_target_order_candidate(
+                                order_template, *active, *delta.value());
+                        if (!candidate) {
+                            return;
+                        }
+                        const auto first = context.submit_target_candidate(
+                                candidate.value(), profile, child_key);
+                        if (!first || !first.value().admission.order_id) {
+                            return;
+                        }
+                        first_receipt = first.value();
+                        const auto retry = context.submit_target_candidate(
+                                candidate.value(), profile, child_key);
+                        retry_was_idempotent = retry && !retry.value().admission.is_new &&
+                                               retry.value().admission.order_id ==
+                                                       first_receipt->admission.order_id;
+                    }
+                    if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                        ++fill_reports;
+                        const auto order = first_receipt && first_receipt->admission.order_id
+                                                   ? context.order(*first_receipt->admission.order_id)
+                                                   : std::nullopt;
+                        const auto position = context.position(stock);
+                        fill_was_exact_and_visible =
+                                fill->quantity() == must_have_value(Quantity::from_scaled_units(1)) &&
+                                order && order->status() == OrderStatus::Canceled &&
+                                order->closure_reason() == OrderClosureReason::CapitalPolicy &&
+                                position && position->side() == PositionSide::Long &&
+                                position->quantity().scaled_units() == 1;
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, risk_gate, capital);
+        const auto expected_cash = must_have_value(Money::from_scaled_units(usd, 98'900, 2));
+        return replayed && first_receipt && first_receipt->admission.is_new &&
+               first_receipt->admission.order_id == OrderId{1} && first_receipt->child_link &&
+               first_receipt->child_link->candidate().request().quantity() == two &&
+               retry_was_idempotent && source_and_time_valid && risk_evaluations == 1 &&
+               capital.evaluations == 2 && capital.candidate_quantities.at(0) == 2 &&
+               capital.candidate_quantities.at(1) == 1 && capital.candidate_fees.at(0) == 200 &&
+               capital.candidate_fees.at(1) == 100 && fees.prepare_count == 2 &&
+               fees.prepared_quantities.at(0) == 2 && fees.prepared_quantities.at(1) == 1 &&
+               fees.commit_count == 1 && fees.committed_quantity == 1 &&
+               fees.committed_fee == 100 && fill_reports == 1 && fill_was_exact_and_visible &&
+               ledger.cash(usd) == expected_cash;
+    }
+
+    struct SharedCashCapitalAudit {
+        mutable std::array<OrderId, 3> evaluated_orders{};
+        mutable std::array<std::size_t, 3> reservation_counts{};
+        mutable std::array<std::int64_t, 3> reservation_totals{};
+        mutable std::size_t evaluations{};
+
+        [[nodiscard]] CapitalExecutionResult evaluate_execution(
+                const CapitalExecutionSnapshot &snapshot,
+                const CapitalExecutionCandidate &candidate) const noexcept {
+            if (evaluations >= evaluated_orders.size()) {
+                return CapitalExecutionResult::failure(CapitalPolicyDiagnostic{
+                        .error = CapitalPolicyError::InvalidCandidate,
+                        .as_of = snapshot.as_of,
+                        .instrument_id = candidate.fill.instrument_id(),
+                        .currency_id = usd,
+                });
+            }
+            evaluated_orders.at(evaluations) = candidate.fill.order_id();
+            reservation_counts.at(evaluations) = snapshot.reserves.size();
+            for (const auto &reservation : snapshot.reserves) {
+                reservation_totals.at(evaluations) += reservation.amount.scaled_units();
+            }
+            ++evaluations;
+            return CashOnlyCapitalPolicy::evaluate_execution(snapshot, candidate);
+        }
+    };
+
+    /** @brief Direct intent admission, shared reserves, cancellation, and capital retry compose. */
+    bool shared_reserves_recover_after_cancellation_in_accounted_batch_replay() {
+        constexpr auto one_share = must_have_value(Quantity::from_scaled_units(1));
+        constexpr auto order = must_have_value(
+                OrderRequest::market(stock, OrderSide::Buy, one_share));
+        constexpr OrderSubmissionId first_key{.sequence = 81, .submitter = OrderSubmitterId{9}};
+        constexpr OrderSubmissionId second_key{.sequence = 82, .submitter = OrderSubmitterId{9}};
+        constexpr OrderCancelRequestId cancel_key{.sequence = 83, .submitter = OrderSubmitterId{9}};
+        constexpr IntentTimes timing{.known_at = accepted_at, .effective_at = accepted_at};
+        constexpr auto input = std::array{observation(accepted_at, price),
+                                          observation(executed_at, price),
+                                          observation(second_fill_at, price)};
+        constexpr auto initial_cash = must_have_value(Money::from_scaled_units(usd, 1'500, 2));
+        constexpr auto each_reserve = must_have_value(Money::from_scaled_units(usd, 600, 2));
+        constexpr auto later_cash = must_have_value(Money::from_scaled_units(usd, 400, 2));
+        const std::array intents{
+                DirectOrderIntent{.submission_id = first_key, .timing = timing, .request = order},
+                DirectOrderIntent{.submission_id = second_key, .timing = timing, .request = order},
+        };
+        const std::array reserve_amounts{each_reserve};
+        const std::array reservations{
+                OrderCapitalReservationProposal{.submission_id = first_key,
+                                                .amounts = reserve_amounts},
+                OrderCapitalReservationProposal{.submission_id = second_key,
+                                                .amounts = reserve_amounts},
+        };
+
+        FullFillObservationPolicy execution;
+        SharedCashCapitalAudit capital;
+        ObservedFeeModel fees{must_have_value(Money::from_scaled_units(usd, 100, 2))};
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(initial_cash)) {
+            return false;
+        }
+        const auto cash_model = [](const Fill &fill, const WorkingOrder &,
+                                   const WorkingOrder &) {
+            const auto units = -std::int64_t{1'000} *
+                               static_cast<std::int64_t>(fill.quantity().scaled_units());
+            return CashPosting{.amount = must_have_value(Money::from_scaled_units(usd, units, 2)),
+                               .source = fill.execution_id(),
+                               .posting_time = fill.executed_at()};
+        };
+        std::optional<OrderId> first_order;
+        std::optional<OrderId> second_order;
+        bool batch_retry_is_idempotent = false;
+        bool rejection_preserved_shared_state = false;
+        bool checked_rejected_attempt = false;
+        bool both_orders_working_after_reject = false;
+        bool cash_unchanged_after_reject = false;
+        bool no_position_after_reject = false;
+        bool no_fee_committed_after_reject = false;
+        int observed_first_status = -1;
+        int observed_second_status = -1;
+        bool second_cancelled = false;
+        bool final_fill_visible = false;
+        std::size_t fill_reports = 0;
+        const auto replayed = replay_with_accounting(
+                input, execution, cash_model, fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (event.available_at() == accepted_at && !first_order) {
+                        const auto batch = context.submit_intent_batch_reserved(
+                                intents, reservations, {}, {});
+                        const auto retry = context.submit_intent_batch_reserved(
+                                intents, reservations, {}, {});
+                        if (!batch || !retry || batch.value().submissions.size() != 2U ||
+                            retry.value().submissions.size() != 2U) {
+                            return;
+                        }
+                        const auto &first = batch.value().submissions.at(0).result;
+                        const auto &second = batch.value().submissions.at(1).result;
+                        if (!first || !second || !first.value().order_id ||
+                            !second.value().order_id) {
+                            return;
+                        }
+                        first_order = *first.value().order_id;
+                        second_order = *second.value().order_id;
+                        batch_retry_is_idempotent =
+                                !retry.value().submissions.at(0).result.value().is_new &&
+                                !retry.value().submissions.at(1).result.value().is_new &&
+                                retry.value().submissions.at(0).result.value().order_id ==
+                                        first_order &&
+                                retry.value().submissions.at(1).result.value().order_id ==
+                                        second_order;
+                    }
+                    if (event.available_at() == executed_at && second_order &&
+                        !checked_rejected_attempt) {
+                        checked_rejected_attempt = true;
+                        const auto first_state = first_order ? context.order(*first_order)
+                                                             : std::nullopt;
+                        const auto second_state = context.order(*second_order);
+                        const auto cash = context.cash(usd);
+                        observed_first_status = first_state
+                                                        ? static_cast<int>(first_state->status())
+                                                        : -1;
+                        observed_second_status = second_state
+                                                         ? static_cast<int>(second_state->status())
+                                                         : -1;
+                        both_orders_working_after_reject =
+                                first_state && second_state &&
+                                first_state->status() == OrderStatus::Working &&
+                                second_state->status() == OrderStatus::Working;
+                        cash_unchanged_after_reject = cash && *cash == initial_cash;
+                        no_position_after_reject = !context.position(stock);
+                        no_fee_committed_after_reject = fees.commits == 0;
+                        rejection_preserved_shared_state =
+                                both_orders_working_after_reject && cash_unchanged_after_reject &&
+                                no_position_after_reject && no_fee_committed_after_reject;
+                        const auto canceled = context.cancel(cancel_key, *second_order);
+                        second_cancelled = canceled &&
+                                           canceled.value().result == OrderCancelResult::Canceled;
+                    }
+                    if (const auto *update = std::get_if<OrderUpdate>(&event.payload());
+                        update && second_order && update->order_id() == second_order) {
+                        second_cancelled = second_cancelled &&
+                                           update->status() == OrderStatus::Canceled &&
+                                           update->closure_reason() == OrderClosureReason::UserRequest;
+                    }
+                    if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                        ++fill_reports;
+                        const auto order_after = first_order ? context.order(*first_order)
+                                                             : std::nullopt;
+                        const auto position = context.position(stock);
+                        final_fill_visible = fill->order_id() == first_order &&
+                                             order_after &&
+                                             order_after->status() == OrderStatus::Filled &&
+                                             position && position->quantity() == one_share;
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, detail::NoHardRiskGate{},
+                capital);
+        const bool passed = replayed && first_order == OrderId{1} && second_order == OrderId{2} &&
+               batch_retry_is_idempotent && checked_rejected_attempt && second_cancelled &&
+               final_fill_visible &&
+                            rejection_preserved_shared_state && capital.evaluations == 3U &&
+                            capital.evaluated_orders.at(0) == OrderId{1} &&
+                            capital.evaluated_orders.at(1) == OrderId{2} &&
+                            capital.evaluated_orders.at(2) == OrderId{1} &&
+                            capital.reservation_counts == std::array<std::size_t, 3>{2, 2, 1} &&
+                            capital.reservation_totals ==
+                                    std::array<std::int64_t, 3>{1'200, 1'200, 600} &&
+                            fees.commits == 1 && fill_reports == 1 &&
+                            ledger.cash(usd) == later_cash && ledger.position(stock) &&
+                            ledger.position(stock)->quantity() == one_share;
+        if (!passed) {
+            std::fprintf(stderr,
+                         "shared-capital: replay=%d ids=%d/%d retry=%d unchanged=%d parts=%d,%d,%d,%d statuses=%d,%d cancel=%d final=%d calls=%zu reserves=%zu,%zu,%zu totals=%lld,%lld,%lld fees=%zu fills=%zu cash=%d pos=%d\n",
+                         replayed.has_value(), first_order == OrderId{1},
+                         second_order == OrderId{2}, batch_retry_is_idempotent,
+                         rejection_preserved_shared_state, both_orders_working_after_reject,
+                         cash_unchanged_after_reject, no_position_after_reject,
+                         no_fee_committed_after_reject, observed_first_status,
+                         observed_second_status, second_cancelled,
+                         final_fill_visible, capital.evaluations,
+                         capital.reservation_counts.at(0), capital.reservation_counts.at(1),
+                         capital.reservation_counts.at(2),
+                         static_cast<long long>(capital.reservation_totals.at(0)),
+                         static_cast<long long>(capital.reservation_totals.at(1)),
+                         static_cast<long long>(capital.reservation_totals.at(2)),
+                         fees.commits, fill_reports, ledger.cash(usd) == later_cash,
+                         ledger.position(stock).has_value());
+        }
+        return passed;
+    }
+
 } // namespace
 
 int main() try {
@@ -1127,7 +1516,11 @@ int main() try {
         !check("execution capital reduction",
                execution_capital_reduction_rebuilds_exact_fill_transaction()) ||
         !check("capital-reduced FOK cancellation",
-               execution_capital_reduction_cancels_fill_or_kill_without_filling())) {
+               execution_capital_reduction_cancels_fill_or_kill_without_filling()) ||
+        !check("target-to-capital accounting integration",
+               target_risk_and_capital_reduction_commit_one_exact_fill()) ||
+        !check("shared-capital batch integration",
+               shared_reserves_recover_after_cancellation_in_accounted_batch_replay())) {
         return 1;
     }
     return 0;
