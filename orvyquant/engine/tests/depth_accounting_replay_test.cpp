@@ -125,6 +125,23 @@ namespace {
         }
     };
 
+    struct RejectDepthCapital {
+        mutable std::size_t calls{};
+
+        [[nodiscard]] CapitalExecutionResult evaluate_execution(
+                const CapitalExecutionSnapshot &,
+                const CapitalExecutionCandidate &candidate) const noexcept {
+            ++calls;
+            return CapitalExecutionResult::success(CapitalExecutionDecision::reject(
+                    CapitalPolicyDiagnostic{
+                            .error = CapitalPolicyError::InsufficientExecutionCapital,
+                            .as_of = candidate.fill.executed_at(),
+                            .instrument_id = candidate.fill.instrument_id(),
+                            .currency_id = currency,
+                    }));
+        }
+    };
+
     bool has_balances(const PortfolioLedger &ledger, const std::uint64_t held,
                       const std::int64_t cash) {
         const auto position = ledger.position(primary.instrument_id);
@@ -431,17 +448,73 @@ namespace {
         return true;
     }
 
+    /** @brief Rejected capital leaves a displayed depth unit available for a later attempt. */
+    bool rejected_depth_fill_does_not_consume_displayed_liquidity() {
+        constexpr std::array one_ask{
+                DepthLevel{.price = price(10'200), .displayed_size = quantity(1)}};
+        const DepthSnapshotView one_level{.bids = bids, .asks = one_ask};
+        constexpr std::array refresh_other_level{
+                DepthUpdate{BookSide::Ask, price(10'205), quantity(80)}};
+        const std::array feed{
+                depth(DepthFrame{.observation = one_level,
+                                 .timestamp = MarketTimestamp{10ms},
+                                 .book = primary},
+                      MarketTimestamp{10ms}),
+                probe(MarketTimestamp{12ms}),
+                depth(DepthFrame{.observation = std::span{refresh_other_level},
+                                 .timestamp = MarketTimestamp{13ms},
+                                 .book = primary},
+                      MarketTimestamp{13ms}),
+        };
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(money(initial_cash))) {
+            return false;
+        }
+        FeeModelFixture fees;
+        RejectDepthCapital capital;
+        bool submitted = false;
+        std::size_t fill_reports = 0;
+        const auto replayed = replay_with_depth_accounting(
+                feed, route, CarryForwardDepthReplenishment{}, cash_model, fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (std::holds_alternative<MarketEvent>(event.payload()) && !submitted) {
+                        submitted = context.submit(submission(1), buy(1)).has_value();
+                    }
+                    if (std::holds_alternative<Fill>(event.payload())) {
+                        ++fill_reports;
+                    }
+                },
+                0, {}, nullptr, DefaultOrderValidationPolicy{}, capital);
+        const bool passed = replayed && submitted && capital.calls == 2 && fill_reports == 0 &&
+                            fees.commits == 0 && !ledger.position(primary.instrument_id) &&
+                            ledger.cash(currency) == money(initial_cash);
+        if (!passed) {
+            std::print(stderr, "capital depth: replay={} submitted={} calls={} fills={} fees={} pos={} cash={}\n",
+                       replayed.has_value(), submitted, capital.calls, fill_reports,
+                       fees.commits, ledger.position(primary.instrument_id).has_value(),
+                       ledger.cash(currency) == money(initial_cash));
+        }
+        return passed;
+    }
+
 } // namespace
 
 int main() try {
-    if (!sweeps_visible_books_with_accounting(ResetDepthReplenishment{}, true) ||
-        !sweeps_visible_books_with_accounting(CarryForwardDepthReplenishment{},
-                                              false) ||
-        !keeps_first_fill_when_second_fill_fails() ||
-        !retries_unconsumed_level_after_commit_failure() ||
-        !grows_scratch_for_fills_and_reopens_refreshed_levels() ||
-        !respects_quality_on_arrival()) {
-        std::fputs("L2 sweep accounting or liquidity commit failed\n", stderr);
+    const auto check = [](const char *name, const bool passed) {
+        if (!passed) {
+            std::print(stderr, "Depth accounting check failed: {}\n", name);
+        }
+        return passed;
+    };
+    if (!check("reset replenishment",
+               sweeps_visible_books_with_accounting(ResetDepthReplenishment{}, true)) ||
+        !check("carry replenishment",
+               sweeps_visible_books_with_accounting(CarryForwardDepthReplenishment{}, false)) ||
+        !check("second fill rollback", keeps_first_fill_when_second_fill_fails()) ||
+        !check("retry unconsumed level", retries_unconsumed_level_after_commit_failure()) ||
+        !check("scratch and refresh", grows_scratch_for_fills_and_reopens_refreshed_levels()) ||
+        !check("quote quality", respects_quality_on_arrival()) ||
+        !check("capital rejection liquidity", rejected_depth_fill_does_not_consume_displayed_liquidity())) {
         return 1;
     }
     return 0;

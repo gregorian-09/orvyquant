@@ -40,11 +40,13 @@ namespace orvyquant {
     using DepthAccountingReplayError = std::variant<
             ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
             ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic,
-            LifecycleReplayError, StopTriggerPolicyDiagnostic, DepthReplayDiagnostic,
+            LifecycleReplayError, StopTriggerPolicyDiagnostic, CapitalPolicyDiagnostic,
+            DepthReplayDiagnostic,
             DepthSweepError, DepthQuoteDiagnostic, DepthReplenishmentDiagnostic>;
 
     namespace detail {
         using DepthAccountingOutcome = Result<void, DepthAccountingReplayError>;
+        using DepthSweepCommitResult = Result<Quantity, DepthAccountingReplayError>;
 
         template <typename... Errors>
         [[nodiscard]] DepthAccountingOutcome
@@ -242,13 +244,27 @@ namespace orvyquant {
                             }
                         }
                     } pending{inserted ? &levels_ : nullptr, entry};
-                    const auto next = entry->second.after_consumption(proposal.quantity);
+                    const auto applied = std::invoke(commit, proposal);
+                    if (!applied) {
+                        return DepthAccountingOutcome::failure(applied.error());
+                    }
+                    auto consumed = proposal.quantity;
+                    if constexpr (requires {
+                                      { applied.value() } -> std::same_as<Quantity>;
+                                  }) {
+                        consumed = applied.value();
+                        if (consumed.scaled_units() == 0) {
+                            return DepthAccountingOutcome::success();
+                        }
+                    }
+                    if (consumed.scaled_units() > proposal.quantity.scaled_units()) {
+                        return DepthAccountingOutcome::failure(DepthSweepError::LiquidityMismatch);
+                    }
+                    const bool capital_reduced = consumed != proposal.quantity;
+                    const auto next = entry->second.after_consumption(consumed);
                     if (!next) {
                         return DepthAccountingOutcome::failure(
                                 DepthSweepError::LiquidityMismatch);
-                    }
-                    if (const auto applied = std::invoke(commit, proposal); !applied) {
-                        return applied;
                     }
                     entry->second = *next;
                     pending.owner = nullptr;
@@ -259,6 +275,9 @@ namespace orvyquant {
                         cursor = levels[index - 1].price.scaled_units();
                     }
                     ++observed;
+                    if (capital_reduced) {
+                        return DepthAccountingOutcome::success();
+                    }
                 }
                 if (!levels.empty() && planned.value().unfilled.scaled_units() > 0) {
                     auto reachable_levels = levels;
@@ -319,6 +338,11 @@ namespace orvyquant {
             void set_order_validation(const InstrumentTermsCatalog *terms,
                                       ValidationPolicy &validation) noexcept {
                 execution_.set_order_validation(terms, validation);
+            }
+
+            template <CapitalExecutionPolicy CapitalPolicyType>
+            void set_execution_capital_policy(const CapitalPolicyType &policy) noexcept {
+                execution_.set_execution_capital_policy(policy);
             }
 
             template <DepthReplenishmentPolicy Replenishment, DepthOrderRouter Router,
@@ -519,18 +543,19 @@ namespace orvyquant {
                             ExecutionReplayFailure::InvalidFill);
                 }
                 auto remaining = executable->open_quantity();
+                execution_.last_fill_applied_ = true;
                 auto swept = liquidity.sweep(
                         *executable, DepthSweepBookView{.depth = *snapshot, .key = key},
                         buffer_,
-                        [&](const DepthFillProposal &proposal) -> DepthAccountingOutcome {
+                        [&](const DepthFillProposal &proposal) -> DepthSweepCommitResult {
                             auto &sequence = execution_.last_execution_;
                             if (sequence == std::numeric_limits<std::uint64_t>::max()) {
-                                return DepthAccountingOutcome::failure(
+                                return DepthSweepCommitResult::failure(
                                         ExecutionReplayFailure::ExecutionIdsExhausted);
                             }
                             const auto current = execution_.order(order->id());
                             if (!current) {
-                                return DepthAccountingOutcome::failure(
+                                return DepthSweepCommitResult::failure(
                                         ApplyFillError::UnknownOrder);
                             }
                             const bool final_proposal = remaining == proposal.quantity;
@@ -545,18 +570,30 @@ namespace orvyquant {
                             const auto fill = Fill::from_execution(
                                     execution, order->id(), key.instrument_id,
                                     order->request().side(), proposal.price, proposal.quantity, now);
-                            if (const auto posted =
-                                        execution_.apply_accounted(*fill, *current, execution, now,
-                                                                   replay, cash_model, fees, reason);
-                                !posted) {
-                                return depth_replay_failure(posted.error());
+                            const auto posted = execution_.apply_accounted_resolving_capital(
+                                    *fill, *current, execution, now, replay, cash_model,
+                                    fees, reason);
+                            if (!posted) {
+                                const auto failure = std::visit(
+                                        [](const auto &issue) {
+                                            return DepthAccountingReplayError{issue};
+                                        },
+                                        posted.error());
+                                return DepthSweepCommitResult::failure(failure);
                             }
-                            remaining = *remaining.checked_subtract(proposal.quantity);
+                            if (!execution_.last_fill_applied_) {
+                                return DepthSweepCommitResult::success(Quantity{});
+                            }
+                            const auto accepted_quantity = execution_.last_applied_fill_->quantity();
+                            remaining = *remaining.checked_subtract(accepted_quantity);
                             ++sequence;
-                            return DepthAccountingOutcome::success();
+                            return DepthSweepCommitResult::success(accepted_quantity);
                         });
                 if (!swept) {
                     return swept;
+                }
+                if (!execution_.last_fill_applied_) {
+                    return DepthAccountingOutcome::success();
                 }
                 if (order->request().time_in_force() == TimeInForce::ImmediateOrCancel) {
                     const auto after = execution_.order(id);
@@ -613,9 +650,11 @@ namespace orvyquant {
     template <ReplayEventRange Events, DepthOrderRouter Router,
               DepthReplenishmentPolicy Replenishment, typename CashModel,
               typename Model, typename Handler,
-              typename ValidationPolicy = DefaultOrderValidationPolicy>
+              typename ValidationPolicy = DefaultOrderValidationPolicy,
+              typename CapitalPolicyType = UnrestrictedExecutionCapitalPolicy>
         requires CashPostingModel<std::remove_reference_t<CashModel>> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
+                 CapitalExecutionPolicy<CapitalPolicyType> &&
                  FeeModel<std::remove_reference_t<Model>> &&
                  std::invocable<Handler &, const ReplayEvent &,
                                 const ExecutionReplayContext &>
@@ -637,7 +676,8 @@ namespace orvyquant {
             const InstrumentTermsCatalog *order_terms = nullptr,
             ValidationPolicy &&order_validation = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                   // replay state borrows this policy.
-            {}) {                                 // NOLINT(cppcoreguidelines-missing-std-forward): validation
+            {},
+            const CapitalPolicyType &capital_policy = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
                                                   // policy is borrowed by the replay state.
         using Outcome = detail::DepthAccountingOutcome;
         if (quote_quality.maximum_quote_age &&
@@ -648,8 +688,16 @@ namespace orvyquant {
         if (!validation_guard.acquired()) {
             return Outcome::failure(ExecutionReplayFailure::PolicyInUse);
         }
+        const detail::ReplayPolicyGuard capital_guard{capital_policy};
+        if (!capital_guard.acquired()) {
+            return Outcome::failure(ExecutionReplayFailure::PolicyInUse);
+        }
         detail::DepthAccountingReplay state{ledger, order_terms};
         state.set_order_validation(order_terms, order_validation);
+        if constexpr (!std::same_as<CapitalPolicyType,
+                                    UnrestrictedExecutionCapitalPolicy>) {
+            state.set_execution_capital_policy(capital_policy);
+        }
         return detail::run_scheduled_replay<DepthAccountingReplayError>(
                 std::forward<Events>(events),
                 [&](const ReplayEvent &event, const ReplayContext &replay) {
