@@ -20,6 +20,7 @@ namespace {
     constexpr CurrencyId eur{2};
     constexpr InstrumentId stock_id{10};
     constexpr MarketTimestamp decision_time{10s};
+    constexpr CashOnlyCapitalPolicy cash_policy{};
 
     static_assert(CapitalPolicy<CashOnlyCapitalPolicy>);
     static_assert(!CapitalPolicy<int>);
@@ -88,7 +89,7 @@ namespace {
         if (!snapshot) {
             return false;
         }
-        const auto proposal = CashOnlyCapitalPolicy::evaluate(snapshot.value(), capital_request);
+        const auto proposal = cash_policy.evaluate(snapshot.value(), capital_request);
         return proposal && proposal.value().buying_power == std::vector<Money>{money(usd, 80'000), money(eur, 45'000)} &&
                proposal.value().required_reserve.size() == estimate.size() &&
                proposal.value().required_reserve.at(0) == estimate.at(0) &&
@@ -96,6 +97,236 @@ namespace {
                cash.at(0) == money(usd, 100'000) && cash.at(1) == money(eur, 50'000) &&
                reservations.at(0).amount == money(usd, 20'000) &&
                positions.at(0).side() == PositionSide::Flat;
+    }
+
+    /** @brief Uses the latest eligible mark and rounds a buffered buy to its active tick. */
+    bool cash_only_sizes_marked_buys_with_configured_buffers() {
+        const std::array cash{money(usd, 500'000)};
+        const std::array positions{Position{stock_id}};
+        const std::array<CapitalReservation, 0> reservations{};
+        auto revision = stock_terms(stock_id, usd);
+        revision.terms.trading_rules.push_back(InstrumentTradingRules{
+                .effective_at = decision_time,
+                .effective_until = std::nullopt,
+                .tick_size = require_value(TickSize::from_increment(
+                        require_value(Price::from_scaled_units(5)))),
+                .quantity_increment = std::nullopt,
+        });
+        const std::array terms{revision};
+        const std::array marks{
+                CapitalMark{.instrument_id = stock_id,
+                            .price = require_value(Price::from_scaled_units(9'900)),
+                            .available_at = decision_time - 1s},
+                CapitalMark{.instrument_id = stock_id,
+                            .price = require_value(Price::from_scaled_units(10'001)),
+                            .available_at = decision_time},
+        };
+        const auto snapshot = CapitalSnapshot::make(
+                decision_time, cash, positions, reservations, terms, marks);
+        const auto quantity = require_value(Quantity::from_scaled_units(10));
+        const auto request = require_value(OrderRequest::market(stock_id, OrderSide::Buy, quantity));
+        const RiskCandidate candidate{
+                .source = OrderSubmissionId{.sequence = 1, .submitter = OrderSubmitterId{1}},
+                .request = request,
+        };
+        constexpr CashOnlyCapitalPolicy policy{CashOnlyCapitalPolicyConfig{
+                .account_buffer = CashPriceBuffer{.basis_points = 100, .ticks = 2},
+                .instrument_overrides = {},
+        }};
+        const auto result = snapshot
+                                    ? policy.evaluate(snapshot.value(), CapitalRequest{
+                                                                                .candidate = candidate,
+                                                                                .reserve_estimates = {},
+                                                                        })
+                                    : CapitalPolicyResult::failure(missing_capital_policy(stock_id, decision_time));
+        const std::array overrides{CashPriceBufferOverride{
+                .instrument_id = stock_id, .buffer = CashPriceBuffer{}}};
+        const CashOnlyCapitalPolicy override_policy{CashOnlyCapitalPolicyConfig{
+                .account_buffer = CashPriceBuffer{.basis_points = 100, .ticks = 2},
+                .instrument_overrides = overrides,
+        }};
+        const auto override_result =
+                snapshot ? override_policy.evaluate(snapshot.value(), CapitalRequest{
+                                                                              .candidate = candidate,
+                                                                              .reserve_estimates = {},
+                                                                      })
+                         : CapitalPolicyResult::failure(missing_capital_policy(stock_id, decision_time));
+        return result && result.value().required_reserve == std::vector<Money>{money(usd, 101'150)} &&
+               override_result &&
+               override_result.value().required_reserve == std::vector<Money>{money(usd, 100'050)} &&
+               marks.at(1).price == require_value(Price::from_scaled_units(10'001)) &&
+               cash.at(0) == money(usd, 500'000);
+    }
+
+    /** @brief Honors explicit budgets and finite limit prices without requiring a mark. */
+    bool cash_only_uses_explicit_budget_or_limit_price() {
+        const std::array cash{money(usd, 500'000)};
+        const std::array positions{Position{stock_id}};
+        const std::array<CapitalReservation, 0> reservations{};
+        const std::array terms{stock_terms(stock_id, usd)};
+        const auto snapshot = CapitalSnapshot::make(
+                decision_time, cash, positions, reservations, terms, std::span<const CapitalMark>{});
+        const auto quantity = require_value(Quantity::from_scaled_units(2));
+        const auto limit_price = require_value(Price::from_scaled_units(2'500));
+        const auto request = require_value(
+                OrderRequest::limit(stock_id, OrderSide::Buy, quantity, limit_price));
+        const RiskCandidate candidate{
+                .source = OrderSubmissionId{.sequence = 1, .submitter = OrderSubmitterId{1}},
+                .request = request,
+        };
+        const auto limit_result = snapshot
+                                          ? cash_policy.evaluate(
+                                                    snapshot.value(), CapitalRequest{
+                                                                              .candidate = candidate,
+                                                                              .reserve_estimates = {},
+                                                                      })
+                                          : CapitalPolicyResult::failure(missing_capital_policy(stock_id, decision_time));
+        const auto market = require_value(OrderRequest::market(stock_id, OrderSide::Buy, quantity));
+        const RiskCandidate market_candidate{
+                .source = OrderSubmissionId{.sequence = 2, .submitter = OrderSubmitterId{1}},
+                .request = market,
+        };
+        const std::array budget{money(usd, 7'500)};
+        const auto budget_result = snapshot
+                                           ? cash_policy.evaluate(
+                                                     snapshot.value(),
+                                                     CapitalRequest{.candidate = market_candidate,
+                                                                    .reserve_estimates = budget})
+                                           : CapitalPolicyResult::failure(missing_capital_policy(
+                                                     stock_id, decision_time));
+        return limit_result && limit_result.value().required_reserve == std::vector<Money>{money(usd, 5'000)} &&
+               budget_result && budget_result.value().required_reserve == std::vector<Money>{budget.at(0)};
+    }
+
+    /** @brief Rescales full-width price and quantity operands without overflowing their product. */
+    bool cash_only_scales_large_decimal_operands_exactly() {
+        constexpr auto maximum_units = std::numeric_limits<std::int64_t>::max();
+        constexpr auto maximum_quantity = std::numeric_limits<std::uint64_t>::max();
+        const std::array cash{require_value(Money::from_scaled_units(usd, 1'000, 0))};
+        const std::array positions{Position{stock_id}};
+        const std::array<CapitalReservation, 0> reservations{};
+        auto revision = stock_terms(stock_id, usd);
+        revision.terms.price_scale = require_value(PriceScale::from_decimal_places(18));
+        revision.terms.quantity_decimal_places = 18;
+        revision.family_terms = StockInstrumentTerms{
+                .shares = require_value(StockTerms::from_share_decimal_places(usd, 18)),
+                .listing_id = ListingId{1},
+                .venue_id = VenueId{1},
+        };
+        const std::array terms{revision};
+        const std::array mark{CapitalMark{
+                .instrument_id = stock_id,
+                .price = require_value(Price::from_scaled_units(maximum_units)),
+                .available_at = decision_time,
+        }};
+        const auto snapshot = CapitalSnapshot::make(
+                decision_time, cash, positions, reservations, terms, mark);
+        const auto quantity = require_value(Quantity::from_scaled_units(maximum_quantity));
+        const auto request = require_value(OrderRequest::market(stock_id, OrderSide::Buy, quantity));
+        const RiskCandidate candidate{
+                .source = OrderSubmissionId{.sequence = 1, .submitter = OrderSubmitterId{1}},
+                .request = request,
+        };
+        const auto result = snapshot
+                                    ? cash_policy.evaluate(snapshot.value(), CapitalRequest{
+                                                                                     .candidate = candidate,
+                                                                                     .reserve_estimates = {},
+                                                                             })
+                                    : CapitalPolicyResult::failure(missing_capital_policy(stock_id, decision_time));
+        if (!result || result.value().required_reserve !=
+                               std::vector<Money>{require_value(Money::from_scaled_units(usd, 171, 0))}) {
+            return false;
+        }
+        auto ordinary_terms = stock_terms(stock_id, usd);
+        const std::array ordinary_terms_range{ordinary_terms};
+        const std::array excessive_mark{CapitalMark{
+                .instrument_id = stock_id,
+                .price = require_value(Price::from_scaled_units(maximum_units)),
+                .available_at = decision_time,
+        }};
+        const auto excessive_snapshot = CapitalSnapshot::make(
+                decision_time, cash, positions, reservations, ordinary_terms_range, excessive_mark);
+        const auto excessive_request = require_value(
+                OrderRequest::market(stock_id, OrderSide::Buy, quantity));
+        const RiskCandidate excessive_candidate{
+                .source = OrderSubmissionId{.sequence = 2, .submitter = OrderSubmitterId{1}},
+                .request = excessive_request,
+        };
+        const auto excessive_result = excessive_snapshot
+                                              ? cash_policy.evaluate(
+                                                        excessive_snapshot.value(),
+                                                        CapitalRequest{
+                                                                .candidate = excessive_candidate,
+                                                                .reserve_estimates = {},
+                                                        })
+                                              : CapitalPolicyResult::failure(missing_capital_policy(
+                                                        stock_id, decision_time));
+        return !excessive_result &&
+               excessive_result.error().error == CapitalPolicyError::AmountOutOfRange;
+    }
+
+    /** @brief Rejects ambiguous marks, malformed overrides, and tick buffers without terms. */
+    bool cash_only_rejects_ambiguous_price_inputs() {
+        const std::array cash{money(usd, 500'000)};
+        const std::array positions{Position{stock_id}};
+        const std::array<CapitalReservation, 0> reservations{};
+        const std::array terms{stock_terms(stock_id, usd)};
+        const std::array ambiguous_marks{
+                CapitalMark{.instrument_id = stock_id,
+                            .price = require_value(Price::from_scaled_units(10'000)),
+                            .available_at = decision_time},
+                CapitalMark{.instrument_id = stock_id,
+                            .price = require_value(Price::from_scaled_units(10'100)),
+                            .available_at = decision_time},
+        };
+        const auto ambiguous_snapshot = CapitalSnapshot::make(
+                decision_time, cash, positions, reservations, terms, ambiguous_marks);
+        const auto quantity = require_value(Quantity::from_scaled_units(1));
+        const auto request = require_value(OrderRequest::market(stock_id, OrderSide::Buy, quantity));
+        const RiskCandidate candidate{
+                .source = OrderSubmissionId{.sequence = 1, .submitter = OrderSubmitterId{1}},
+                .request = request,
+        };
+        const auto ambiguous = ambiguous_snapshot
+                                       ? cash_policy.evaluate(
+                                                 ambiguous_snapshot.value(),
+                                                 CapitalRequest{.candidate = candidate,
+                                                                .reserve_estimates = {}})
+                                       : CapitalPolicyResult::failure(missing_capital_policy(
+                                                 stock_id, decision_time));
+        const std::array invalid_overrides{
+                CashPriceBufferOverride{.instrument_id = stock_id, .buffer = {}},
+                CashPriceBufferOverride{.instrument_id = stock_id, .buffer = {}},
+        };
+        const CashOnlyCapitalPolicy malformed_policy{CashOnlyCapitalPolicyConfig{
+                .instrument_overrides = invalid_overrides}};
+        const auto malformed =
+                ambiguous_snapshot
+                        ? malformed_policy.evaluate(ambiguous_snapshot.value(),
+                                                    CapitalRequest{.candidate = candidate,
+                                                                   .reserve_estimates = {}})
+                        : CapitalPolicyResult::failure(missing_capital_policy(stock_id, decision_time));
+        const std::array valid_mark{CapitalMark{
+                .instrument_id = stock_id,
+                .price = require_value(Price::from_scaled_units(10'000)),
+                .available_at = decision_time,
+        }};
+        const auto no_tick_snapshot = CapitalSnapshot::make(
+                decision_time, cash, positions, reservations, terms, valid_mark);
+        const CashOnlyCapitalPolicy tick_policy{CashOnlyCapitalPolicyConfig{
+                .account_buffer = CashPriceBuffer{.ticks = 1},
+                .instrument_overrides = {},
+        }};
+        const auto missing_tick =
+                no_tick_snapshot
+                        ? tick_policy.evaluate(no_tick_snapshot.value(), CapitalRequest{
+                                                                                 .candidate = candidate,
+                                                                                 .reserve_estimates = {},
+                                                                         })
+                        : CapitalPolicyResult::failure(missing_capital_policy(stock_id, decision_time));
+        return !ambiguous && ambiguous.error().error == CapitalPolicyError::InvalidMark &&
+               !malformed && malformed.error().error == CapitalPolicyError::InvalidBuffer &&
+               !missing_tick && missing_tick.error().error == CapitalPolicyError::MissingTickSize;
     }
 
     /** @brief Rejects future marks and future-known or inactive terms before policy access. */
@@ -145,10 +376,10 @@ namespace {
                 decision_time, cash, positions, reservations, stock_terms_range,
                 std::span<const CapitalMark>{});
         const auto missing_estimate = stock
-                                              ? CashOnlyCapitalPolicy::evaluate(stock.value(), no_estimate)
+                                              ? cash_policy.evaluate(stock.value(), no_estimate)
                                               : CapitalPolicyResult::failure(missing);
         const auto missing_terms = without_terms
-                                           ? CashOnlyCapitalPolicy::evaluate(without_terms.value(), no_estimate)
+                                           ? cash_policy.evaluate(without_terms.value(), no_estimate)
                                            : CapitalPolicyResult::failure(missing);
         return missing.error == CapitalPolicyError::MissingPolicy && missing.instrument_id == stock_id &&
                missing_estimate.error().error == CapitalPolicyError::MissingReserveEstimate &&
@@ -174,7 +405,7 @@ namespace {
             if (!snapshot) {
                 return snapshot.error().error;
             }
-            const auto result = CashOnlyCapitalPolicy::evaluate(
+            const auto result = cash_policy.evaluate(
                     snapshot.value(), CapitalRequest{.candidate = candidate,
                                                      .reserve_estimates = estimate});
             return result ? CapitalPolicyError::InvalidProposal : result.error().error;
@@ -187,7 +418,7 @@ namespace {
                 decision_time, short_cash, positions, no_reservations, terms,
                 std::span<const CapitalMark>{});
         const auto short_result = short_snapshot
-                                          ? CashOnlyCapitalPolicy::evaluate(
+                                          ? cash_policy.evaluate(
                                                     short_snapshot.value(),
                                                     CapitalRequest{.candidate = candidate,
                                                                    .reserve_estimates = estimate})
@@ -255,6 +486,22 @@ int main() {
     try {
         if (!cash_only_proposes_currency_specific_buying_power_and_reserve()) {
             std::fputs("Cash-only buying-power or reserve proposal failed\n", stderr);
+            return 1;
+        }
+        if (!cash_only_sizes_marked_buys_with_configured_buffers()) {
+            std::fputs("Cash-only mark and price-buffer estimate failed\n", stderr);
+            return 1;
+        }
+        if (!cash_only_uses_explicit_budget_or_limit_price()) {
+            std::fputs("Cash-only budget or limit-price estimate failed\n", stderr);
+            return 1;
+        }
+        if (!cash_only_scales_large_decimal_operands_exactly()) {
+            std::fputs("Cash-only large decimal reserve estimate failed\n", stderr);
+            return 1;
+        }
+        if (!cash_only_rejects_ambiguous_price_inputs()) {
+            std::fputs("Cash-only ambiguous mark or buffer was accepted\n", stderr);
             return 1;
         }
         if (!capital_snapshot_rejects_future_information()) {

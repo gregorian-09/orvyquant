@@ -10,7 +10,9 @@
 #include "orvyquant/domain/headers/orders/order_submission_id.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <optional>
 #include <ranges>
@@ -35,6 +37,25 @@ namespace orvyquant {
         MarketTimestamp available_at; ///< Earliest replay time at which this mark is usable.
     };
 
+    /// Conservative cash-price adjustment applied to market-like buy orders.
+    struct CashPriceBuffer {
+        std::uint32_t basis_points{}; ///< Percentage increase in 1/10,000 units.
+        std::uint32_t ticks{};        ///< Additional active tick increments.
+    };
+
+    /// Per-instrument override for an account's default cash-price buffer.
+    struct CashPriceBufferOverride {
+        InstrumentId instrument_id; ///< Instrument receiving this override.
+        CashPriceBuffer buffer;     ///< Buffer used instead of the account default.
+    };
+
+    /// Configuration borrowed by one cash-only capital policy instance.
+    /// The override range must remain alive and unchanged while the policy is used.
+    struct CashOnlyCapitalPolicyConfig {
+        CashPriceBuffer account_buffer{};                              ///< Default buffer for market-like buy orders.
+        std::span<const CashPriceBufferOverride> instrument_overrides; ///< Optional overrides.
+    };
+
     /// Existing protected cash earmark; repeated currencies use separate entries.
     struct CapitalReservation {
         OrderId order_id; ///< Accepted order holding the reservation.
@@ -56,6 +77,9 @@ namespace orvyquant {
         MissingInstrumentTerms, ///< No active terms identify the candidate's capital convention.
         UnsupportedInstrument,  ///< The selected policy does not define this instrument family.
         MissingReserveEstimate, ///< No budget or reserve estimate was supplied for the candidate.
+        MissingTickSize,        ///< A tick buffer was configured without an active tick rule.
+        InvalidMark,            ///< The latest eligible mark is non-positive or ambiguous.
+        InvalidBuffer,          ///< Buffer overrides contain an invalid or duplicate instrument.
         MissingCashBalance,     ///< A reservation currency has no opened cash balance.
         InvalidReservation,     ///< A reservation has no accepted order identity.
         ScaleMismatch,          ///< Monetary amounts use different decimal scales.
@@ -149,17 +173,17 @@ namespace orvyquant {
         std::span<const CapitalMark> marks_;
     };
 
-    /// One order candidate with caller- or estimator-provided currency reserves.
+    /// One order candidate with optional explicit per-currency reserve budgets.
     struct CapitalRequest {
         RiskCandidate candidate;                  ///< Risk-checked request and stable producer identity.
-        std::span<const Money> reserve_estimates; ///< Estimated cash requirements by currency.
+        std::span<const Money> reserve_estimates; ///< Explicit reserve budgets; empty selects mark sizing.
     };
 
     /// Caller-provided reserve proposal attached to one order identity.
     /// The amounts span is borrowed and must remain valid through the admission call.
     struct OrderCapitalReservationProposal {
         OrderSubmissionId submission_id; ///< Submission identity receiving this proposal.
-        std::span<const Money> amounts;   ///< Nonnegative per-currency amounts held on admission.
+        std::span<const Money> amounts;  ///< Nonnegative per-currency amounts held on admission.
         CapitalReservationRemainderPolicy remainder_policy{
                 CapitalReservationRemainderPolicy::ProportionalToOpenQuantity};
     };
@@ -187,15 +211,25 @@ namespace orvyquant {
     /**
      * @brief Cash-only proposal policy for fully paid listed stock requests.
      *
-     * The reserve estimate is supplied by the caller; eligible-mark sizing,
-     * buffers, fee estimates, and affordability enforcement belong to later
-     * capital-policy stages. This policy reports settled buying power without
-     * changing ledger state or assuming margin for other instrument families.
+     * Explicit per-currency reserve budgets take precedence. Otherwise, buy
+     * orders with a finite limit use that limit, while market-like buys use
+     * the latest eligible mark plus the configured adverse-price buffer.
+     * Estimates do not change ledger state or assume margin for other assets.
      */
     class CashOnlyCapitalPolicy {
     public:
-        [[nodiscard]] static CapitalPolicyResult evaluate(const CapitalSnapshot &snapshot,
-                                                          const CapitalRequest &request) {
+        explicit constexpr CashOnlyCapitalPolicy(
+                const CashOnlyCapitalPolicyConfig &config = {}) noexcept
+            : config_{config}, config_valid_{valid_config(config.instrument_overrides)} {}
+
+        /**
+         * @brief Proposes buying power and a reserve without changing account state.
+         * @param snapshot Point-in-time cash, reservations, terms, and eligible marks.
+         * @param request Validated candidate and optional explicit per-currency reserve budgets.
+         * @return A proposal or a diagnostic; no ledger or fee-model state is changed.
+         */
+        [[nodiscard]] CapitalPolicyResult evaluate(const CapitalSnapshot &snapshot,
+                                                   const CapitalRequest &request) const {
             using Outcome = CapitalPolicyResult;
             const auto &candidate = request.candidate;
             const auto instrument_id = candidate.request.instrument_id();
@@ -230,8 +264,8 @@ namespace orvyquant {
                 stock->shares.pricing_currency_id() != term->terms.pricing_currency_id) {
                 return fail(CapitalPolicyError::InvalidInstrumentTerms);
             }
-            if (request.reserve_estimates.empty()) {
-                return fail(CapitalPolicyError::MissingReserveEstimate);
+            if (!config_valid_) {
+                return fail(CapitalPolicyError::InvalidBuffer);
             }
 
             CapitalPolicyProposal proposal{
@@ -281,11 +315,20 @@ namespace orvyquant {
                     }
                     *cash = *available;
                 }
-                for (const auto reserve : request.reserve_estimates) {
-                    if (reserve.scaled_units() < 0) {
-                        return fail(CapitalPolicyError::NegativeReserve, reserve.currency_id());
+                if (!request.reserve_estimates.empty()) {
+                    for (const auto reserve : request.reserve_estimates) {
+                        if (reserve.scaled_units() < 0) {
+                            return fail(CapitalPolicyError::NegativeReserve, reserve.currency_id());
+                        }
+                        proposal.required_reserve.push_back(reserve);
                     }
-                    proposal.required_reserve.push_back(reserve);
+                } else if (candidate.request.side() == OrderSide::Buy) {
+                    const auto reserve = estimate_buy_reserve(snapshot, candidate.request, term->terms,
+                                                              stock->shares, proposal.buying_power);
+                    if (!reserve) {
+                        return Outcome::failure(reserve.error());
+                    }
+                    proposal.required_reserve.push_back(reserve.value());
                 }
                 std::ranges::sort(proposal.required_reserve, {}, &Money::currency_id);
                 const auto duplicate_reserve = std::ranges::adjacent_find(
@@ -314,6 +357,248 @@ namespace orvyquant {
             }
             return Outcome::success(std::move(proposal));
         }
+
+    private:
+        [[nodiscard]] static constexpr bool valid_config(
+                const std::span<const CashPriceBufferOverride> overrides) noexcept {
+            for (auto current = overrides.begin(); current != overrides.end(); ++current) {
+                if (current->instrument_id == InstrumentId{}) {
+                    return false;
+                }
+                auto other = current;
+                for (++other; other != overrides.end(); ++other) {
+                    if (current->instrument_id == other->instrument_id) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        struct WideUnsigned {
+            std::uint64_t high{};
+            std::uint64_t low{};
+        };
+
+        struct ProductFactors {
+            std::uint64_t multiplicand;
+            std::uint64_t multiplier;
+        };
+
+        [[nodiscard]] static constexpr WideUnsigned multiply(const ProductFactors factors) noexcept {
+            const auto left = factors.multiplicand;
+            const auto right = factors.multiplier;
+            constexpr std::uint64_t low_mask = 0xffff'ffffU;
+            const auto left_low = left & low_mask;
+            const auto left_high = left >> 32U;
+            const auto right_low = right & low_mask;
+            const auto right_high = right >> 32U;
+            const auto low_product = left_low * right_low;
+            const auto cross_left = left_low * right_high;
+            const auto cross_right = left_high * right_low;
+            const auto middle = (low_product >> 32U) + (cross_left & low_mask) +
+                                (cross_right & low_mask);
+            return WideUnsigned{
+                    .high = (left_high * right_high) + (cross_left >> 32U) +
+                            (cross_right >> 32U) + (middle >> 32U),
+                    .low = (middle << 32U) | (low_product & low_mask),
+            };
+        }
+
+        [[nodiscard]] static constexpr std::pair<WideUnsigned, std::uint64_t> divide(
+                const WideUnsigned value, const std::uint64_t divisor) noexcept {
+            std::array<std::uint32_t, 4> limbs{
+                    static_cast<std::uint32_t>(value.high >> 32U),
+                    static_cast<std::uint32_t>(value.high),
+                    static_cast<std::uint32_t>(value.low >> 32U),
+                    static_cast<std::uint32_t>(value.low),
+            };
+            std::uint64_t remainder = 0;
+            for (auto &limb : limbs) {
+                const auto current = (remainder << 32U) | limb;
+                limb = static_cast<std::uint32_t>(current / divisor);
+                remainder = current % divisor;
+            }
+            return {WideUnsigned{
+                            .high = (static_cast<std::uint64_t>(limbs.at(0)) << 32U) | limbs.at(1),
+                            .low = (static_cast<std::uint64_t>(limbs.at(2)) << 32U) | limbs.at(3),
+                    },
+                    remainder};
+        }
+
+        [[nodiscard]] static std::optional<std::int64_t> cash_units(
+                const Price price, const Quantity quantity, const int price_places,
+                const int quantity_places, const int cash_places) noexcept {
+            if (price.scaled_units() <= 0 || quantity.scaled_units() == 0) {
+                return std::nullopt;
+            }
+            auto product = multiply(ProductFactors{
+                    .multiplicand = static_cast<std::uint64_t>(price.scaled_units()),
+                    .multiplier = quantity.scaled_units(),
+            });
+            const auto exponent = cash_places - price_places - quantity_places;
+            if (exponent > 0) {
+                for (int place = 0; place < exponent; ++place) {
+                    if (product.high != 0 ||
+                        product.low > static_cast<std::uint64_t>(
+                                              std::numeric_limits<std::int64_t>::max()) /
+                                              10U) {
+                        return std::nullopt;
+                    }
+                    product.low *= 10U;
+                }
+            } else {
+                bool discarded = false;
+                for (int place = 0; place < -exponent; ++place) {
+                    const auto [quotient, remainder] = divide(product, 10U);
+                    product = quotient;
+                    discarded = discarded || remainder != 0;
+                }
+                if (discarded) {
+                    if (product.high != 0 ||
+                        product.low >= static_cast<std::uint64_t>(
+                                               std::numeric_limits<std::int64_t>::max())) {
+                        return std::nullopt;
+                    }
+                    ++product.low;
+                }
+            }
+            if (product.high != 0 ||
+                product.low > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                return std::nullopt;
+            }
+            return static_cast<std::int64_t>(product.low);
+        }
+
+        [[nodiscard]] static std::optional<std::int64_t> positive_product(
+                const ProductFactors factors) noexcept {
+            const auto product = multiply(factors);
+            if (product.high != 0 ||
+                product.low > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                return std::nullopt;
+            }
+            return static_cast<std::int64_t>(product.low);
+        }
+
+        [[nodiscard]] Result<Money, CapitalPolicyDiagnostic> estimate_buy_reserve(
+                const CapitalSnapshot &snapshot, const OrderRequest &request,
+                const CommonInstrumentTerms &terms, const StockTerms &stock,
+                const std::vector<Money> &buying_power) const {
+            using Outcome = Result<Money, CapitalPolicyDiagnostic>;
+            const auto fail = [&](const CapitalPolicyError error) {
+                return Outcome::failure(CapitalPolicyDiagnostic{
+                        .error = error,
+                        .as_of = snapshot.as_of(),
+                        .instrument_id = request.instrument_id(),
+                        .currency_id = terms.pricing_currency_id,
+                });
+            };
+            if (terms.quantity_decimal_places != stock.share_decimal_places()) {
+                return fail(CapitalPolicyError::InvalidInstrumentTerms);
+            }
+            const auto cash = std::ranges::lower_bound(
+                    buying_power, terms.pricing_currency_id, {}, &Money::currency_id);
+            if (cash == buying_power.end() || cash->currency_id() != terms.pricing_currency_id) {
+                return fail(CapitalPolicyError::MissingCashBalance);
+            }
+
+            auto base_price = request.limit_price();
+            const bool use_buffer = !base_price.has_value();
+            if (!base_price) {
+                const CapitalMark *selected = nullptr;
+                for (const auto &mark : snapshot.marks()) {
+                    if (mark.instrument_id == request.instrument_id() &&
+                        (selected == nullptr || mark.available_at > selected->available_at)) {
+                        selected = &mark;
+                    } else if (selected != nullptr && mark.instrument_id == request.instrument_id() &&
+                               mark.available_at == selected->available_at && mark.price != selected->price) {
+                        return fail(CapitalPolicyError::InvalidMark);
+                    }
+                }
+                if (selected == nullptr) {
+                    return fail(CapitalPolicyError::MissingReserveEstimate);
+                }
+                base_price = selected->price;
+            }
+            if (base_price->scaled_units() <= 0) {
+                return fail(CapitalPolicyError::InvalidMark);
+            }
+            if (!use_buffer && !terms.allows_price(*base_price, snapshot.as_of())) {
+                return fail(CapitalPolicyError::InvalidProposal);
+            }
+
+            auto price_units = base_price->scaled_units();
+            if (use_buffer) {
+                auto buffer = config_.account_buffer;
+                const auto override = std::ranges::find(
+                        config_.instrument_overrides, request.instrument_id(),
+                        &CashPriceBufferOverride::instrument_id);
+                if (override != config_.instrument_overrides.end()) {
+                    buffer = override->buffer;
+                }
+                const auto percentage = divide(
+                        multiply(ProductFactors{
+                                .multiplicand = static_cast<std::uint64_t>(price_units),
+                                .multiplier = buffer.basis_points,
+                        }),
+                        10'000U);
+                auto percentage_units = percentage.first.low;
+                if (percentage.second != 0) {
+                    ++percentage_units;
+                }
+                if (percentage.first.high != 0 ||
+                    std::cmp_greater(percentage_units,
+                                     std::numeric_limits<std::int64_t>::max() - price_units)) {
+                    return fail(CapitalPolicyError::AmountOutOfRange);
+                }
+                price_units += static_cast<std::int64_t>(percentage_units);
+                if (buffer.ticks != 0) {
+                    const auto *rules = terms.rules_at(snapshot.as_of());
+                    if (rules == nullptr || !rules->tick_size) {
+                        return fail(CapitalPolicyError::MissingTickSize);
+                    }
+                    const auto tick_units = rules->tick_size->increment().scaled_units();
+                    const auto ticks = positive_product(ProductFactors{
+                            .multiplicand = static_cast<std::uint64_t>(tick_units),
+                            .multiplier = buffer.ticks,
+                    });
+                    if (!ticks || *ticks > std::numeric_limits<std::int64_t>::max() - price_units) {
+                        return fail(CapitalPolicyError::AmountOutOfRange);
+                    }
+                    price_units += *ticks;
+                }
+                if (const auto *rules = terms.rules_at(snapshot.as_of());
+                    rules != nullptr && rules->tick_size) {
+                    const auto tick_units = rules->tick_size->increment().scaled_units();
+                    const auto remainder = price_units % tick_units;
+                    if (remainder != 0) {
+                        const auto adjustment = tick_units - remainder;
+                        if (adjustment > std::numeric_limits<std::int64_t>::max() - price_units) {
+                            return fail(CapitalPolicyError::AmountOutOfRange);
+                        }
+                        price_units += adjustment;
+                    }
+                }
+            }
+
+            const auto buffered_price = Price::from_scaled_units(price_units);
+            if (!buffered_price) {
+                return fail(CapitalPolicyError::AmountOutOfRange);
+            }
+            const auto amount = cash_units(*buffered_price, request.quantity(),
+                                           terms.price_scale.decimal_places(),
+                                           stock.share_decimal_places(), cash->decimal_places());
+            if (!amount) {
+                return fail(CapitalPolicyError::AmountOutOfRange);
+            }
+            const auto money = Money::from_scaled_units(
+                    terms.pricing_currency_id, *amount, cash->decimal_places());
+            return money ? Outcome::success(std::move(money).value())
+                         : fail(CapitalPolicyError::AmountOutOfRange);
+        }
+
+        CashOnlyCapitalPolicyConfig config_;
+        bool config_valid_;
     };
 
 } // namespace orvyquant
