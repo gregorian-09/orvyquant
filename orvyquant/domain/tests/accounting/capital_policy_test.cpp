@@ -23,6 +23,8 @@ namespace {
     constexpr CashOnlyCapitalPolicy cash_policy{};
 
     static_assert(CapitalPolicy<CashOnlyCapitalPolicy>);
+    static_assert(CapitalExecutionPolicy<CashOnlyCapitalPolicy>);
+    static_assert(CapitalExecutionPolicy<UnrestrictedExecutionCapitalPolicy>);
     static_assert(!CapitalPolicy<int>);
 
     template <typename Value>
@@ -35,6 +37,13 @@ namespace {
 
     Money money(const CurrencyId currency, const std::int64_t units) {
         return require_value(Money::from_scaled_units(currency, units, 2));
+    }
+
+    Fill execution_fill(const OrderId order, const ExecutionId execution) {
+        return require_value(Fill::from_execution(
+                execution, order, stock_id, OrderSide::Buy,
+                require_value(Price::from_scaled_units(1'000)),
+                require_value(Quantity::from_scaled_units(1)), decision_time));
     }
 
     InstrumentTermsRevision stock_terms(const InstrumentId id, const CurrencyId currency) {
@@ -263,6 +272,52 @@ namespace {
                                                         stock_id, decision_time));
         return !excessive_result &&
                excessive_result.error().error == CapitalPolicyError::AmountOutOfRange;
+    }
+
+    /** @brief Lets a fill consume its order reserve but protects every other reserve. */
+    bool cash_only_checks_exact_fill_and_fees_against_shared_reserves() {
+        const auto fill = execution_fill(OrderId{1}, ExecutionId{7});
+        const CashPosting trade{.amount = money(usd, -2'000),
+                                .source = ExecutionId{7},
+                                .posting_time = decision_time};
+        const std::array fees{FeePosting{.amount = money(usd, 500),
+                                         .posting_time = decision_time,
+                                         .attribution = OrderId{1},
+                                         .category_id = FeeCategoryId{1}}};
+        const std::array cash{money(usd, 10'000)};
+        const std::array positions{Position{stock_id}};
+        const std::array reservations{
+                CapitalReservation{.order_id = OrderId{1}, .amount = money(usd, 6'000)},
+                CapitalReservation{.order_id = OrderId{2}, .amount = money(usd, 3'000)},
+        };
+        const CapitalExecutionSnapshot snapshot{.as_of = decision_time,
+                                                .settled_cash = cash,
+                                                .positions = positions,
+                                                .reserves = reservations};
+        const CapitalExecutionCandidate candidate{.fill = fill,
+                                                  .trade_cash = trade,
+                                                  .fees = fees};
+        const auto accepted = CashOnlyCapitalPolicy::evaluate_execution(snapshot, candidate);
+        if (!accepted || accepted.value().action != CapitalExecutionAction::Accept) {
+            return false;
+        }
+
+        const std::array tight_reserves{
+                CapitalReservation{.order_id = OrderId{1}, .amount = money(usd, 6'000)},
+                CapitalReservation{.order_id = OrderId{2}, .amount = money(usd, 8'000)},
+        };
+        const auto rejected = CashOnlyCapitalPolicy::evaluate_execution(
+                CapitalExecutionSnapshot{.as_of = decision_time,
+                                         .settled_cash = cash,
+                                         .positions = positions,
+                                         .reserves = tight_reserves},
+                candidate);
+        return rejected && rejected.value().action == CapitalExecutionAction::Reject &&
+               rejected.value().diagnostic &&
+               rejected.value().diagnostic->error ==
+                       CapitalPolicyError::InsufficientExecutionCapital &&
+               cash.at(0) == money(usd, 10'000) &&
+               reservations.at(1).amount == money(usd, 3'000);
     }
 
     /** @brief Rejects ambiguous marks, malformed overrides, and tick buffers without terms. */
@@ -498,6 +553,10 @@ int main() {
         }
         if (!cash_only_scales_large_decimal_operands_exactly()) {
             std::fputs("Cash-only large decimal reserve estimate failed\n", stderr);
+            return 1;
+        }
+        if (!cash_only_checks_exact_fill_and_fees_against_shared_reserves()) {
+            std::fputs("Cash-only execution-capital decision failed\n", stderr);
             return 1;
         }
         if (!cash_only_rejects_ambiguous_price_inputs()) {

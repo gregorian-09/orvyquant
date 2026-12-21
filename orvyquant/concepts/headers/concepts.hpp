@@ -62,6 +62,14 @@ namespace orvyquant {
         { policy.evaluate(snapshot, request) } -> std::same_as<CapitalPolicyResult>;
     };
 
+    /// Checks exact fill cash and fee effects before their ledger transaction commits.
+    template <typename Policy>
+    concept CapitalExecutionPolicy = requires(
+            const Policy &policy, const CapitalExecutionSnapshot &snapshot,
+            const CapitalExecutionCandidate &candidate) {
+        { policy.evaluate_execution(snapshot, candidate) } -> std::same_as<CapitalExecutionResult>;
+    };
+
     /// Converts a position target and reconciled delta into a profiled order candidate.
     template <typename Policy>
     concept TargetOrderTemplatePolicy = requires(

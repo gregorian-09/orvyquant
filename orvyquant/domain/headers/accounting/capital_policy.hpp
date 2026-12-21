@@ -2,8 +2,12 @@
 #define ORVYQUANT_DOMAIN_ACCOUNTING_CAPITAL_POLICY_HPP
 
 #include "orvyquant/domain/headers/accounting/money.hpp"
+#include "orvyquant/domain/headers/accounting/cash_posting.hpp"
+#include "orvyquant/domain/headers/accounting/fee_posting.hpp"
+#include "orvyquant/domain/headers/accounting/position.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/common/result.hpp"
+#include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 #include "orvyquant/domain/headers/orders/hard_risk.hpp"
 #include "orvyquant/domain/headers/orders/order_id.hpp"
@@ -88,6 +92,7 @@ namespace orvyquant {
         AmountOutOfRange,       ///< Checked aggregation or subtraction exceeded the Money range.
         InvalidProposal,        ///< Policy output does not match its candidate or input units.
         AllocationFailure,      ///< Proposal storage could not be allocated.
+        InsufficientExecutionCapital, ///< Candidate cash and charges would use another order's reserve.
     };
 
     /// Typed diagnostic returned without mutating cash, positions, or reservations.
@@ -196,6 +201,68 @@ namespace orvyquant {
     };
 
     using CapitalPolicyResult = Result<CapitalPolicyProposal, CapitalPolicyDiagnostic>;
+
+    /// Read-only account state available while validating an actual candidate fill.
+    struct CapitalExecutionSnapshot {
+        MarketTimestamp as_of;                       ///< Current fill decision time.
+        std::span<const Money> settled_cash;          ///< Committed cash, in currency order.
+        std::span<const Position> positions;          ///< Committed net positions.
+        std::span<const CapitalReservation> reserves; ///< Committed per-order cash reserves.
+    };
+
+    /// Actual proposed fill effects supplied to the execution capital policy.
+    struct CapitalExecutionCandidate {
+        Fill fill;                                           ///< Candidate at an available execution price.
+        CashPosting trade_cash;                              ///< Exact caller-modelled cash movement.
+        std::span<const FeePosting> fees;                    ///< Fee proposal for this exact fill quantity.
+        const InstrumentTermsRevision *instrument_terms{};   ///< Terms active at `snapshot.as_of`, when configured.
+    };
+
+    /// What replay should do with an actual candidate that fails a capital check.
+    enum class CapitalExecutionAction : std::uint8_t {
+        Accept,                   ///< Commit the candidate unchanged.
+        Reject,                   ///< Leave orders, ledger, fee model, and liquidity unchanged.
+        ReduceAndCancelRemainder, ///< Commit the stated quantity and cancel the child's remainder.
+    };
+
+    /// Side-effect-free capital decision for one actual candidate fill.
+    struct CapitalExecutionDecision {
+        CapitalExecutionAction action{CapitalExecutionAction::Accept}; ///< Selected fill treatment.
+        std::optional<Quantity> accepted_quantity; ///< Required only for `ReduceAndCancelRemainder`.
+        std::optional<CapitalPolicyDiagnostic> diagnostic; ///< Optional explanation for reject or reduce.
+
+        [[nodiscard]] static constexpr CapitalExecutionDecision accept() noexcept {
+            return {};
+        }
+
+        [[nodiscard]] static constexpr CapitalExecutionDecision reject(
+                const CapitalPolicyDiagnostic why) noexcept {
+            return CapitalExecutionDecision{.action = CapitalExecutionAction::Reject,
+                                            .accepted_quantity = std::nullopt,
+                                            .diagnostic = why};
+        }
+
+        [[nodiscard]] static constexpr CapitalExecutionDecision reduce_to(
+                const Quantity quantity,
+                const std::optional<CapitalPolicyDiagnostic> why = std::nullopt) noexcept {
+            return CapitalExecutionDecision{.action = CapitalExecutionAction::ReduceAndCancelRemainder,
+                                            .accepted_quantity = quantity,
+                                            .diagnostic = why};
+        }
+    };
+
+    using CapitalExecutionResult = Result<CapitalExecutionDecision, CapitalPolicyDiagnostic>;
+
+    /// Accepts candidate executions when no execution-capital policy is configured.
+    struct UnrestrictedExecutionCapitalPolicy {
+        [[nodiscard]] static constexpr CapitalExecutionResult evaluate_execution(
+                const CapitalExecutionSnapshot &snapshot,
+                const CapitalExecutionCandidate &candidate) noexcept {
+            static_cast<void>(snapshot);
+            static_cast<void>(candidate);
+            return CapitalExecutionResult::success(CapitalExecutionDecision::accept());
+        }
+    };
 
     /// Creates the standard typed result when no policy covers an instrument.
     [[nodiscard]] constexpr CapitalPolicyDiagnostic missing_capital_policy(
@@ -356,6 +423,137 @@ namespace orvyquant {
                 return fail(CapitalPolicyError::AllocationFailure);
             }
             return Outcome::success(std::move(proposal));
+        }
+
+        /**
+         * @brief Rejects an execution that would consume another order's cash reserve.
+         * @param snapshot Committed balances and reservations at the execution time.
+         * @param candidate Exact trade cash and fee effects for the proposed fill.
+         * @return Accept when every currency retains other orders' reserves; otherwise
+         *         a typed rejection or input diagnostic. No state is changed.
+         * @note Positive fees reduce available cash. Rebates do not increase buying
+         *       power before their posting is committed.
+         */
+        [[nodiscard]] static CapitalExecutionResult evaluate_execution(
+                const CapitalExecutionSnapshot &snapshot,
+                const CapitalExecutionCandidate &candidate) noexcept {
+            using Outcome = CapitalExecutionResult;
+            const auto fail = [&](const CapitalPolicyError error,
+                                  const std::optional<CurrencyId> currency = std::nullopt) {
+                return Outcome::failure(CapitalPolicyDiagnostic{
+                        .error = error,
+                        .as_of = snapshot.as_of,
+                        .instrument_id = candidate.fill.instrument_id(),
+                        .currency_id = currency,
+                });
+            };
+            const auto *execution_source =
+                    std::get_if<ExecutionId>(&candidate.trade_cash.source);
+            if (candidate.fill.quantity().scaled_units() == 0 ||
+                candidate.trade_cash.posting_time != snapshot.as_of || execution_source == nullptr ||
+                *execution_source != candidate.fill.execution_id()) {
+                return fail(CapitalPolicyError::InvalidCandidate,
+                            candidate.trade_cash.amount.currency_id());
+            }
+            auto current_cash = snapshot.settled_cash.begin();
+            for (std::size_t index = 0; index < snapshot.settled_cash.size();
+                 ++index, ++current_cash) {
+                const auto cash = *current_cash;
+                for (const auto other : snapshot.settled_cash.subspan(index + 1)) {
+                    if (other.currency_id() == cash.currency_id()) {
+                        return fail(CapitalPolicyError::DuplicateCurrency,
+                                    cash.currency_id());
+                    }
+                }
+            }
+            for (const auto cash : snapshot.settled_cash) {
+                if (cash.scaled_units() < 0) {
+                    return fail(CapitalPolicyError::AmountOutOfRange, cash.currency_id());
+                }
+                auto projected = cash;
+                if (candidate.trade_cash.amount.currency_id() == cash.currency_id()) {
+                    if (candidate.trade_cash.amount.decimal_places() != cash.decimal_places()) {
+                        return fail(CapitalPolicyError::ScaleMismatch, cash.currency_id());
+                    }
+                    const auto after_trade = projected.checked_add(candidate.trade_cash.amount);
+                    if (!after_trade) {
+                        return fail(CapitalPolicyError::AmountOutOfRange, cash.currency_id());
+                    }
+                    projected = *after_trade;
+                }
+                for (const auto &fee : candidate.fees) {
+                    if (fee.amount.currency_id() != cash.currency_id() ||
+                        fee.amount.scaled_units() <= 0) {
+                        continue;
+                    }
+                    if (fee.amount.decimal_places() != cash.decimal_places()) {
+                        return fail(CapitalPolicyError::ScaleMismatch, cash.currency_id());
+                    }
+                    const auto after_fee = projected.checked_subtract(fee.amount);
+                    if (!after_fee) {
+                        return fail(CapitalPolicyError::AmountOutOfRange, cash.currency_id());
+                    }
+                    projected = *after_fee;
+                }
+
+                auto other_reserves = Money::from_scaled_units(
+                        cash.currency_id(), 0, cash.decimal_places());
+                if (!other_reserves) {
+                    return fail(CapitalPolicyError::AmountOutOfRange, cash.currency_id());
+                }
+                auto reserved = *other_reserves;
+                for (const auto &reserve : snapshot.reserves) {
+                    if (reserve.amount.currency_id() != cash.currency_id() ||
+                        reserve.order_id == candidate.fill.order_id()) {
+                        continue;
+                    }
+                    if (reserve.amount.decimal_places() != cash.decimal_places() ||
+                        reserve.amount.scaled_units() < 0) {
+                        return fail(reserve.amount.scaled_units() < 0
+                                            ? CapitalPolicyError::NegativeReserve
+                                            : CapitalPolicyError::ScaleMismatch,
+                                    cash.currency_id());
+                    }
+                    const auto total = reserved.checked_add(reserve.amount);
+                    if (!total) {
+                        return fail(CapitalPolicyError::AmountOutOfRange, cash.currency_id());
+                    }
+                    reserved = *total;
+                }
+                if (projected.scaled_units() < reserved.scaled_units()) {
+                    return Outcome::success(CapitalExecutionDecision::reject(
+                            CapitalPolicyDiagnostic{
+                                    .error = CapitalPolicyError::InsufficientExecutionCapital,
+                                    .as_of = snapshot.as_of,
+                                    .instrument_id = candidate.fill.instrument_id(),
+                                    .currency_id = cash.currency_id(),
+                            }));
+                }
+            }
+            for (const auto &reserve : snapshot.reserves) {
+                if (std::ranges::none_of(snapshot.settled_cash, [&](const Money cash) {
+                        return cash.currency_id() == reserve.amount.currency_id();
+                    })) {
+                    return fail(CapitalPolicyError::MissingCashBalance,
+                                reserve.amount.currency_id());
+                }
+            }
+            for (const auto &fee : candidate.fees) {
+                if (fee.amount.scaled_units() > 0 &&
+                    std::ranges::none_of(snapshot.settled_cash, [&](const Money cash) {
+                        return cash.currency_id() == fee.amount.currency_id();
+                    })) {
+                    return fail(CapitalPolicyError::MissingCashBalance,
+                                fee.amount.currency_id());
+                }
+            }
+            if (std::ranges::none_of(snapshot.settled_cash, [&](const Money cash) {
+                    return cash.currency_id() == candidate.trade_cash.amount.currency_id();
+                })) {
+                return fail(CapitalPolicyError::MissingCashBalance,
+                            candidate.trade_cash.amount.currency_id());
+            }
+            return Outcome::success(CapitalExecutionDecision::accept());
         }
 
     private:
