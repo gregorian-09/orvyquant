@@ -708,6 +708,12 @@ cc_test(
 )
 
 cc_test(
+    name = "currency_conversion_test",
+    srcs = ["orvyquant/domain/tests/accounting/currency_conversion_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "trailing_stop_offset_test",
     srcs = [
         "orvyquant/domain/tests/orders/trailing_stop_offset_test.cpp",

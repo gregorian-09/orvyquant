@@ -92,17 +92,30 @@ namespace orvyquant {
          */
         [[nodiscard]] constexpr std::optional<ValuationError> error_at(
                 const ValuationMark& mark, const MarketTimestamp as_of) const noexcept {
-            if (mark.available_at > as_of) {
+            return error_at(mark.observed_at, mark.available_at, as_of);
+        }
+
+        /**
+         * @brief Checks a source's two-time visibility and age.
+         * @param observed_at Source timestamp used for freshness.
+         * @param available_at Earliest time replay may expose the source.
+         * @param as_of Current simulated time.
+         * @return Empty when visible and fresh, otherwise the eligibility error.
+         */
+        [[nodiscard]] constexpr std::optional<ValuationError> error_at(
+                const MarketTimestamp observed_at, const MarketTimestamp available_at,
+                const MarketTimestamp as_of) const noexcept {
+            if (available_at > as_of) {
                 return ValuationError::NotYetAvailable;
             }
-            if (mark.observed_at > as_of) {
+            if (observed_at > as_of) {
                 return ValuationError::FutureObservation;
             }
             if (!maximum_age_) {
                 return std::nullopt;
             }
 
-            const auto observed = mark.observed_at.time_since_epoch().count();
+            const auto observed = observed_at.time_since_epoch().count();
             const auto current = as_of.time_since_epoch().count();
             const auto limit = maximum_age_->count();
             if (observed <= std::numeric_limits<std::int64_t>::max() - limit &&
@@ -156,6 +169,10 @@ namespace orvyquant {
             if (source_ == ValuationMarkSource::QuoteMidpoint) {
                 if (const auto* quote = std::get_if<QuoteEvent>(&payload)) {
                     if (quote->top_of_book.spread_state() != SpreadState::Positive) {
+                        return Result<std::optional<ValuationMark>, ValuationError>::failure(
+                                ValuationError::InvalidQuote);
+                    }
+                    if (!quote->top_of_book.bid || !quote->top_of_book.ask) {
                         return Result<std::optional<ValuationMark>, ValuationError>::failure(
                                 ValuationError::InvalidQuote);
                     }
