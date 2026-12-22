@@ -714,6 +714,16 @@ cc_test(
 )
 
 cc_test(
+    name = "cost_basis_test",
+    srcs = [
+        "orvyquant/domain/tests/accounting/cost_basis_test.cpp",
+        "orvyquant/domain/tests/orders/order_submissions_test_allocator.cpp",
+        "orvyquant/domain/tests/orders/order_submissions_test_allocator.hpp",
+    ],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "trailing_stop_offset_test",
     srcs = [
         "orvyquant/domain/tests/orders/trailing_stop_offset_test.cpp",
