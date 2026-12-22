@@ -8,6 +8,7 @@
 #include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
 #include "orvyquant/domain/headers/accounting/capital_policy.hpp"
+#include "orvyquant/domain/headers/accounting/valuation.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
@@ -68,6 +69,24 @@ namespace orvyquant {
             const Policy &policy, const CapitalExecutionSnapshot &snapshot,
             const CapitalExecutionCandidate &candidate) {
         { policy.evaluate_execution(snapshot, candidate) } -> std::same_as<CapitalExecutionResult>;
+    };
+
+    /// Selects marks only from the configured source and returns typed eligibility failures.
+    template <typename Policy>
+    concept ValuationMarkPolicy = requires(
+            const Policy &policy, const ReplayEvent &event, const PriceScale scale,
+            const MarketTimestamp as_of) {
+        { policy.select(event, scale, as_of) }
+          -> std::same_as<Result<std::optional<ValuationMark>, ValuationError>>;
+    };
+
+    /// Computes one currency-denominated contribution without mutating a position.
+    template <typename Model, typename Terms>
+    concept PositionValuationModel = requires(
+            const Model &model, const Position &position, const Terms &terms,
+            const PriceScale scale, const ValuationMark &mark) {
+        { model.value(position, terms, scale, mark) }
+          -> std::same_as<Result<Money, ValuationError>>;
     };
 
     /// Converts a position target and reconciled delta into a profiled order candidate.
