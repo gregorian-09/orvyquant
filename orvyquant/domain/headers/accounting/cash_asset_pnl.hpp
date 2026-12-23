@@ -230,20 +230,29 @@ namespace orvyquant {
             return units;
         }
 
-        [[nodiscard]] static constexpr std::optional<std::int64_t> price_at_scale(
-                const Price price, const PriceScale from, const PriceScale to,
-                const RoundingMode rounding) noexcept {
+        [[nodiscard]] static constexpr std::optional<std::int64_t> exact_price_units_at_scale(
+                const Price price, const PriceScale from, const PriceScale common) noexcept {
             auto factor = std::uint64_t{1};
-            const auto difference = from.decimal_places() - to.decimal_places();
-            for (int place = 0; place < (difference < 0 ? -difference : difference); ++place) {
+            for (int place = from.decimal_places(); place < common.decimal_places(); ++place) {
                 if (factor > std::numeric_limits<std::uint64_t>::max() / 10) {
                     return std::nullopt;
                 }
                 factor *= 10;
             }
-            return difference < 0
-                           ? checked_amount_for_ratio(price.scaled_units(), factor, 1, false, rounding)
-                           : checked_amount_for_ratio(price.scaled_units(), 1, factor, false, rounding);
+            return checked_amount_for_ratio(price.scaled_units(), factor, 1, false,
+                                            RoundingMode::TowardZero);
+        }
+
+        [[nodiscard]] static constexpr std::optional<std::uint64_t> power_of_ten(
+                const int exponent) noexcept {
+            auto factor = std::uint64_t{1};
+            for (int place = 0; place < exponent; ++place) {
+                if (factor > std::numeric_limits<std::uint64_t>::max() / 10) {
+                    return std::nullopt;
+                }
+                factor *= 10;
+            }
+            return factor;
         }
 
         [[nodiscard]] static Result<Money, CashAssetPnlError> price_difference_amount(
@@ -255,27 +264,55 @@ namespace orvyquant {
             if (lot.pricing_currency != currency) {
                 return Outcome::failure(CashAssetPnlError::FillCurrencyMismatch);
             }
-            const auto entry_units = price_at_scale(lot.entry_price, lot.price_scale, output_scale, rounding);
-            const auto exit_units = price_at_scale(exit_price, exit_scale, output_scale, rounding);
+            const auto common_scale = PriceScale::from_decimal_places(
+                    std::max(lot.price_scale.decimal_places(), exit_scale.decimal_places()));
+            if (!common_scale) {
+                return Outcome::failure(CashAssetPnlError::AmountOutOfRange);
+            }
+            const auto entry_units = exact_price_units_at_scale(lot.entry_price, lot.price_scale, *common_scale);
+            const auto exit_units = exact_price_units_at_scale(exit_price, exit_scale, *common_scale);
             if (!entry_units || !exit_units) {
                 return Outcome::failure(CashAssetPnlError::AmountOutOfRange);
             }
-            const auto entry = Money::from_scaled_units(currency, *entry_units, output_scale.decimal_places());
-            const auto exit = Money::from_scaled_units(currency, *exit_units, output_scale.decimal_places());
-            if (!entry || !exit) {
+            auto difference_units = lot.side == PositionSide::Long ? *exit_units - *entry_units
+                                                                   : *entry_units - *exit_units;
+            if (difference_units == 0) {
+                const auto zero = zero_money(currency, output_scale);
+                return zero ? Outcome::success(*zero) : Outcome::failure(CashAssetPnlError::AmountOutOfRange);
+            }
+
+            const auto exponent = common_scale->decimal_places() + matched_scale - output_scale.decimal_places();
+            std::optional<std::int64_t> amount;
+            if (exponent >= 0) {
+                auto reduced_exponent = exponent;
+                auto quantity_units = matched.scaled_units();
+                while (reduced_exponent > 19 && difference_units % 10 == 0) {
+                    difference_units /= 10;
+                    --reduced_exponent;
+                }
+                while (reduced_exponent > 19 && quantity_units % 10 == 0) {
+                    quantity_units /= 10;
+                    --reduced_exponent;
+                }
+                const auto divisor = power_of_ten(reduced_exponent);
+                amount = divisor ? checked_amount_for_ratio(difference_units, quantity_units, *divisor,
+                                                            false, rounding)
+                                 : std::nullopt;
+            } else {
+                const auto factor = power_of_ten(-exponent);
+                const auto scaled_difference = factor
+                                                       ? checked_amount_for_ratio(difference_units, *factor, 1,
+                                                                                  false, RoundingMode::TowardZero)
+                                                       : std::nullopt;
+                amount = scaled_difference
+                                 ? checked_amount_for_ratio(*scaled_difference, matched.scaled_units(), 1,
+                                                            false, rounding)
+                                 : std::nullopt;
+            }
+            if (!amount) {
                 return Outcome::failure(CashAssetPnlError::AmountOutOfRange);
             }
-            const auto difference = lot.side == PositionSide::Long
-                                            ? exit->checked_subtract(*entry)
-                                            : entry->checked_subtract(*exit);
-            if (!difference) {
-                return Outcome::failure(CashAssetPnlError::AmountOutOfRange);
-            }
-            const auto amount = checked_amount_for_quantity(
-                    difference->scaled_units(), matched.scaled_units(), matched_scale, false, rounding);
-            const auto result = amount
-                                        ? Money::from_scaled_units(currency, *amount, output_scale.decimal_places())
-                                        : std::nullopt;
+            const auto result = Money::from_scaled_units(currency, *amount, output_scale.decimal_places());
             return result ? Outcome::success(*result) : Outcome::failure(CashAssetPnlError::AmountOutOfRange);
         }
 

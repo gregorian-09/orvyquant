@@ -27,12 +27,12 @@ namespace {
 
     CostBasisInput fill_input(const std::uint64_t execution, const OrderSide side,
                               const std::int64_t price, const std::uint64_t quantity,
-                              const MarketTimestamp at) {
+                              const MarketTimestamp at, const PriceScale scale = price_scale) {
         const auto fill = require_value(Fill::from_execution(
                 ExecutionId{execution}, OrderId{execution}, stock, side,
                 require_value(Price::from_scaled_units(price)),
                 require_value(Quantity::from_scaled_units(quantity)), at));
-        return CostBasisInput{.fill = fill, .pricing_currency = usd, .price_scale = price_scale, .quantity_decimal_places = 0};
+        return CostBasisInput{.fill = fill, .pricing_currency = usd, .price_scale = scale, .quantity_decimal_places = 0};
     }
 
     FeePosting fee(const std::uint64_t order, const std::int64_t amount, const MarketTimestamp at) {
@@ -43,22 +43,23 @@ namespace {
     }
 
     ValuationMark mark(const std::int64_t price, const MarketTimestamp observed,
-                       const MarketTimestamp available) {
+                       const MarketTimestamp available, const PriceScale scale = price_scale) {
         return ValuationMark{.observed_at = observed,
                              .available_at = available,
                              .value = require_value(Price::from_scaled_units(price)),
                              .instrument_id = stock,
-                             .price_scale = price_scale,
+                             .price_scale = scale,
                              .source = ValuationMarkSource::CompletedBarClose};
     }
 
     CashAssetPnlInput report_input(const std::span<const CostBasisInput> fills,
                                    const std::span<const FeePosting> fees,
                                    const MarketTimestamp as_of,
-                                   const std::optional<ValuationMark> selected_mark) {
+                                   const std::optional<ValuationMark> selected_mark,
+                                   const PriceScale output_scale = price_scale) {
         return CashAssetPnlInput{.instrument_id = stock,
                                  .terms = stock_terms,
-                                 .output_scale = price_scale,
+                                 .output_scale = output_scale,
                                  .as_of = as_of,
                                  .mark_freshness = require_value(MarkFreshness::from_maximum_age(std::nullopt)),
                                  .fills = fills,
@@ -185,6 +186,30 @@ namespace {
                        CashAssetPnlError::FeeCurrencyMismatch;
     }
 
+    /** @brief Subtracts prices before rounding a coarse-scale realized and unrealized amount. */
+    bool rounds_price_difference_after_subtraction() {
+        const auto coarse_scale = require_value(PriceScale::from_decimal_places(0));
+        const auto fine_scale = require_value(PriceScale::from_decimal_places(1));
+        const std::array fills{
+                fill_input(60, OrderSide::Buy, 14, 2, at_open, fine_scale),
+                fill_input(61, OrderSide::Sell, 16, 1, at_open + 1ns, fine_scale),
+        };
+        const auto input = report_input(
+                fills, {}, at_open + 2ns, mark(16, at_open + 2ns, at_open + 2ns, fine_scale), coarse_scale);
+        const auto result = CashAssetFifoPnlModel{RoundingMode::HalfEven}.calculate(input);
+        const auto precise_scale = require_value(PriceScale::from_decimal_places(2));
+        const auto precise_input = report_input(
+                fills, {}, at_open + 2ns, mark(16, at_open + 2ns, at_open + 2ns, fine_scale), precise_scale);
+        const auto precise_result = CashAssetFifoPnlModel{RoundingMode::HalfEven}.calculate(precise_input);
+        return result && result.value().complete() && result.value().gross_realized.scaled_units() == 0 &&
+               result.value().gross_unrealized && result.value().gross_unrealized->scaled_units() == 0 &&
+               result.value().gross_total && result.value().gross_total->scaled_units() == 0 && precise_result &&
+               precise_result.value().complete() && precise_result.value().gross_realized.scaled_units() == 20 &&
+               precise_result.value().gross_unrealized &&
+               precise_result.value().gross_unrealized->scaled_units() == 20 &&
+               precise_result.value().gross_total && precise_result.value().gross_total->scaled_units() == 40;
+    }
+
     static_assert(CashAssetPnlPolicy<CashAssetFifoPnlModel>);
 
 } // namespace
@@ -192,7 +217,8 @@ namespace {
 int main() noexcept try {
     if (!reports_fifo_example_components() || !preserves_known_components_without_mark() ||
         !diagnoses_stale_mark() || !rebates_increase_net_and_future_fees_are_excluded() ||
-        !reports_short_position_pnl() || !preserves_gross_when_fee_currency_is_unavailable()) {
+        !reports_short_position_pnl() || !preserves_gross_when_fee_currency_is_unavailable() ||
+        !rounds_price_difference_after_subtraction()) {
         std::fputs("Cash-asset P&L report violated its contract\n", stderr);
         return 1;
     }
