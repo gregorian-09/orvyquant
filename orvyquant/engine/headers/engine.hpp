@@ -20,6 +20,7 @@
 #include "orvyquant/domain/headers/orders/target_child_replacement.hpp"
 #include "orvyquant/domain/headers/replay/replay_capabilities.hpp"
 #include "orvyquant/domain/headers/replay/replay_feed_merge.hpp"
+#include "orvyquant/domain/headers/replay/report_delivery.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_replay.hpp"
@@ -661,19 +662,22 @@ namespace orvyquant {
         InvalidTrailingCalculation, ///< A trailing threshold could not be represented
                                     ///< exactly.
         CapitalReservationFailed,   ///< A reservation lifecycle transition could not be staged.
+        ReportDeliveryTimeOverflow, ///< Report delay or stream queueing exceeds timestamp range.
+        ReportDeliverySequenceExhausted, ///< Ordered stream or order-state revision cannot advance.
     };
 
     using ExecutionReplayError =
             std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
                          ExecutionReplayFailure, QuoteQualityDiagnostic,
-                         StopTriggerPolicyDiagnostic>;
+                         StopTriggerPolicyDiagnostic, ReportDeliveryDiagnostic>;
 
     /// Failure while committing an execution and its cash and fee effects.
     using AccountingReplayError =
             std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
                          ExecutionReplayFailure, TradePostingError,
                          QuoteQualityDiagnostic, LifecycleReplayError,
-                         StopTriggerPolicyDiagnostic, CapitalPolicyDiagnostic>;
+                         StopTriggerPolicyDiagnostic, CapitalPolicyDiagnostic,
+                         ReportDeliveryDiagnostic>;
     using OrderBracketError =
             std::variant<OrderBracketIssue, OrderGroupError, OrderSubmissionError,
                          HardRiskGateError, RiskGateDecision, CapitalReservationError>;
@@ -758,8 +762,8 @@ namespace orvyquant {
      * Callbacks are serialized. Same-time reports produced while preparing a
      * market observation are delivered before its strategy callback, so the
      * snapshots exposed here do not include an unreported fill. Current replay
-     * APIs use event availability for report delivery; positive report latency
-     * is a separate run-profile extension.
+     * APIs expose report-effective time in the payload and actual visibility
+     * timing here. Execution and accounting commit before report delivery.
      */
     class ExecutionReplayContext {
     public:
@@ -776,6 +780,12 @@ namespace orvyquant {
         /// callback.
         [[nodiscard]] const ReplayDispatchMetadata &metadata() const noexcept {
             return metadata_;
+        }
+
+        /// Returns creation, modeled, and actual strategy-visible timing for a
+        /// generated report callback. Historical events have no report timing.
+        [[nodiscard]] std::optional<ReportDeliveryTiming> report_delivery_timing() const noexcept {
+            return report_timing_;
         }
 
         /**
@@ -918,8 +928,8 @@ namespace orvyquant {
          * stored.
          *
          * A pending cancellation remains fill-eligible until its effective time.
-         * The report is delivered at effectiveness; report-delivery latency is
-         * zero in this replay path.
+         * Its effectiveness and strategy-visible cancellation report are separate
+         * events; the selected report-delivery policy determines report timing.
          */
         [[nodiscard]] Result<OrderCancelReceipt, OrderCancelError>
         cancel(OrderCancelRequestId request_id, OrderId order_id) const;
@@ -1069,13 +1079,17 @@ namespace orvyquant {
         ExecutionReplayContext(detail::ExecutionReplayState &state,
                                const MarketTimestamp now,
                                const ReplayDispatchMetadata &metadata,
-                               const ReplayContext &replay) noexcept
-            : now_{now}, metadata_{metadata}, state_{state}, replay_{replay} {}
+                               const ReplayContext &replay,
+                               const std::optional<ReportDeliveryTiming> &report_timing =
+                                       std::nullopt) noexcept
+            : now_{now}, metadata_{metadata}, state_{state}, replay_{replay},
+              report_timing_{report_timing} {}
 
         MarketTimestamp now_;
         ReplayDispatchMetadata metadata_;
         detail::ExecutionReplayState &state_;
         const ReplayContext &replay_;
+        std::optional<ReportDeliveryTiming> report_timing_;
     };
 
     namespace detail {
@@ -1174,6 +1188,322 @@ namespace orvyquant {
                     const void *, MarketTimestamp, const OrderRequest &) noexcept;
             using CancellationEffectiveTimeResolver = Result<MarketTimestamp, OrderEligibilityError> (*) (
                     const void *, MarketTimestamp, const OrderRequest &) noexcept;
+            using ReportDeliveryResolver = Result<ReportDeliveryDecision,
+                                                   ReportDeliveryPolicyError> (*) (
+                    const void *, const ReportDeliveryRequest &);
+
+            struct PreparedReport {
+                ReplayEvent event;
+                ReportDeliveryTiming timing;
+            };
+
+            struct ReportStreamState {
+                MarketTimestamp last_visible_at;
+                std::uint64_t sequence{};
+                bool has_report{};
+            };
+
+            /** @brief Transactionally stages generated reports and ordered-stream tails. */
+            class ReportDeliveryStage {
+            public:
+                explicit ReportDeliveryStage(ExecutionReplayState &owner) noexcept
+                    : owner_{&owner} {}
+                ReportDeliveryStage(const ReportDeliveryStage &) = delete;
+                ReportDeliveryStage &operator=(const ReportDeliveryStage &) = delete;
+                ReportDeliveryStage(ReportDeliveryStage &&other) noexcept
+                    : owner_{std::exchange(other.owner_, nullptr)},
+                      first_report_{std::move(other.first_report_)},
+                      additional_reports_{std::move(other.additional_reports_)},
+                      stream_updates_{std::move(other.stream_updates_)},
+                      inserted_streams_{std::move(other.inserted_streams_)} {}
+                ReportDeliveryStage &operator=(ReportDeliveryStage &&) = delete;
+                ~ReportDeliveryStage() noexcept { rollback(); }
+
+                [[nodiscard]] Result<std::size_t, ReportDeliveryDiagnostic> add(
+                        const ReplayPayload &payload, const OrderReportKind kind,
+                        const MarketTimestamp created_at) {
+                    const auto request = make_request(payload, kind, created_at);
+                    if (!request) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(ReportDeliveryIssue::InvalidReport, kind,
+                                           created_at, InstrumentId{}));
+                    }
+                    if (owner_->resolve_report_delivery_ == nullptr) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(ReportDeliveryIssue::PolicyRejected, kind,
+                                           created_at, request->instrument_id));
+                    }
+                    const auto decision = owner_->resolve_report_delivery_(
+                            owner_->report_delivery_model_, *request);
+                    if (!decision) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(policy_issue(decision.error()), kind, created_at,
+                                           request->instrument_id));
+                    }
+                    if (decision.value().ordered_stream &&
+                        !decision.value().ordered_stream->valid()) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(ReportDeliveryIssue::InvalidStream, kind,
+                                           created_at, request->instrument_id));
+                    }
+                    if (decision.value().route && !decision.value().route->valid()) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(ReportDeliveryIssue::InvalidRoute, kind,
+                                           created_at, request->instrument_id));
+                    }
+                    const auto modeled_visible_at = add_latency(created_at, decision.value().delay);
+                    if (!modeled_visible_at) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(ReportDeliveryIssue::TimestampOverflow, kind,
+                                           created_at, request->instrument_id));
+                    }
+
+                    auto visible_at = *modeled_visible_at;
+                    std::uint64_t stream_sequence = 0;
+                    if (decision.value().ordered_stream) {
+                        const auto stream = *decision.value().ordered_stream;
+                        const auto state = stream_state(stream);
+                        if (state.sequence == std::numeric_limits<std::uint64_t>::max()) {
+                            return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                    diagnostic(ReportDeliveryIssue::SequenceExhausted, kind,
+                                               created_at, request->instrument_id));
+                        }
+                        stream_sequence = state.sequence + 1;
+                        if (state.has_report && visible_at < state.last_visible_at) {
+                            visible_at = state.last_visible_at;
+                        }
+                        update_stream(stream, ReportStreamState{.last_visible_at = visible_at,
+                                                                .sequence = stream_sequence,
+                                                                .has_report = true});
+                    }
+
+                    const auto queueing_delay = checked_delay(*modeled_visible_at, visible_at);
+                    if (!queueing_delay) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(ReportDeliveryIssue::TimestampOverflow, kind,
+                                           created_at, request->instrument_id));
+                    }
+                    if (request->order_id &&
+                        owner_->next_order_state_revision_ ==
+                                std::numeric_limits<std::uint64_t>::max()) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(ReportDeliveryIssue::SequenceExhausted, kind,
+                                           created_at, request->instrument_id));
+                    }
+                    const auto event = ReplayEvent::from_payload(payload, visible_at);
+                    if (!event) {
+                        return Result<std::size_t, ReportDeliveryDiagnostic>::failure(
+                                diagnostic(ReportDeliveryIssue::InvalidReport, kind,
+                                           created_at, request->instrument_id));
+                    }
+
+                    const auto revision = request->order_id
+                                                  ? owner_->next_order_state_revision_ + 1
+                                                  : std::uint64_t{0};
+                    const auto index = size();
+                    const auto make_report = [&] {
+                        return PreparedReport{
+                                .event = *event,
+                                .timing = ReportDeliveryTiming{
+                                        .kind = kind,
+                                        .created_at = created_at,
+                                        .modeled_visible_at = *modeled_visible_at,
+                                        .strategy_visible_at = visible_at,
+                                        .queueing_delay = *queueing_delay,
+                                        .ordered_stream = decision.value().ordered_stream,
+                                        .route = decision.value().route,
+                                        .profile_id = decision.value().profile_id,
+                                        .stream_sequence = stream_sequence,
+                                        .order_state_revision = revision,
+                                        .profile_version = decision.value().profile_version,
+                                }};
+                    };
+                    if (index == 0) {
+                        first_report_.emplace(make_report());
+                    } else {
+                        additional_reports_.push_back(make_report());
+                    }
+                    if (request->order_id) {
+                        owner_->next_order_state_revision_ = revision;
+                    }
+                    return Result<std::size_t, ReportDeliveryDiagnostic>::success(
+                            index);
+                }
+
+                [[nodiscard]] const PreparedReport &at(const std::size_t index) const {
+                    return index == 0 ? first_report_.value()
+                                      : additional_reports_.at(index - 1U);
+                }
+
+                [[nodiscard]] std::size_t size() const noexcept {
+                    return first_report_ ? additional_reports_.size() + 1U : 0U;
+                }
+
+                void commit() noexcept {
+                    if (owner_ == nullptr) {
+                        return;
+                    }
+                    for (const auto &[id, state] : stream_updates_) {
+                        const auto found = owner_->report_streams_.find(id);
+                        if (found == owner_->report_streams_.end()) {
+                            std::terminate();
+                        }
+                        found->second = state;
+                    }
+                    owner_ = nullptr;
+                }
+
+            private:
+                [[nodiscard]] static ReportDeliveryIssue policy_issue(
+                        const ReportDeliveryPolicyError error) noexcept {
+                    switch (error) {
+                    case ReportDeliveryPolicyError::Rejected:
+                        return ReportDeliveryIssue::PolicyRejected;
+                    case ReportDeliveryPolicyError::MissingRoute:
+                        return ReportDeliveryIssue::MissingRoute;
+                    case ReportDeliveryPolicyError::AmbiguousRoute:
+                        return ReportDeliveryIssue::AmbiguousRoute;
+                    }
+                    return ReportDeliveryIssue::PolicyRejected;
+                }
+
+                [[nodiscard]] static ReportDeliveryDiagnostic diagnostic(
+                        const ReportDeliveryIssue issue, const OrderReportKind kind,
+                        const MarketTimestamp created_at,
+                        const InstrumentId instrument_id) noexcept {
+                    return ReportDeliveryDiagnostic{.issue = issue,
+                                                    .kind = kind,
+                                                    .created_at = created_at,
+                                                    .instrument_id = instrument_id};
+                }
+
+                [[nodiscard]] static std::optional<LatencyDuration> checked_delay(
+                        const MarketTimestamp from, const MarketTimestamp to) noexcept {
+                    const auto first = from.time_since_epoch().count();
+                    const auto last = to.time_since_epoch().count();
+                    if (last < first ||
+                        (first < 0 && last >
+                                              std::numeric_limits<std::int64_t>::max() + first)) {
+                        return std::nullopt;
+                    }
+                    return LatencyDuration::from_nanoseconds(last - first);
+                }
+
+                [[nodiscard]] std::optional<ReportDeliveryRequest> make_request(
+                        const ReplayPayload &payload, const OrderReportKind kind,
+                        const MarketTimestamp created_at) const noexcept {
+                    if (const auto *fill = std::get_if<Fill>(&payload)) {
+                        if (kind != OrderReportKind::Execution) {
+                            return std::nullopt;
+                        }
+                        return ReportDeliveryRequest{
+                                .kind = kind,
+                                .created_at = created_at,
+                                .instrument_id = fill->instrument_id(),
+                                .order_id = fill->order_id(),
+                                .submission_id = owner_->orders_.submission_id(fill->order_id()),
+                                .execution_id = fill->execution_id(),
+                                .cancel_request_id = std::nullopt,
+                        };
+                    }
+                    if (const auto *update = std::get_if<OrderUpdate>(&payload)) {
+                        if (kind != OrderReportKind::Acknowledgement &&
+                            kind != OrderReportKind::OrderState) {
+                            return std::nullopt;
+                        }
+                        return ReportDeliveryRequest{
+                                .kind = kind,
+                                .created_at = created_at,
+                                .instrument_id = update->instrument_id(),
+                                .order_id = update->order_id(),
+                                .submission_id = update->submission_id(),
+                                .execution_id = std::nullopt,
+                                .cancel_request_id = std::nullopt,
+                        };
+                    }
+                    if (const auto *cancel = std::get_if<OrderCancelReport>(&payload)) {
+                        if (kind != OrderReportKind::Cancellation) {
+                            return std::nullopt;
+                        }
+                        return ReportDeliveryRequest{
+                                .kind = kind,
+                                .created_at = created_at,
+                                .instrument_id = cancel->instrument_id(),
+                                .order_id = cancel->order_id(),
+                                .submission_id = std::nullopt,
+                                .execution_id = std::nullopt,
+                                .cancel_request_id = cancel->request_id(),
+                        };
+                    }
+                    return std::nullopt;
+                }
+
+                [[nodiscard]] ReportStreamState stream_state(
+                        const ReportStreamId stream) const {
+                    const auto staged = std::ranges::find(
+                            stream_updates_, stream,
+                            [](const auto &update) { return update.first; });
+                    if (staged != stream_updates_.end()) {
+                        return staged->second;
+                    }
+                    const auto found = owner_->report_streams_.find(stream);
+                    if (found != owner_->report_streams_.end()) {
+                        return found->second;
+                    }
+                    return {};
+                }
+
+                void update_stream(const ReportStreamId stream,
+                                   const ReportStreamState state) {
+                    const auto staged = std::ranges::find(
+                            stream_updates_, stream,
+                            [](const auto &update) { return update.first; });
+                    if (staged != stream_updates_.end()) {
+                        staged->second = state;
+                        return;
+                    }
+                    stream_updates_.reserve(stream_updates_.size() + 1);
+                    inserted_streams_.reserve(inserted_streams_.size() + 1);
+                    const auto [found, inserted] = owner_->report_streams_.try_emplace(stream);
+                    if (inserted) {
+                        inserted_streams_.push_back(stream);
+                    }
+                    stream_updates_.emplace_back(stream, state);
+                    static_cast<void>(found);
+                }
+
+                void rollback() noexcept {
+                    if (owner_ == nullptr) {
+                        return;
+                    }
+                    for (const auto stream : inserted_streams_) {
+                        const auto found = owner_->report_streams_.find(stream);
+                        if (found != owner_->report_streams_.end() && !found->second.has_report) {
+                            owner_->report_streams_.erase(found);
+                        }
+                    }
+                    owner_ = nullptr;
+                }
+
+                ExecutionReplayState *owner_{};
+                std::optional<PreparedReport> first_report_;
+                std::vector<PreparedReport> additional_reports_;
+                std::vector<std::pair<ReportStreamId, ReportStreamState>> stream_updates_;
+                std::vector<ReportStreamId> inserted_streams_;
+            };
+
+            template <ReportDeliveryPolicy Policy>
+            void set_report_delivery_policy(const Policy &policy) noexcept {
+                report_delivery_model_ = std::addressof(policy);
+                resolve_report_delivery_ = [](const void *model,
+                                              const ReportDeliveryRequest &request) {
+                    return static_cast<const Policy *>(model)->plan(request);
+                };
+            }
+
+            [[nodiscard]] ReportDeliveryStage stage_report_delivery() {
+                return ReportDeliveryStage{*this};
+            }
 
             template <typename Policy>
                 requires OrderEligibilityPolicy<Policy>
@@ -1455,8 +1785,10 @@ namespace orvyquant {
 
             [[nodiscard]] ExecutionReplayContext
             context(const MarketTimestamp now, const ReplayDispatchMetadata &metadata,
-                    const ReplayContext &replay) noexcept {
-                return ExecutionReplayContext{*this, now, metadata, replay};
+                    const ReplayContext &replay,
+                    const std::optional<ReportDeliveryTiming> &report_timing =
+                            std::nullopt) noexcept {
+                return ExecutionReplayContext{*this, now, metadata, replay, report_timing};
             }
 
             [[nodiscard]] RiskSubmissionResult
@@ -1894,6 +2226,9 @@ namespace orvyquant {
                 MarketTimestamp requested_at;
                 MarketTimestamp effective_at;
                 OrderClosureReason closure_reason;
+                std::optional<ReportDeliveryTiming> report_timing;
+                std::optional<WorkingOrder> reported_order_state;
+                bool report_pending_state{};
             };
 
             struct ExpiringOrder {
@@ -1915,6 +2250,7 @@ namespace orvyquant {
             struct VisibleSnapshot {
                 State state;
                 std::size_t pending_reports{};
+                std::uint64_t revision{};
             };
 
             struct PendingVisibility {
@@ -1922,11 +2258,13 @@ namespace orvyquant {
                 WorkingOrder order_after;
                 std::vector<std::pair<CurrencyId, Money>> cash_after;
                 std::optional<Position> position_after;
+                ReportDeliveryTiming timing;
             };
 
             struct PendingOrderUpdate {
                 OrderUpdate report;
                 WorkingOrder state;
+                ReportDeliveryTiming timing;
             };
 
             struct StagedOrderReport {
@@ -1940,12 +2278,19 @@ namespace orvyquant {
                 template <typename SnapshotFor>
                 OrderUpdateVisibilityStage(ExecutionReplayState &owner,
                                            const std::span<const OrderUpdate> reports,
+                                           const std::span<const ReportDeliveryTiming> timings,
                                            // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward): this visitor is invoked repeatedly as an lvalue.
                                            SnapshotFor &&snapshot_for)
                     : owner_{&owner} {
+                    if (reports.size() != timings.size()) {
+                        throw std::logic_error("Order report timing count does not match reports");
+                    }
                     staged_.reserve(reports.size());
                     try {
+                        auto timing = timings.begin();
                         for (const auto &report : reports) {
+                            const auto &report_timing = *timing;
+                            ++timing;
                             if (!report.order_id()) {
                                 continue;
                             }
@@ -1972,6 +2317,7 @@ namespace orvyquant {
                                 queue.push_back(PendingOrderUpdate{
                                         .report = report,
                                         .state = std::invoke(snapshot_for, report),
+                                        .timing = report_timing,
                                 });
                                 staged_.push_back({.id = id,
                                                    .submission = report.submission_id(),
@@ -2049,7 +2395,8 @@ namespace orvyquant {
                                                           // single visibility transition.
                         const WorkingOrder &order_after,
                         std::vector<std::pair<CurrencyId, Money>> cash_after = {},
-                        const std::optional<Position> &position_after = std::nullopt)
+                        const std::optional<Position> &position_after = std::nullopt,
+                        const ReportDeliveryTiming &timing = {})
                     : owner_{&owner}, execution_{fill.execution_id()},
                       order_{fill.order_id()} {
                     owner.visible_orders_.try_emplace(
@@ -2073,7 +2420,8 @@ namespace orvyquant {
                             execution_, PendingVisibility{.fill = fill,
                                                           .order_after = order_after,
                                                           .cash_after = std::move(cash_after),
-                                                          .position_after = position_after});
+                                                          .position_after = position_after,
+                                                          .timing = timing});
                     static_cast<void>(entry);
                     if (!inserted) {
                         throw std::logic_error("Execution visibility ID was already staged");
@@ -2117,64 +2465,136 @@ namespace orvyquant {
                 OrderId order_{};
             };
 
+            class CancelVisibilityStage {
+            public:
+                CancelVisibilityStage(ExecutionReplayState &owner, const WorkingOrder &before)
+                    : owner_{&owner}, order_{before.id()} {
+                    const auto [visible, inserted] = owner.visible_orders_.try_emplace(
+                            order_, VisibleSnapshot<WorkingOrder>{.state = before,
+                                                                  .pending_reports = 0,
+                                                                  .revision = 0});
+                    static_cast<void>(visible);
+                    inserted_visible_ = inserted;
+                }
+                CancelVisibilityStage(const CancelVisibilityStage &) = delete;
+                CancelVisibilityStage &operator=(const CancelVisibilityStage &) = delete;
+                CancelVisibilityStage(CancelVisibilityStage &&other) noexcept
+                    : owner_{std::exchange(other.owner_, nullptr)}, order_{other.order_},
+                      inserted_visible_{other.inserted_visible_} {}
+                CancelVisibilityStage &operator=(CancelVisibilityStage &&) = delete;
+                ~CancelVisibilityStage() noexcept { rollback(); }
+
+                void commit() noexcept {
+                    if (owner_ == nullptr) {
+                        return;
+                    }
+                    const auto visible = owner_->visible_orders_.find(order_);
+                    if (visible == owner_->visible_orders_.end()) {
+                        std::terminate();
+                    }
+                    ++visible->second.pending_reports;
+                    owner_ = nullptr;
+                }
+
+            private:
+                void rollback() noexcept {
+                    if (owner_ != nullptr && inserted_visible_) {
+                        owner_->visible_orders_.erase(order_);
+                    }
+                    owner_ = nullptr;
+                }
+
+                ExecutionReplayState *owner_{};
+                OrderId order_{};
+                bool inserted_visible_{};
+            };
+
             [[nodiscard]] VisibilityStage stage_visibility(
                     const Fill &fill, const WorkingOrder &before, const WorkingOrder &after,
                     std::vector<std::pair<CurrencyId, Money>> cash_after = {},
-                    const std::optional<Position> &position_after = std::nullopt) {
+                    const std::optional<Position> &position_after = std::nullopt,
+                    const ReportDeliveryTiming &timing = {}) {
                 return VisibilityStage{
-                        *this, fill, before, after, std::move(cash_after), position_after};
+                        *this, fill, before, after, std::move(cash_after), position_after,
+                        timing};
+            }
+
+            [[nodiscard]] CancelVisibilityStage stage_cancel_visibility(
+                    const WorkingOrder &before) {
+                return CancelVisibilityStage{*this, before};
             }
 
             template <typename SnapshotFor>
             [[nodiscard]] OrderUpdateVisibilityStage
             stage_order_update_visibility(const std::span<const OrderUpdate> reports,
+                                          const std::span<const ReportDeliveryTiming> timings,
                                           SnapshotFor &&snapshot_for) {
                 return OrderUpdateVisibilityStage{
-                        *this, reports, std::forward<SnapshotFor>(snapshot_for)};
+                        *this, reports, timings, std::forward<SnapshotFor>(snapshot_for)};
             }
 
-            void publish_order_update_report(const OrderUpdate &report) noexcept {
+            [[nodiscard]] std::optional<ReportDeliveryTiming> publish_order_update_report(
+                    const OrderUpdate &report,
+                    const MarketTimestamp strategy_visible_at) noexcept {
                 const auto pending = pending_order_updates_.find(report.submission_id());
                 if (pending == pending_order_updates_.end() || pending->second.empty()) {
-                    return;
+                    return std::nullopt;
                 }
-                const auto &staged = pending->second.front();
-                const auto &expected = staged.report;
-                if (expected.order_id() != report.order_id() ||
-                    expected.effective_at() != report.effective_at() ||
-                    expected.filled_quantity() != report.filled_quantity() ||
-                    expected.open_quantity() != report.open_quantity() ||
-                    expected.instrument_id() != report.instrument_id() ||
-                    expected.status() != report.status() ||
-                    expected.closure_reason() != report.closure_reason() ||
-                    expected.is_triggered() != report.is_triggered()) {
-                    return;
+                const auto staged = std::ranges::find_if(
+                        pending->second,
+                        [&report, strategy_visible_at](const PendingOrderUpdate &candidate) {
+                            const auto &expected = candidate.report;
+                            return candidate.timing.strategy_visible_at == strategy_visible_at &&
+                                   expected.order_id() == report.order_id() &&
+                                   expected.effective_at() == report.effective_at() &&
+                                   expected.filled_quantity() == report.filled_quantity() &&
+                                   expected.open_quantity() == report.open_quantity() &&
+                                   expected.instrument_id() == report.instrument_id() &&
+                                   expected.status() == report.status() &&
+                                   expected.closure_reason() == report.closure_reason() &&
+                                   expected.is_triggered() == report.is_triggered();
+                        });
+                if (staged == pending->second.end()) {
+                    return std::nullopt;
                 }
                 const auto reported_id = report.order_id();
                 if (!reported_id) {
-                    return;
+                    return std::nullopt;
                 }
+                const auto timing = staged->timing;
                 const auto id = *reported_id;
                 if (auto visible = visible_orders_.find(id); visible != visible_orders_.end()) {
-                    visible->second.state = staged.state;
-                    if (--visible->second.pending_reports == 0) {
+                    if (timing.order_state_revision >= visible->second.revision) {
+                        visible->second.state = staged->state;
+                        visible->second.revision = timing.order_state_revision;
+                    }
+                    if (visible->second.pending_reports != 0) {
+                        --visible->second.pending_reports;
+                    }
+                    if (visible->second.pending_reports == 0) {
                         visible_orders_.erase(visible);
                     }
                 }
-                pending->second.pop_front();
+                pending->second.erase(staged);
                 if (pending->second.empty()) {
                     pending_order_updates_.erase(pending);
                 }
+                return timing;
             }
 
-            void publish_fill_report(const Fill &fill) noexcept {
+            [[nodiscard]] std::optional<ReportDeliveryTiming> publish_fill_report(
+                    const Fill &fill) noexcept {
                 const auto pending = pending_visibility_.find(fill.execution_id());
                 if (pending == pending_visibility_.end() || pending->second.fill != fill) {
-                    return;
+                    return std::nullopt;
                 }
+                const auto timing = pending->second.timing;
                 if (auto visible = visible_orders_.find(fill.order_id());
                     visible != visible_orders_.end()) {
-                    visible->second.state = pending->second.order_after;
+                    if (timing.order_state_revision >= visible->second.revision) {
+                        visible->second.state = pending->second.order_after;
+                        visible->second.revision = timing.order_state_revision;
+                    }
                     if (--visible->second.pending_reports == 0) {
                         visible_orders_.erase(visible);
                     }
@@ -2182,7 +2602,12 @@ namespace orvyquant {
                 for (const auto &[currency, after] : pending->second.cash_after) {
                     if (auto visible = visible_cash_.find(currency);
                         visible != visible_cash_.end()) {
-                        visible->second.state = after;
+                        if (pending->second.timing.order_state_revision >=
+                            visible->second.revision) {
+                            visible->second.state = after;
+                            visible->second.revision =
+                                    pending->second.timing.order_state_revision;
+                        }
                         if (--visible->second.pending_reports == 0) {
                             visible_cash_.erase(visible);
                         }
@@ -2192,13 +2617,52 @@ namespace orvyquant {
                     const auto instrument = pending->second.fill.instrument_id();
                     if (auto visible = visible_positions_.find(instrument);
                         visible != visible_positions_.end()) {
-                        visible->second.state = pending->second.position_after;
+                        if (pending->second.timing.order_state_revision >=
+                            visible->second.revision) {
+                            visible->second.state = pending->second.position_after;
+                            visible->second.revision =
+                                    pending->second.timing.order_state_revision;
+                        }
                         if (--visible->second.pending_reports == 0) {
                             visible_positions_.erase(visible);
                         }
                     }
                 }
                 pending_visibility_.erase(pending);
+                return timing;
+            }
+
+            [[nodiscard]] std::optional<ReportDeliveryTiming> publish_cancel_report(
+                    const OrderCancelReport &report) noexcept {
+                const auto decision = cancel_requests_.find(report.request_id());
+                if (decision == cancel_requests_.end() ||
+                    decision->second.order_id != report.order_id() ||
+                    !decision->second.report_timing) {
+                    return std::nullopt;
+                }
+                const auto timing =
+                        decision->second.report_timing.value_or(ReportDeliveryTiming{});
+                if (decision->second.report_pending_state) {
+                    if (auto visible = visible_orders_.find(report.order_id());
+                        visible != visible_orders_.end()) {
+                        if (decision->second.reported_order_state &&
+                            timing.order_state_revision >= visible->second.revision) {
+                            visible->second.state =
+                                    *decision->second.reported_order_state;
+                            visible->second.revision = timing.order_state_revision;
+                        }
+                        if (visible->second.pending_reports != 0) {
+                            --visible->second.pending_reports;
+                        }
+                        if (visible->second.pending_reports == 0) {
+                            visible_orders_.erase(visible);
+                        }
+                    }
+                }
+                decision->second.report_pending_state = false;
+                decision->second.reported_order_state.reset();
+                decision->second.report_timing.reset();
+                return timing;
             }
 
             [[nodiscard]] std::optional<std::vector<std::pair<CurrencyId, Money>>>
@@ -2361,15 +2825,21 @@ namespace orvyquant {
                 if (std::holds_alternative<ReplayControlEvent>(event.payload())) {
                     return Outcome::success();
                 }
+                std::optional<ReportDeliveryTiming> report_timing;
                 if (const auto *fill = std::get_if<Fill>(&event.payload())) {
-                    publish_fill_report(*fill);
+                    report_timing = publish_fill_report(*fill);
                 } else if (const auto *update =
                                    std::get_if<OrderUpdate>(&event.payload())) {
-                    publish_order_update_report(*update);
+                    report_timing = publish_order_update_report(*update,
+                                                                event.available_at());
+                } else if (const auto *cancel =
+                                   std::get_if<OrderCancelReport>(&event.payload())) {
+                    report_timing = publish_cancel_report(*cancel);
                 }
                 const auto call_strategy = [&] {
                     const auto view =
-                            context(event.available_at(), replay.metadata(), replay);
+                            context(event.available_at(), replay.metadata(), replay,
+                                    report_timing);
                     std::invoke(strategy, event, view);
                 };
                 if constexpr (OrderArrivalExecutionPolicy<Policy>) {
@@ -2415,16 +2885,24 @@ namespace orvyquant {
                 auto &closure = prepared.value();
                 std::optional<OrderUpdateVisibilityStage> order_visibility;
                 std::optional<ReplayEvent> report;
+                std::optional<ReportDeliveryTiming> report_timing;
+                auto report_delivery = stage_report_delivery();
                 if (closure.update()) {
+                    const ReplayPayload payload{*closure.update()};
+                    const auto planned = report_delivery.add(
+                            payload, OrderReportKind::OrderState, delivery_at);
+                    if (!planned) {
+                        return Outcome::failure(planned.error());
+                    }
+                    report = report_delivery.at(planned.value()).event;
+                    report_timing = report_delivery.at(planned.value()).timing;
+                    const std::array timings{*report_timing};
                     order_visibility.emplace(stage_order_update_visibility(
                             std::span<const OrderUpdate>{&*closure.update(), 1},
+                            timings,
                             [&closure](const OrderUpdate &) -> const WorkingOrder & {
                                 return closure.after();
                             }));
-                    report = ReplayEvent::from_payload(*closure.update(), delivery_at);
-                    if (!report) {
-                        return Outcome::failure(ApplyFillError::OrderNotActive);
-                    }
                 }
                 const auto submission = orders_.submission_id(id);
                 if (!submission) {
@@ -2470,6 +2948,7 @@ namespace orvyquant {
                     if (report && !replay.schedule(*report)) {
                         std::terminate();
                     }
+                    report_delivery.commit();
                     closure.commit();
                     if (reservation_update) {
                         reservation_update->commit();
@@ -2520,16 +2999,24 @@ namespace orvyquant {
                     const auto report = OrderCancelReport::from_order(
                             control.cancel_request_id(), OrderCancelResult::TooLateToCancel,
                             *before, decision->second.requested_at, control.effective_at());
-                    const auto event = ReplayEvent::from_payload(report, control.effective_at());
-                    if (!event) {
-                        return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                    auto report_delivery = stage_report_delivery();
+                    const ReplayPayload payload{report};
+                    const auto planned = report_delivery.add(
+                            payload, OrderReportKind::Cancellation, control.effective_at());
+                    if (!planned) {
+                        return Outcome::failure(planned.error());
                     }
                     if (const auto reserved = replay.reserve_pending_additional(1); !reserved) {
                         return Outcome::failure(reserved.error());
                     }
-                    if (!replay.schedule(*event)) {
+                    const auto &scheduled = report_delivery.at(planned.value());
+                    if (!replay.schedule(scheduled.event)) {
                         std::terminate();
                     }
+                    report_delivery.commit();
+                    decision->second.report_timing = scheduled.timing;
+                    decision->second.reported_order_state = *before;
+                    decision->second.report_pending_state = false;
                     decision->second.receipt.result = OrderCancelResult::TooLateToCancel;
                     return Outcome::success();
                 };
@@ -2551,11 +3038,16 @@ namespace orvyquant {
                         control.cancel_request_id(), OrderCancelResult::Canceled,
                         closure.after(), decision->second.requested_at,
                         control.effective_at());
-                const auto report_event = ReplayEvent::from_payload(
-                        report, control.effective_at());
-                if (!report_event) {
-                    return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                auto report_delivery = stage_report_delivery();
+                const ReplayPayload report_payload{report};
+                const auto planned_report = report_delivery.add(
+                        report_payload, OrderReportKind::Cancellation,
+                        control.effective_at());
+                if (!planned_report) {
+                    return Outcome::failure(planned_report.error());
                 }
+                const auto &scheduled_report = report_delivery.at(planned_report.value());
+                auto cancellation_visibility = stage_cancel_visibility(*before);
                 std::optional<CapitalReservationBook::PreparedReservationTransition>
                         reservation_release;
                 if (!reservations_.for_order(control.order_id()).empty()) {
@@ -2583,15 +3075,20 @@ namespace orvyquant {
                         .closure_reason = decision->second.closure_reason,
                 };
                 const auto finalize = [&]() noexcept {
-                    if (!replay.schedule(*report_event)) {
+                    if (!replay.schedule(scheduled_report.event)) {
                         std::terminate();
                     }
+                    report_delivery.commit();
                     closure.commit();
                     if (reservation_release) {
                         reservation_release->commit();
                     }
                     retire_terminal_order(control.order_id());
                     decision->second.receipt.result = OrderCancelResult::Canceled;
+                    decision->second.report_timing = scheduled_report.timing;
+                    decision->second.reported_order_state = closure.after();
+                    decision->second.report_pending_state = true;
+                    cancellation_visibility.commit();
                 };
                 const auto committed = commit_lifecycle_transition(
                         effective, replay, finalize, 1);
@@ -3015,13 +3512,18 @@ namespace orvyquant {
                 if (!transition_order.update()) {
                     return Outcome::failure(ApplyFillError::OrderNotActive);
                 }
-                const auto report = ReplayEvent::from_payload(*transition_order.update(),
-                                                              evidence.triggered_at);
-                if (!report) {
-                    return Outcome::failure(ApplyFillError::OrderNotActive);
+                auto report_delivery = stage_report_delivery();
+                const ReplayPayload payload{*transition_order.update()};
+                const auto planned = report_delivery.add(
+                        payload, OrderReportKind::OrderState, evidence.triggered_at);
+                if (!planned) {
+                    return Outcome::failure(planned.error());
                 }
+                const auto &report = report_delivery.at(planned.value());
+                const std::array timings{report.timing};
                 auto visibility = stage_order_update_visibility(
                         std::span<const OrderUpdate>{&*transition_order.update(), 1},
+                        timings,
                         [&transition_order](const OrderUpdate &) -> const WorkingOrder & {
                             return transition_order.after();
                         });
@@ -3037,9 +3539,10 @@ namespace orvyquant {
                         .closure_reason = OrderClosureReason::None,
                 };
                 const auto finalize = [&]() noexcept {
-                    if (!replay.schedule(*report)) {
+                    if (!replay.schedule(report.event)) {
                         std::terminate();
                     }
+                    report_delivery.commit();
                     transition_order.commit();
                     visibility.commit();
                 };
@@ -3555,9 +4058,36 @@ namespace orvyquant {
                 if (staged.application() == FillApplication::AlreadyApplied) {
                     return Outcome::success();
                 }
+                auto report_delivery = stage_report_delivery();
+                std::vector<ReplayEvent> events_after_commit;
+                std::vector<ReportDeliveryTiming> closure_report_timings;
+                if (staged.closure_reports().size() < events_after_commit.max_size()) {
+                    events_after_commit.reserve(staged.closure_reports().size() + 1);
+                    closure_report_timings.reserve(staged.closure_reports().size());
+                }
+                const ReplayPayload fill_payload{fill};
+                const auto planned_fill = report_delivery.add(
+                        fill_payload, OrderReportKind::Execution, now);
+                if (!planned_fill) {
+                    return Outcome::failure(planned_fill.error());
+                }
+                const auto fill_report = report_delivery.at(planned_fill.value());
+                events_after_commit.push_back(fill_report.event);
+                for (const auto &update : staged.closure_reports()) {
+                    const ReplayPayload update_payload{update};
+                    const auto planned_update = report_delivery.add(
+                            update_payload, OrderReportKind::OrderState, now);
+                    if (!planned_update) {
+                        return Outcome::failure(planned_update.error());
+                    }
+                    const auto &report = report_delivery.at(planned_update.value());
+                    events_after_commit.push_back(report.event);
+                    closure_report_timings.push_back(report.timing);
+                }
                 auto order_visibility =
                         stage_order_update_visibility(
                                 staged.closure_reports(),
+                                closure_report_timings,
                                 [&staged](const OrderUpdate &update) -> const WorkingOrder & {
                                     const auto id = update.order_id();
                                     const auto *after = id ? staged.after_order(*id) : nullptr;
@@ -3580,7 +4110,6 @@ namespace orvyquant {
                 std::vector<FeePosting> lifecycle_due_fees;
                 std::vector<OrderLifecycleFeePostingBatch> lifecycle_batches;
                 std::vector<typename Model::Proposal> lifecycle_proposals;
-                std::vector<ReplayEvent> events_after_commit;
                 for (const auto &fee : fee_postings) {
                     if (fee.order_id() != fill.order_id() || fee.submission_id()) {
                         return Outcome::failure(LedgerError::FeeOrderMismatch);
@@ -3864,18 +4393,6 @@ namespace orvyquant {
                     }
                 }
 
-                const auto report = ReplayEvent::from_payload(fill, now);
-                if (!report) {
-                    return Outcome::failure(ExecutionReplayFailure::InvalidFill);
-                }
-                events_after_commit.push_back(*report);
-                for (const auto &update : staged.closure_reports()) {
-                    const auto lifecycle_report = ReplayEvent::from_payload(update, now);
-                    if (!lifecycle_report) {
-                        return Outcome::failure(ExecutionReplayFailure::InvalidFill);
-                    }
-                    events_after_commit.push_back(*lifecycle_report);
-                }
                 const auto reserved =
                         replay.reserve_pending_additional(events_after_commit.size());
                 if (!reserved) {
@@ -3890,13 +4407,14 @@ namespace orvyquant {
                         fill, staged.before(), staged.after(),
                         cash_after ? std::move(*cash_after)
                                    : std::vector<std::pair<CurrencyId, Money>>{},
-                        projected_position);
+                        projected_position, fill_report.timing);
                 const auto finalize = [&]() noexcept {
                     for (const auto &queued_event : events_after_commit) {
                         if (!replay.schedule(queued_event)) {
                             std::terminate();
                         }
                     }
+                    report_delivery.commit();
                     fee_model.commit(std::move(proposal));
                     for (auto &lifecycle_proposal : lifecycle_proposals) {
                         fee_model.commit(std::move(lifecycle_proposal));
@@ -4034,6 +4552,7 @@ namespace orvyquant {
             std::map<InstrumentId, VisibleSnapshot<std::optional<Position>>>
                     visible_positions_;
             std::map<ExecutionId, PendingVisibility> pending_visibility_;
+            std::map<ReportStreamId, ReportStreamState> report_streams_;
             std::map<OrderSubmissionId, RiskSubmissionDecision> risk_decisions_;
             std::map<OrderSubmissionId, BatchIntentAlias> batch_intent_aliases_;
             std::map<OrderSubmissionId, std::pair<PositionTargetKey, IntentRevision>>
@@ -4041,6 +4560,7 @@ namespace orvyquant {
             const void *hard_risk_model_{};
             HardRiskEvaluator evaluate_hard_risk_{};
             std::uint64_t last_execution_{0};
+            std::uint64_t next_order_state_revision_{};
             bool submitting_{false};
             bool batch_preflighting_{false};
             bool canceling_{false};
@@ -4069,6 +4589,8 @@ namespace orvyquant {
             const void *order_eligibility_model_{};
             OrderEffectiveTimeResolver resolve_order_effective_at_{};
             CancellationEffectiveTimeResolver resolve_cancellation_effective_at_{};
+            const void *report_delivery_model_{};
+            ReportDeliveryResolver resolve_report_delivery_{};
             struct OrderTiming {
                 MarketTimestamp effective_at;
             };
@@ -4583,6 +5105,8 @@ namespace orvyquant {
      * ID assignment. Risk rejection returns diagnostics without mutating submission state.
      * @param order_eligibility Determines the order's venue-effective time from its
      * strategy decision time. The zero-latency model is the default.
+     * @param report_delivery Selects report delay, optional ordered stream, route,
+     * and profile attribution. The immediate policy is the default.
      * @return Success or the first replay or execution error.
      *
      * Observation matching and its accounting commit run before strategy
@@ -4605,15 +5129,23 @@ namespace orvyquant {
      * `on_fill_applied` runs only after the engine successfully applies a fill.
      * A timing policy may provide `cancellation_effective_at`; otherwise its
      * `order_effective_at` result is used for cancellation messages as well.
+     * Generated acknowledgements, order-state updates, fills, and cancellation
+     * reports are scheduled at their modeled strategy-visible times. A declared
+     * ordered report stream preserves creation order and records any additional
+     * queueing delay needed to do so. Reports on independent streams may arrive
+     * out of order; order-state revisions prevent an older snapshot from
+     * overwriting a newer one.
      */
     template <ReplayEventRange Events, typename Policy, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,
               typename HardRiskGateType = detail::NoHardRiskGate,
-              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility>
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
+              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
                  OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
+                 ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
                  std::invocable<Handler &, const ReplayEvent &,
                                 const ExecutionReplayContext &>
     [[nodiscard]] Result<void, ExecutionReplayError>
@@ -4631,7 +5163,8 @@ namespace orvyquant {
                                                                 // validator is reused per order.
                           {},
                           const HardRiskGateType &hard_risk_gate = {},
-                          const OrderEligibilityPolicyType &order_eligibility = {}) {
+                          const OrderEligibilityPolicyType &order_eligibility = {},
+                          const ReportDeliveryPolicyType &report_delivery = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, ExecutionReplayError>::failure(
@@ -4650,6 +5183,7 @@ namespace orvyquant {
         detail::ExecutionReplayState state{nullptr, policy, input_capabilities,
                                            session_calendar, order_terms};
         state.set_order_eligibility_policy(order_eligibility);
+        state.set_report_delivery_policy(report_delivery);
         state.set_order_validation(order_terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_scheduled_replay<ExecutionReplayError>(
@@ -4706,6 +5240,8 @@ namespace orvyquant {
      * candidate executions before their accounting transaction commits.
      * @param order_eligibility Determines the order's venue-effective time from its
      * strategy decision time. The zero-latency model is the default.
+     * @param report_delivery Selects report delay, optional ordered stream, route,
+     * and profile attribution. The immediate policy is the default.
      * @return Success or the first replay, execution, order, or ledger failure.
      *
      * Fees effective at execution time commit atomically with trade cash and
@@ -4724,11 +5260,13 @@ namespace orvyquant {
               typename ValidationPolicy = DefaultOrderValidationPolicy,
               typename HardRiskGateType = detail::NoHardRiskGate,
               typename ExecutionCapitalPolicyType = UnrestrictedExecutionCapitalPolicy,
-              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility>
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
+              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
                  OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
+                 ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
                  CapitalExecutionPolicy<ExecutionCapitalPolicyType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<Model>> &&
@@ -4754,7 +5292,8 @@ namespace orvyquant {
             {},
             const HardRiskGateType &hard_risk_gate = {},
             const ExecutionCapitalPolicyType &capital_policy = {},
-            const OrderEligibilityPolicyType &order_eligibility = {}) {
+            const OrderEligibilityPolicyType &order_eligibility = {},
+            const ReportDeliveryPolicyType &report_delivery = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -4778,6 +5317,7 @@ namespace orvyquant {
         detail::ExecutionReplayState state{&ledger, policy, input_capabilities,
                                            session_calendar, order_terms};
         state.set_order_eligibility_policy(order_eligibility);
+        state.set_report_delivery_policy(report_delivery);
         state.set_order_validation(order_terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
         if constexpr (!std::same_as<ExecutionCapitalPolicyType,
@@ -4842,6 +5382,8 @@ namespace orvyquant {
      * ID assignment. Risk rejection returns diagnostics without mutating submission state.
      * @param order_eligibility Determines venue-effective time for orders submitted
      * by the strategy; zero latency remains the default.
+     * @param report_delivery Selects report delay, optional ordered stream, route,
+     * and profile attribution. The immediate policy is the default.
      * @return Success or the first replay, execution, accounting, or lifecycle
      * failure.
      *
@@ -4856,11 +5398,13 @@ namespace orvyquant {
               typename Observer, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,
               typename HardRiskGateType = detail::NoHardRiskGate,
-              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility>
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
+              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
                  OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
+                 ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<FeeModelType>> &&
                  std::invocable<Observer &, const InstrumentLifecycleEvent &> &&
@@ -4892,7 +5436,8 @@ namespace orvyquant {
                                                   // validator is reused per order.
             {},
             const HardRiskGateType &hard_risk_gate = {},
-            const OrderEligibilityPolicyType &order_eligibility = {}) {
+            const OrderEligibilityPolicyType &order_eligibility = {},
+            const ReportDeliveryPolicyType &report_delivery = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -4911,6 +5456,7 @@ namespace orvyquant {
         detail::ExecutionReplayState state{&ledger, policy, input_capabilities,
                                            session_calendar, &terms};
         state.set_order_eligibility_policy(order_eligibility);
+        state.set_report_delivery_policy(report_delivery);
         state.set_order_validation(&terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_scheduled_replay<AccountingReplayError>(
