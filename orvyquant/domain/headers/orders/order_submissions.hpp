@@ -63,6 +63,7 @@ namespace orvyquant {
         InstrumentClosed,              ///< The instrument's configured lifecycle cutoff has passed.
         LifecycleFeePostingFailed,     ///< Lifecycle fee accounting rejected this admission.
         OrderEligibilityTimeInvalid,   ///< The configured order-path model could not resolve a usable effective time.
+        ReportDeliveryFailed,          ///< The acknowledgement report could not be scheduled.
     };
 
     /// Indicates whether an execution changed the registered order.

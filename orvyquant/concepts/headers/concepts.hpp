@@ -18,6 +18,7 @@
 #include "orvyquant/domain/headers/replay/latency_intervals.hpp"
 #include "orvyquant/domain/headers/replay/stochastic_latency_profile.hpp"
 #include "orvyquant/domain/headers/replay/latency_routes.hpp"
+#include "orvyquant/domain/headers/replay/report_delivery.hpp"
 #include "orvyquant/domain/headers/replay/order_eligibility.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
@@ -58,6 +59,14 @@ namespace orvyquant {
             const OrderRequest &request) {
         { policy.order_effective_at(decision_ready_at, request) }
                 noexcept -> std::same_as<Result<MarketTimestamp, OrderEligibilityError>>;
+    };
+
+    /// Plans report latency and optional ordered-stream/route attribution.
+    template <typename Policy>
+    concept ReportDeliveryPolicy = requires(
+            const Policy &policy, const ReportDeliveryRequest &request) {
+        { policy.plan(request) }
+                -> std::same_as<Result<ReportDeliveryDecision, ReportDeliveryPolicyError>>;
     };
 
     /// Resolves one named stage from observed timing evidence and explicit assumptions.
