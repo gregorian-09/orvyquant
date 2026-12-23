@@ -5,21 +5,6 @@
 
 namespace orvyquant {
 
-    namespace detail {
-        class BooleanFlagReset {
-        public:
-            explicit BooleanFlagReset(bool &active) noexcept : active_{&active} { *active_ = true; }
-            BooleanFlagReset(const BooleanFlagReset &) = delete;
-            BooleanFlagReset &operator=(const BooleanFlagReset &) = delete;
-            BooleanFlagReset(BooleanFlagReset &&) = delete;
-            BooleanFlagReset &operator=(BooleanFlagReset &&) = delete;
-            ~BooleanFlagReset() noexcept { *active_ = false; }
-
-        private:
-            bool *active_;
-        };
-    } // namespace detail
-
     std::optional<DepthSnapshotView> DepthBooksView::find(const DepthBookKey key) const {
         const auto book = books_.find(key);
         if (book == books_.end()) {
@@ -316,6 +301,9 @@ namespace orvyquant {
         }
         if (canceled.value().result == OrderCancelResult::TooLateToCancel) {
             return Outcome::failure(OrderReplaceFailure::TooLateToCancel);
+        }
+        if (canceled.value().result == OrderCancelResult::Pending) {
+            return Outcome::failure(OrderReplaceFailure::CancellationPending);
         }
 
         const auto filled = previous->filled_quantity();
@@ -673,7 +661,9 @@ namespace orvyquant {
             bool eligibility_reserved = false;
             bool timing_reserved = false;
             bool opportunity_reserved = false;
+            bool arrival_tracking_reserved = false;
             std::optional<OrderId> admitted_id;
+            std::optional<ReplayEvent> arrival_wake;
             const auto rollback_admission = [&] noexcept {
                 if (admitted_id) {
                     const auto ordinal = std::to_underlying(*admitted_id);
@@ -685,6 +675,12 @@ namespace orvyquant {
                     }
                     if (ordinal != 0 && ordinal == missed_execution_opportunities_.size()) {
                         missed_execution_opportunities_.pop_back();
+                    }
+                    if (ordinal != 0 && ordinal == pending_arrival_active_.size()) {
+                        if (pending_arrival_active_.at(pending_arrival_active_.size() - 1U) != 0U) {
+                            --active_pending_arrivals_;
+                        }
+                        pending_arrival_active_.pop_back();
                     }
                     const auto arrival = std::ranges::find(
                             pending_arrivals_, *admitted_id, &PendingArrival::id);
@@ -703,7 +699,7 @@ namespace orvyquant {
                     }
                     const auto expiring = std::ranges::find(expiry_heap_, *admitted_id, &ExpiringOrder::id);
                     if (expiring != expiry_heap_.end()) {
-                        *expiring = expiry_heap_.back();
+                        *expiring = expiry_heap_.at(expiry_heap_.size() - 1U);
                         expiry_heap_.pop_back();
                         std::ranges::make_heap(expiry_heap_, EarlierExpiry{});
                     }
@@ -714,6 +710,7 @@ namespace orvyquant {
                     eligibility_reserved = false;
                     timing_reserved = false;
                     opportunity_reserved = false;
+                    arrival_tracking_reserved = false;
                 } else {
                     if (eligibility_reserved) {
                         eligibility_barriers_.pop_back();
@@ -726,6 +723,10 @@ namespace orvyquant {
                     if (opportunity_reserved) {
                         missed_execution_opportunities_.pop_back();
                         opportunity_reserved = false;
+                    }
+                    if (arrival_tracking_reserved) {
+                        pending_arrival_active_.pop_back();
+                        arrival_tracking_reserved = false;
                     }
                     if (pending_reserved) {
                         pending_entry->second.pop_back();
@@ -745,7 +746,8 @@ namespace orvyquant {
             try {
                 if (std::to_underlying(orders_.last_accepted_id()) != eligibility_barriers_.size() ||
                     order_timings_.size() != eligibility_barriers_.size() ||
-                    missed_execution_opportunities_.size() != eligibility_barriers_.size()) {
+                    missed_execution_opportunities_.size() != eligibility_barriers_.size() ||
+                    pending_arrival_active_.size() != eligibility_barriers_.size()) {
                     return Outcome::failure(OrderSubmissionError::InProgress);
                 }
                 eligibility_barriers_.push_back(std::numeric_limits<std::uint64_t>::max());
@@ -755,6 +757,8 @@ namespace orvyquant {
                 timing_reserved = true;
                 missed_execution_opportunities_.push_back(0U);
                 opportunity_reserved = true;
+                pending_arrival_active_.push_back(0U);
+                arrival_tracking_reserved = true;
                 // Allocate replay tracking before the registry publishes an accepted ID.
                 if (queue_working_orders_) {
                     pending_entry = pending_.try_emplace(request.instrument_id()).first;
@@ -778,13 +782,28 @@ namespace orvyquant {
                         rollback_admission();
                         return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
                     }
-                    if (execution_policy_ != nullptr && !queue_working_orders_ &&
-                        order_effective_at > now) {
-                        pending_arrivals_.push_back(PendingArrival{
-                                .effective_at = order_effective_at,
-                                .id = *receipt.value().order_id,
-                        });
-                        std::ranges::push_heap(pending_arrivals_, LaterArrival{});
+                    if (!queue_working_orders_ && order_effective_at > now) {
+                        if (execution_policy_ != nullptr) {
+                            pending_arrivals_.push_back(PendingArrival{
+                                    .effective_at = order_effective_at,
+                                    .id = *receipt.value().order_id,
+                            });
+                            std::ranges::push_heap(pending_arrivals_, LaterArrival{});
+                        }
+                        const ReplayPayload payload{ReplayControlEvent::order_arrival(
+                                *receipt.value().order_id, order_effective_at)};
+                        const auto wake = ReplayEvent::from_payload(payload, order_effective_at);
+                        if (!wake) {
+                            rollback_admission();
+                            return Outcome::failure(
+                                    OrderSubmissionError::OrderEligibilityTimeInvalid);
+                        }
+                        arrival_wake = *wake;
+                        if (!replay.reserve_pending_additional(1)) {
+                            rollback_admission();
+                            return Outcome::failure(
+                                    OrderSubmissionError::OrderEligibilityTimeInvalid);
+                        }
                     }
                     auto fee_estimate = estimate_fee_reserve(*after, now);
                     if (!fee_estimate) {
@@ -809,7 +828,8 @@ namespace orvyquant {
                         pending_entry->second.back().id = *receipt.value().order_id;
                     }
                     if (expiry_reserved) {
-                        expiry_heap_.back().id = *receipt.value().order_id;
+                        expiry_heap_.at(expiry_heap_.size() - 1U).id =
+                                *receipt.value().order_id;
                         std::ranges::push_heap(expiry_heap_, EarlierExpiry{});
                     }
 
@@ -825,19 +845,47 @@ namespace orvyquant {
                                                           ? OrderClosureReason::Replacement
                                                           : OrderClosureReason::None,
                         };
-                        const auto finalize = [&staged_reservation] noexcept {
+                        const auto finalize = [&staged_reservation, &arrival_wake,
+                                               &replay] noexcept {
+                            if (arrival_wake && !replay.schedule(*arrival_wake)) {
+                                std::terminate();
+                            }
                             if (staged_reservation) {
                                 staged_reservation->commit();
                             }
                         };
-                        if (const auto fees = commit_lifecycle_transition(transition, replay, finalize);
+                        if (const auto fees = commit_lifecycle_transition(
+                                    transition, replay, finalize, arrival_wake ? 1U : 0U);
                             !fees) {
                             rollback_admission();
                             return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
                         }
-                    } else if (staged_reservation) {
-                        staged_reservation->commit();
+                    } else {
+                        if (staged_reservation) {
+                            staged_reservation->commit();
+                        }
+                        if (arrival_wake && !replay.schedule(*arrival_wake)) {
+                            std::terminate();
+                        }
                     }
+                    if (arrival_wake) {
+                        const auto *control =
+                                std::get_if<ReplayControlEvent>(&arrival_wake->payload());
+                        const auto ordinal = control == nullptr
+                                                     ? std::uint64_t{0}
+                                                     : static_cast<std::uint64_t>(control->order_id());
+                        if (ordinal == 0 || ordinal > pending_arrival_active_.size()) {
+                            std::terminate();
+                        }
+                        auto &active = pending_arrival_active_.at(
+                                static_cast<std::size_t>(ordinal - 1U));
+                        if (active != 0U) {
+                            std::terminate();
+                        }
+                        active = 1U;
+                        ++active_pending_arrivals_;
+                    }
+                    arrival_tracking_reserved = false;
                     if (expiry_reserved) {
                         ++active_expiring_orders_;
                     }
@@ -851,6 +899,8 @@ namespace orvyquant {
                     timing_reserved = false;
                     missed_execution_opportunities_.pop_back();
                     opportunity_reserved = false;
+                    pending_arrival_active_.pop_back();
+                    arrival_tracking_reserved = false;
                     if (pending_reserved) {
                         pending_entry->second.pop_back();
                         pending_reserved = false;
@@ -1169,8 +1219,23 @@ namespace orvyquant {
                         return false;
                     }
                     const auto ordinal = std::to_underlying(*id);
-                    if (ordinal == eligibility_barriers_.size()) {
-                        eligibility_barriers_.pop_back();
+                    if (ordinal == 0 || ordinal != eligibility_barriers_.size() ||
+                        ordinal != order_timings_.size() ||
+                        ordinal != missed_execution_opportunities_.size() ||
+                        ordinal != pending_arrival_active_.size()) {
+                        return false;
+                    }
+                    retire_pending_arrival(*id);
+                    pending_arrival_active_.pop_back();
+                    eligibility_barriers_.pop_back();
+                    order_timings_.pop_back();
+                    missed_execution_opportunities_.pop_back();
+                    const auto arrival = std::ranges::find(
+                            pending_arrivals_, *id, &PendingArrival::id);
+                    if (arrival != pending_arrivals_.end()) {
+                        *arrival = pending_arrivals_.at(pending_arrivals_.size() - 1U);
+                        pending_arrivals_.pop_back();
+                        std::ranges::make_heap(pending_arrivals_, LaterArrival{});
                     }
                     if (const auto pending = pending_.find(order->request().instrument_id());
                         pending != pending_.end()) {
@@ -1184,8 +1249,12 @@ namespace orvyquant {
                     }
                     const auto expiry = std::ranges::find(expiry_heap_, *id, &ExpiringOrder::id);
                     if (expiry != expiry_heap_.end()) {
-                        *expiry = expiry_heap_.back();
+                        *expiry = expiry_heap_.at(expiry_heap_.size() - 1U);
                         expiry_heap_.pop_back();
+                        if (active_expiring_orders_ == 0) {
+                            std::terminate();
+                        }
+                        --active_expiring_orders_;
                         std::ranges::make_heap(expiry_heap_, EarlierExpiry{});
                     }
                     order_groups_.erase(*id);
@@ -1496,12 +1565,89 @@ namespace orvyquant {
             if (!before) {
                 return Outcome::failure(OrderCancelError::UnknownOrder);
             }
-            auto result = is_terminal(before->status())
+            if (!is_terminal(before->status()) &&
+                before->status() != OrderStatus::PendingCancel) {
+                const auto timing = resolve_cancellation_effective_at_ == nullptr
+                                            ? Result<MarketTimestamp, OrderEligibilityError>::success(now)
+                                            : resolve_cancellation_effective_at_(
+                                                      order_eligibility_model_, now,
+                                                      before->request());
+                if (!timing || timing.value() < now) {
+                    return Outcome::failure(OrderCancelError::EligibilityTimeInvalid);
+                }
+                if (timing.value() > now) {
+                    const OrderCancelReceipt receipt{
+                            .request_id = request_id,
+                            .order_id = order_id,
+                            .result = OrderCancelResult::Pending,
+                            .is_new = true,
+                    };
+                    const auto decision = cancel_requests_.emplace(
+                                                                  request_id,
+                                                                  CancelDecision{.order_id = order_id,
+                                                                                 .receipt = receipt,
+                                                                                 .requested_at = now,
+                                                                                 .effective_at = timing.value(),
+                                                                                 .closure_reason = closure_reason})
+                                                  .first;
+                    try {
+                        auto staged = orders_.prepare_cancel_request(order_id, now);
+                        if (!staged || !staged.value().update()) {
+                            cancel_requests_.erase(decision);
+                            return Outcome::failure(OrderCancelError::MutationInProgress);
+                        }
+                        auto pending = std::move(staged).value();
+                        const auto update = ReplayEvent::from_payload(
+                                *pending.update(), now);
+                        const ReplayPayload wake_payload{
+                                ReplayControlEvent::cancellation_effectiveness(
+                                        request_id, order_id, timing.value())};
+                        const auto wake = ReplayEvent::from_payload(
+                                wake_payload, timing.value());
+                        if (!update || !wake) {
+                            cancel_requests_.erase(decision);
+                            return Outcome::failure(OrderCancelError::SchedulingRejected);
+                        }
+                        const OrderLifecycleFeeEvent requested{
+                                .id = {.kind = OrderLifecycleFeeKind::CancellationRequested,
+                                       .source = request_id,
+                                       .order_id = order_id},
+                                .request = before->request(),
+                                .before = std::addressof(*before),
+                                .after = std::addressof(pending.after()),
+                                .requested_at = now,
+                                .effective_at = now,
+                                .closure_reason = closure_reason,
+                        };
+                        const auto finalize = [&]() noexcept {
+                            if (!replay.schedule(*update) || !replay.schedule(*wake)) {
+                                std::terminate();
+                            }
+                            pending.commit();
+                        };
+                        const auto committed = commit_lifecycle_transition(
+                                requested, replay, finalize, 2);
+                        if (!committed) {
+                            cancel_requests_.erase(decision);
+                            return Outcome::failure(
+                                    std::holds_alternative<ReplayScheduleError>(committed.error())
+                                            ? OrderCancelError::SchedulingRejected
+                                            : OrderCancelError::LifecycleFeePostingFailed);
+                        }
+                        return Outcome::success(receipt);
+                    } catch (...) {
+                        cancel_requests_.erase(decision);
+                        throw;
+                    }
+                }
+            }
+            const bool already_pending = before->status() == OrderStatus::PendingCancel;
+            auto result = is_terminal(before->status()) || already_pending
                                   ? OrderCancelResult::TooLateToCancel
                                   : OrderCancelResult::Canceled;
             OrderCancelReceipt receipt{.request_id = request_id, .order_id = order_id, .result = result, .is_new = true};
             const auto decision = cancel_requests_.emplace(
-                                                          request_id, CancelDecision{.order_id = order_id, .receipt = receipt})
+                                                          request_id, CancelDecision{.order_id = order_id, .receipt = receipt, .requested_at = now, .effective_at = now, .closure_reason = closure_reason})
                                           .first;
             try {
                 std::optional<OrderSubmissions::PreparedOrderClosure> prepared;
@@ -1568,7 +1714,7 @@ namespace orvyquant {
                         if (reservation_release) {
                             reservation_release->commit();
                         }
-                        retire_expiry_order(order_id);
+                        retire_terminal_order(order_id);
                     }
                 };
                 const auto committed = result == OrderCancelResult::Canceled
@@ -1780,12 +1926,12 @@ namespace orvyquant {
             }
             staged.commit();
             if (is_terminal(staged.after().status())) {
-                retire_expiry_order(staged.after().id());
+                retire_terminal_order(staged.after().id());
             }
             for (const auto &update : staged.closure_reports()) {
                 if (const auto id = update.order_id()) {
                     if (*id != staged.after().id()) {
-                        retire_expiry_order(*id);
+                        retire_terminal_order(*id);
                     }
                 }
             }

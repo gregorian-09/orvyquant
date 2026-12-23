@@ -497,6 +497,68 @@ namespace {
         return passed;
     }
 
+    /** @brief A delayed L2 order sweeps the last visible book at its exact arrival time.
+     * The book is available at 0 ns, the order becomes venue-effective at 5 ns,
+     * and the next historical event is at 9 ns. The fill uses the 0 ns book and
+     * carries the exact 5 ns arrival timestamp without a timer callback.
+     */
+    bool delayed_depth_arrival_wakes_at_effective_time() {
+        constexpr std::array one_ask{
+                DepthLevel{.price = price(10'200), .displayed_size = quantity(1)}};
+        const DepthSnapshotView one_level{.bids = bids, .asks = one_ask};
+        constexpr MarketTimestamp arrival_at{5ns};
+        const std::array feed{
+                depth(DepthFrame{.observation = one_level,
+                                 .timestamp = MarketTimestamp{0ns},
+                                 .book = primary},
+                      MarketTimestamp{0ns}),
+                probe(MarketTimestamp{0ns}),
+                probe(MarketTimestamp{9ns}),
+        };
+        const FixedLatencyOrderEligibility eligibility{LatencyStageDurations{
+                .outbound_route = test_support::must_have_value(
+                        LatencyDuration::from_nanoseconds(5)),
+        }};
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(money(initial_cash))) {
+            return false;
+        }
+        FeeModelFixture fees;
+        const auto select_book = [](const WorkingOrder &) -> std::optional<BookId> {
+            return primary.book_id;
+        };
+        std::optional<OrderId> accepted;
+        std::size_t fills = 0;
+        bool control_exposed = false;
+        const auto replayed = replay_with_depth_accounting(
+                feed, select_book, CarryForwardDepthReplenishment{}, cash_model,
+                fees, ledger,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    control_exposed = control_exposed ||
+                                      std::holds_alternative<ReplayControlEvent>(event.payload());
+                    if (std::holds_alternative<MarketEvent>(event.payload()) &&
+                        event.available_at() == MarketTimestamp{0ns}) {
+                        const auto submitted = context.submit(submission(1), buy(1));
+                        accepted = submitted
+                                           ? test_support::must_have_value(submitted).order_id
+                                           : std::nullopt;
+                    } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                        ++fills;
+                        if (fill->order_id() != OrderId{1} ||
+                            fill->executed_at() != arrival_at ||
+                            fill->price() != price(10'200) ||
+                            fill->quantity() != quantity(1)) {
+                            control_exposed = true;
+                        }
+                    }
+                },
+                0, {}, nullptr, DefaultOrderValidationPolicy{},
+                UnrestrictedExecutionCapitalPolicy{}, eligibility);
+        const auto position = ledger.position(primary.instrument_id);
+        return replayed && accepted == OrderId{1} && fills == 1 && !control_exposed &&
+               position && position->quantity().scaled_units() == 1;
+    }
+
 } // namespace
 
 int main() try {
@@ -514,7 +576,8 @@ int main() try {
         !check("retry unconsumed level", retries_unconsumed_level_after_commit_failure()) ||
         !check("scratch and refresh", grows_scratch_for_fills_and_reopens_refreshed_levels()) ||
         !check("quote quality", respects_quality_on_arrival()) ||
-        !check("capital rejection liquidity", rejected_depth_fill_does_not_consume_displayed_liquidity())) {
+        !check("capital rejection liquidity", rejected_depth_fill_does_not_consume_displayed_liquidity()) ||
+        !check("delayed arrival exact wake", delayed_depth_arrival_wakes_at_effective_time())) {
         return 1;
     }
     return 0;

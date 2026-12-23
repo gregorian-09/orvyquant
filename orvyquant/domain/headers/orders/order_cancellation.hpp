@@ -23,10 +23,11 @@ namespace orvyquant {
         friend constexpr auto operator<=>(const OrderCancelRequestId &, const OrderCancelRequestId &) = default;
     };
 
-    /// Outcome of the generic zero-latency cancellation attempt.
+    /// Outcome of a cancellation request under its configured timing model.
     enum class OrderCancelResult : std::uint8_t {
         Canceled,        ///< The order was live and its remaining quantity was canceled.
         TooLateToCancel, ///< The order was already terminal when the request was processed.
+        Pending,         ///< Request was accepted; effectiveness is scheduled for later.
     };
 
     /// Errors returned before a cancellation request is recorded.
@@ -37,6 +38,7 @@ namespace orvyquant {
         MutationInProgress,        ///< A reentrant order mutation was rejected.
         LifecycleFeePostingFailed, ///< Lifecycle fee accounting rejected cancellation.
         ReservationFailed,         ///< Capital reservation release could not be staged.
+        EligibilityTimeInvalid,    ///< The timing policy returned an unusable effective time.
     };
 
     /// Receipt for a cancellation request and an exact retry.
@@ -55,9 +57,8 @@ namespace orvyquant {
     /**
      * @brief Auditable cancellation result with the final order-state snapshot.
      *
-     * The current engine baseline has zero cancel and report latency, so the
-     * request, effective change, and report share one timestamp. The record
-     * keeps request and effective times separate for future latency profiles.
+     * The effective change and report share a timestamp in the current engine
+     * path. `requested_at` may precede it while a cancellation is pending.
      * Quantities use the order's adapter-supplied unit convention.
      */
     class OrderCancelReport {

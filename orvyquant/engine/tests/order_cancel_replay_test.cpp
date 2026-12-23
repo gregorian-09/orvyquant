@@ -31,6 +31,21 @@ namespace {
                                     .submitter = OrderSubmitterId{1}};
     };
 
+    struct DelayedCancellationEligibility {
+        [[nodiscard]] constexpr Result<MarketTimestamp, OrderEligibilityError>
+        order_effective_at(const MarketTimestamp now,
+                           const OrderRequest &request) const noexcept {
+            const auto delay = request.quantity().scaled_units() == 1 ? 5ns : 1ns;
+            return Result<MarketTimestamp, OrderEligibilityError>::success(now + delay);
+        }
+
+        [[nodiscard]] constexpr Result<MarketTimestamp, OrderEligibilityError>
+        cancellation_effective_at(const MarketTimestamp now,
+                                  [[maybe_unused]] const OrderRequest &request) const noexcept {
+            return Result<MarketTimestamp, OrderEligibilityError>::success(now + 3ns);
+        }
+    };
+
     constexpr ReplayEvent bar(const MarketTimestamp time) {
         const auto interval = test_support::must_have_value(
                 BarInterval::from_bounds(time - 1min, time));
@@ -247,12 +262,150 @@ namespace {
         return replayed && valid && id && fills == 1 && reports == 1;
     }
 
+    /** @brief Delayed cancellation permits fills through its effective timestamp.
+     * The second print shares the cancellation timestamp and must execute before
+     * the cancellation takes effect. The following print must not revive it.
+     */
+    bool delayed_cancel_is_effective_at_its_exact_time() {
+        constexpr auto request = test_support::must_have_value(
+                OrderRequest::market(instrument, OrderSide::Buy, quantity(3)));
+        constexpr std::array feed{bar(start), print(start + 2ns, 1), print(start + 3ns, 1),
+                                  print(start + 4ns, 2)};
+        auto execution = policy();
+        constexpr DelayedCancellationEligibility timing{};
+        std::optional<OrderId> id;
+        std::optional<OrderId> canceled_before_arrival;
+        std::size_t fills = 0;
+        std::size_t reports = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(
+                feed, execution,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (std::holds_alternative<BarEvent>(event.payload())) {
+                        const auto accepted = context.submit(order_key(11), request);
+                        id = accepted ? accepted.value().order_id : std::nullopt;
+                        const auto replaced = id
+                                                      ? context.replace(cancel_key(11), order_key(12),
+                                                                        *id, request)
+                                                      : Result<OrderReplaceReceipt,
+                                                               RiskAwareOrderReplaceError>::failure(OrderSubmissionError::ConflictingRequest);
+                        constexpr auto later_request = test_support::must_have_value(
+                                OrderRequest::market(instrument, OrderSide::Buy, quantity(1)));
+                        const auto later = context.submit(order_key(13), later_request);
+                        canceled_before_arrival =
+                                later ? later.value().order_id : std::nullopt;
+                        const auto later_cancel = canceled_before_arrival
+                                                          ? context.cancel(cancel_key(12),
+                                                                           *canceled_before_arrival)
+                                                          : Result<OrderCancelReceipt,
+                                                                   OrderCancelError>::failure(OrderCancelError::UnknownOrder);
+                        const auto cancellation = id ? context.cancel(cancel_key(11), *id)
+                                                     : Result<OrderCancelReceipt,
+                                                              OrderCancelError>::failure(OrderCancelError::UnknownOrder);
+                        const auto state = id ? context.order(*id) : std::nullopt;
+                        const auto *replace_issue = replaced
+                                                            ? nullptr
+                                                            : std::get_if<OrderReplaceFailure>(
+                                                                      &replaced.error());
+                        valid = valid && accepted && id && !replaced &&
+                                replace_issue != nullptr &&
+                                *replace_issue == OrderReplaceFailure::CancellationPending &&
+                                cancellation && !cancellation.value().is_new &&
+                                cancellation.value().result == OrderCancelResult::Pending &&
+                                state && state->status() == OrderStatus::PendingCancel && later &&
+                                canceled_before_arrival && later_cancel &&
+                                later_cancel.value().is_new &&
+                                later_cancel.value().result == OrderCancelResult::Pending;
+                    } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                        ++fills;
+                        valid = valid && id == fill->order_id() &&
+                                (fill->executed_at() == start + 2ns ||
+                                 fill->executed_at() == start + 3ns);
+                    } else if (const auto *report =
+                                       std::get_if<OrderCancelReport>(&event.payload())) {
+                        ++reports;
+                        const auto retry = context.cancel(report->request_id(), report->order_id());
+                        const auto expected_filled = report->order_id() == id
+                                                             ? quantity(2)
+                                                             : quantity(0);
+                        valid = valid &&
+                                (report->order_id() == id ||
+                                 report->order_id() == canceled_before_arrival) &&
+                                report->result() == OrderCancelResult::Canceled &&
+                                report->requested_at() == start &&
+                                report->effective_at() == start + 3ns &&
+                                report->filled_quantity() == expected_filled &&
+                                report->open_quantity().scaled_units() == 0 && retry &&
+                                !retry.value().is_new &&
+                                retry.value().result == OrderCancelResult::Canceled;
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{},
+                detail::NoHardRiskGate{}, timing);
+        return replayed && valid && id && canceled_before_arrival && fills == 2 && reports == 2;
+    }
+
+    /** @brief Batched stale-arrival compaction preserves a still-live arrival.
+     * Sixty-five orders are canceled before their arrival time. The live order's
+     * timer must survive compaction and remain fillable at its exact arrival.
+     */
+    bool stale_arrival_compaction_preserves_live_orders() {
+        constexpr auto request = test_support::must_have_value(
+                OrderRequest::market(instrument, OrderSide::Buy, quantity(1)));
+        constexpr std::array feed{bar(start), print(start + 4ns, 65),
+                                  print(start + 5ns, 1)};
+        auto execution = policy();
+        constexpr DelayedCancellationEligibility timing{};
+        std::optional<OrderId> live_id;
+        std::size_t accepted_count = 0;
+        std::size_t canceled_count = 0;
+        std::size_t fill_count = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(
+                feed, execution,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (std::holds_alternative<BarEvent>(event.payload())) {
+                        for (std::uint64_t sequence = 1; sequence <= 65; ++sequence) {
+                            const auto accepted = context.submit(order_key(sequence), request);
+                            if (!accepted || !accepted.value().order_id) {
+                                valid = false;
+                                continue;
+                            }
+                            ++accepted_count;
+                            const auto canceled = context.cancel(
+                                    cancel_key(sequence), *accepted.value().order_id);
+                            valid = valid && canceled && canceled.value().is_new &&
+                                    canceled.value().result == OrderCancelResult::Pending;
+                        }
+                        const auto live = context.submit(order_key(100), request);
+                        live_id = live ? live.value().order_id : std::nullopt;
+                        valid = valid && live && live_id;
+                    } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
+                        ++fill_count;
+                        valid = valid && live_id == fill->order_id() &&
+                                fill->executed_at() == start + 5ns;
+                    } else if (const auto *report =
+                                       std::get_if<OrderCancelReport>(&event.payload())) {
+                        ++canceled_count;
+                        valid = valid && report->result() == OrderCancelResult::Canceled &&
+                                report->effective_at() == start + 3ns &&
+                                report->filled_quantity().scaled_units() == 0;
+                    }
+                },
+                0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{},
+                detail::NoHardRiskGate{}, timing);
+        return replayed && valid && live_id && accepted_count == 65 &&
+               canceled_count == 65 && fill_count == 1;
+    }
+
 } // namespace
 
 int main() try {
     return cancel_is_idempotent_and_reported() &&
                            partial_fill_then_cancel_preserves_executed_quantity() &&
-                           filled_order_rejects_later_cancel_once()
+                           filled_order_rejects_later_cancel_once() &&
+                           delayed_cancel_is_effective_at_its_exact_time() &&
+                           stale_arrival_compaction_preserves_live_orders()
                    ? 0
                    : 1;
 } catch (...) {

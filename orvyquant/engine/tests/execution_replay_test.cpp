@@ -1946,11 +1946,11 @@ namespace {
         }
     };
 
-    /** @brief Delayed arrival uses quote state preceding the later delivered update.
-     * The order becomes effective at 5 ns. The 3 ns update is delivered at 10 ns,
-     * so the due order sees the previously standing 0 ns quote before that update.
+    /** @brief A delayed L1 arrival wakes at its exact effective time without look-ahead.
+     * The order becomes effective at 5 ns. A quote sourced at 3 ns is not delivered
+     * until 10 ns, so the arrival at 5 ns uses the standing quote from 0 ns.
      */
-    bool delayed_arrivals_use_preexisting_quote_state() {
+    bool delayed_arrivals_wake_at_effective_time_on_preexisting_quote_state() {
         constexpr MarketTimestamp decision_time{0ns};
         constexpr MarketTimestamp next_source{3ns};
         constexpr MarketTimestamp later_delivery{10ns};
@@ -1963,10 +1963,13 @@ namespace {
         MarketTimestamp quote_at{};
         std::optional<OrderId> accepted;
         std::size_t fills = 0;
+        bool control_exposed = false;
         StandingArrivalProbe policy{.arrival_at = &arrival_at, .quote_at = &quote_at};
         const auto replayed = replay_with_execution(
                 input, policy,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    control_exposed = control_exposed ||
+                                      std::holds_alternative<ReplayControlEvent>(event.payload());
                     const auto *observed = std::get_if<QuoteEvent>(&event.payload());
                     if (observed != nullptr && observed->timestamp == decision_time) {
                         const auto submitted = context.submit(close_signal, buy);
@@ -1976,8 +1979,8 @@ namespace {
                     }
                 },
                 0, {}, {}, {}, nullptr, {}, {}, eligibility);
-        return replayed && accepted && fills == 1 && arrival_at == later_delivery &&
-               quote_at == decision_time;
+        return replayed && accepted && fills == 1 && arrival_at == MarketTimestamp{5ns} &&
+               quote_at == decision_time && !control_exposed;
     }
 
     /**
@@ -2561,7 +2564,8 @@ int main() try {
     check("next-bar-open replay", replays_same_feed_with(next_bar_open_fill, true));
     check("delayed next-bar-open opportunity", delayed_next_bar_open_does_not_retry_after_its_opening());
     check("delayed order eligibility", delayed_orders_require_post_effective_observations());
-    check("delayed arrival quote state", delayed_arrivals_use_preexisting_quote_state());
+    check("delayed arrival wakes at exact time",
+          delayed_arrivals_wake_at_effective_time_on_preexisting_quote_state());
     check("custom pending order", custom_policy_can_leave_orders_pending());
     check("historical execution ID collision", rejects_a_colliding_historical_fill());
     check("limit-price validation", rejects_a_fill_that_violates_the_limit());

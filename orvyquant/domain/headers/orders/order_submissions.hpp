@@ -647,6 +647,35 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Stages a live order's transition to `PendingCancel`.
+         * @param id Accepted order receiving a cancellation request.
+         * @param requested_at Time the request enters the replay state.
+         * @return A rollback-on-destruction transition and its pending-state update.
+         * @note The order remains eligible for fills until a separate effective
+         *       cancellation closes it.
+         */
+        [[nodiscard]] Result<PreparedOrderClosure, ApplyFillError>
+        prepare_cancel_request(const OrderId id, const MarketTimestamp requested_at) noexcept {
+            using Outcome = Result<PreparedOrderClosure, ApplyFillError>;
+            if (active_key_ || fill_active_) {
+                return Outcome::failure(ApplyFillError::AdmissionInProgress);
+            }
+            const auto index = order_index(id);
+            if (!index) {
+                return Outcome::failure(ApplyFillError::UnknownOrder);
+            }
+            auto after = orders_[*index];
+            if (!after.request_cancel()) {
+                return Outcome::success(
+                        PreparedOrderClosure{nullptr, *index, after, std::nullopt});
+            }
+            const auto update = OrderUpdate::from_order(
+                    order_submission_ids_.at(*index), after, requested_at);
+            fill_active_ = true;
+            return Outcome::success(PreparedOrderClosure{this, *index, after, update});
+        }
+
+        /**
          * @brief Stages one stop activation so its fee, report, and order state can commit together.
          * @param id Accepted stop order to activate.
          * @param evidence Trigger observation and exact effective time.

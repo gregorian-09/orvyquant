@@ -119,6 +119,22 @@ namespace orvyquant {
 
     namespace detail {
 
+        /// Sets a boolean guard for a scope and clears it when the scope ends.
+        class BooleanFlagReset {
+        public:
+            explicit BooleanFlagReset(bool &active) noexcept : active_{&active} {
+                *active_ = true;
+            }
+            BooleanFlagReset(const BooleanFlagReset &) = delete;
+            BooleanFlagReset &operator=(const BooleanFlagReset &) = delete;
+            BooleanFlagReset(BooleanFlagReset &&) = delete;
+            BooleanFlagReset &operator=(BooleanFlagReset &&) = delete;
+            ~BooleanFlagReset() noexcept { *active_ = false; }
+
+        private:
+            bool *active_;
+        };
+
         template <typename Error, ReplayEventRange Events, typename Prepare,
                   typename Notify, typename ValidateHistorical,
                   typename Finish = std::nullptr_t>
@@ -260,17 +276,50 @@ namespace orvyquant {
                 return Outcome::success();
             };
 
-            const auto deliver_through = [&](const MarketTimestamp limit) -> Outcome {
-                auto next_time = scheduler.next_available_at();
-                while (next_time && *next_time <= limit) {
+            std::deque<ScheduledReplayEvent> deferred_cancellations;
+            const auto deliver_through = [&](const MarketTimestamp limit,
+                                             const bool defer_cancellation_at_limit = false)
+                    -> Outcome {
+                while (true) {
+                    const auto next_time = scheduler.next_available_at();
+                    const auto deferred_time = deferred_cancellations.empty()
+                                                       ? std::optional<MarketTimestamp>{}
+                                                       : std::optional<MarketTimestamp>{
+                                                                 deferred_cancellations.at(0)
+                                                                         .event.available_at()};
+                    const bool deferred_is_due =
+                            deferred_time &&
+                            (*deferred_time < limit ||
+                             (*deferred_time == limit && !defer_cancellation_at_limit));
+                    if (!deferred_cancellations.empty() &&
+                        (!next_time ||
+                         *deferred_time < *next_time) &&
+                        deferred_is_due) {
+                        if (const auto delivered =
+                                    deliver_chain(deferred_cancellations.at(0));
+                            !delivered) {
+                            return delivered;
+                        }
+                        deferred_cancellations.pop_front();
+                        continue;
+                    }
+                    if (!next_time || *next_time > limit) {
+                        break;
+                    }
                     const auto next = scheduler.pop_next_with_source();
                     if (!next) {
                         break;
                     }
+                    const auto *control =
+                            std::get_if<ReplayControlEvent>(&next->event.payload());
+                    if (control != nullptr &&
+                        control->kind() == ReplayControlKind::CancellationEffectiveness) {
+                        deferred_cancellations.push_back(*next);
+                        continue;
+                    }
                     if (const auto delivered = deliver_chain(*next); !delivered) {
                         return delivered;
                     }
-                    next_time = scheduler.next_available_at();
                 }
                 return Outcome::success();
             };
@@ -279,6 +328,7 @@ namespace orvyquant {
             const auto end = std::ranges::end(events);
             std::uint64_t historical_row = 0;
             bool historical_row_exhausted = false;
+            std::optional<MarketTimestamp> previous_historical_time;
             for (; row != end; ++row) {
                 // A temporary feed proxy may own the event it exposes.
                 auto &&entry = *row;
@@ -291,7 +341,14 @@ namespace orvyquant {
                 if (const auto now = scheduler.now(); now && historical_time < *now) {
                     return Outcome::failure(Error{ReplayScheduleError::BeforeCurrentTime});
                 }
-                if (const auto delivered = deliver_through(historical_time); !delivered) {
+                if (previous_historical_time &&
+                    historical_time > *previous_historical_time) {
+                    if (const auto delivered = deliver_through(*previous_historical_time);
+                        !delivered) {
+                        return delivered;
+                    }
+                }
+                if (const auto delivered = deliver_through(historical_time, true); !delivered) {
                     return delivered;
                 }
                 ReplayFeedPosition source{.feed = ReplayFeedId{0}, .row = historical_row};
@@ -311,9 +368,10 @@ namespace orvyquant {
                 if (const auto queued = scheduler.schedule(historical, source); !queued) {
                     return Outcome::failure(Error{queued.error()});
                 }
-                if (const auto delivered = deliver_through(historical_time); !delivered) {
+                if (const auto delivered = deliver_through(historical_time, true); !delivered) {
                     return delivered;
                 }
+                previous_historical_time = historical_time;
                 if constexpr (!requires {
                                   {
                                       entry.source_position()
@@ -330,6 +388,13 @@ namespace orvyquant {
             if constexpr (ReplayFeedMergeRange<std::remove_reference_t<Events>>) {
                 if (const auto &error = events.merge_error(); error) {
                     return feed_error(*error);
+                }
+            }
+
+            if (previous_historical_time) {
+                if (const auto delivered = deliver_through(*previous_historical_time);
+                    !delivered) {
+                    return delivered;
                 }
             }
 
@@ -843,16 +908,18 @@ namespace orvyquant {
         }
 
         /**
-         * @brief Cancels an accepted order under the current zero-latency profile.
+         * @brief Requests cancellation of an accepted order under the run's timing model.
          * @param request_id Caller-assigned key reused for exact retries.
          * @param order_id Accepted order to cancel.
          * @return A receipt; an exact retry is returned with `is_new == false`.
-         *         A terminal order produces a `TooLateToCancel` report.
+         *         A delayed request returns `Pending`; a terminal order produces
+         *         a `TooLateToCancel` result.
          * @throws std::bad_alloc If the report or idempotency record cannot be
          * stored.
          *
-         * Cancellation takes effect after the current callback's matching has
-         * completed. The report is delivered at the current simulated time.
+         * A pending cancellation remains fill-eligible until its effective time.
+         * The report is delivered at effectiveness; report-delivery latency is
+         * zero in this replay path.
          */
         [[nodiscard]] Result<OrderCancelReceipt, OrderCancelError>
         cancel(OrderCancelRequestId request_id, OrderId order_id) const;
@@ -1105,6 +1172,8 @@ namespace orvyquant {
                             const void *, const WorkingOrder &, MarketTimestamp);
             using OrderEffectiveTimeResolver = Result<MarketTimestamp, OrderEligibilityError> (*) (
                     const void *, MarketTimestamp, const OrderRequest &) noexcept;
+            using CancellationEffectiveTimeResolver = Result<MarketTimestamp, OrderEligibilityError> (*) (
+                    const void *, MarketTimestamp, const OrderRequest &) noexcept;
 
             template <typename Policy>
                 requires OrderEligibilityPolicy<Policy>
@@ -1115,6 +1184,22 @@ namespace orvyquant {
                                                  const OrderRequest &request) noexcept {
                     return static_cast<const Policy *>(model)->order_effective_at(
                             decision_ready_at, request);
+                };
+                resolve_cancellation_effective_at_ = [](
+                        const void *model, const MarketTimestamp decision_ready_at,
+                        const OrderRequest &request) noexcept {
+                    const auto &selected = *static_cast<const Policy *>(model);
+                    if constexpr (requires {
+                                      { selected.cancellation_effective_at(
+                                                decision_ready_at, request) }
+                                              noexcept -> std::same_as<
+                                                      Result<MarketTimestamp,
+                                                             OrderEligibilityError>>;
+                                  }) {
+                        return selected.cancellation_effective_at(decision_ready_at, request);
+                    } else {
+                        return selected.order_effective_at(decision_ready_at, request);
+                    }
                 };
             }
 
@@ -1806,6 +1891,9 @@ namespace orvyquant {
             struct CancelDecision {
                 OrderId order_id;
                 OrderCancelReceipt receipt;
+                MarketTimestamp requested_at;
+                MarketTimestamp effective_at;
+                OrderClosureReason closure_reason;
             };
 
             struct ExpiringOrder {
@@ -2226,11 +2314,28 @@ namespace orvyquant {
                     return expired;
                 }
                 if constexpr (OrderArrivalExecutionPolicy<Policy>) {
+                    expire_standing_quotes(event.available_at());
                     if (const auto due = match_due_arrivals<Error>(
                                 event.available_at(), replay, policy, apply_fill);
                         !due) {
                         return due;
                     }
+                }
+                if (const auto *control =
+                            std::get_if<ReplayControlEvent>(&event.payload())) {
+                    if (control->kind() == ReplayControlKind::CancellationEffectiveness) {
+                        if (const auto canceled =
+                                    apply_cancellation_effective<Error>(*control, replay);
+                            !canceled) {
+                            return canceled;
+                        }
+                    }
+                    if (const auto expired =
+                                expire_orders_at<Error>(event.available_at(), true, replay);
+                        !expired) {
+                        return expired;
+                    }
+                    return std::invoke(before_strategy);
                 }
                 if (const auto matched = match_impl<Error>(
                             event, replay, policy, trigger_policy, apply_fill, quality);
@@ -2253,6 +2358,9 @@ namespace orvyquant {
                                               // fill callback is reused for each newly
                                               // accepted order.
                 using Outcome = Result<void, Error>;
+                if (std::holds_alternative<ReplayControlEvent>(event.payload())) {
+                    return Outcome::success();
+                }
                 if (const auto *fill = std::get_if<Fill>(&event.payload())) {
                     publish_fill_report(*fill);
                 } else if (const auto *update =
@@ -2367,7 +2475,7 @@ namespace orvyquant {
                         reservation_update->commit();
                     }
                     if (closure.update()) {
-                        retire_expiry_order(id);
+                        retire_terminal_order(id);
                     }
                     if (order_visibility) {
                         order_visibility->commit();
@@ -2389,10 +2497,126 @@ namespace orvyquant {
                 return Outcome::success();
             }
 
-            void retire_expiry_order(const OrderId id) noexcept {
+            template <typename Error>
+            [[nodiscard]] Result<void, Error> apply_cancellation_effective(
+                    const ReplayControlEvent &control, const ReplayContext &replay) {
+                using Outcome = Result<void, Error>;
+                const auto decision = cancel_requests_.find(control.cancel_request_id());
+                if (decision == cancel_requests_.end() ||
+                    decision->second.order_id != control.order_id() ||
+                    decision->second.receipt.result != OrderCancelResult::Pending) {
+                    return Outcome::success();
+                }
+                if (canceling_) {
+                    return Outcome::failure(ApplyFillError::AdmissionInProgress);
+                }
+                const BooleanFlagReset guard{canceling_};
+                const auto before = orders_.find(control.order_id());
+                if (!before) {
+                    return Outcome::failure(ApplyFillError::UnknownOrder);
+                }
+
+                const auto finish_too_late = [&]() -> Outcome {
+                    const auto report = OrderCancelReport::from_order(
+                            control.cancel_request_id(), OrderCancelResult::TooLateToCancel,
+                            *before, decision->second.requested_at, control.effective_at());
+                    const auto event = ReplayEvent::from_payload(report, control.effective_at());
+                    if (!event) {
+                        return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                    }
+                    if (const auto reserved = replay.reserve_pending_additional(1); !reserved) {
+                        return Outcome::failure(reserved.error());
+                    }
+                    if (!replay.schedule(*event)) {
+                        std::terminate();
+                    }
+                    decision->second.receipt.result = OrderCancelResult::TooLateToCancel;
+                    return Outcome::success();
+                };
+                if (is_terminal(before->status())) {
+                    return finish_too_late();
+                }
+
+                auto staged = orders_.prepare_close_order(
+                        control.order_id(), false, decision->second.closure_reason,
+                        control.effective_at());
+                if (!staged) {
+                    return Outcome::failure(staged.error());
+                }
+                auto closure = std::move(staged).value();
+                if (!closure.update()) {
+                    return finish_too_late();
+                }
+                const auto report = OrderCancelReport::from_order(
+                        control.cancel_request_id(), OrderCancelResult::Canceled,
+                        closure.after(), decision->second.requested_at,
+                        control.effective_at());
+                const auto report_event = ReplayEvent::from_payload(
+                        report, control.effective_at());
+                if (!report_event) {
+                    return Outcome::failure(ExecutionReplayFailure::InvalidFill);
+                }
+                std::optional<CapitalReservationBook::PreparedReservationTransition>
+                        reservation_release;
+                if (!reservations_.for_order(control.order_id()).empty()) {
+                    const std::array order_ids{control.order_id()};
+                    auto release = reservations_.prepare_release_many(order_ids);
+                    if (!release) {
+                        return Outcome::failure(
+                                ExecutionReplayFailure::CapitalReservationFailed);
+                    }
+                    reservation_release.emplace(std::move(release).value());
+                }
+                const auto submission = orders_.submission_id(control.order_id());
+                if (!submission) {
+                    return Outcome::failure(ApplyFillError::UnknownOrder);
+                }
+                const OrderLifecycleFeeEvent effective{
+                        .id = {.kind = OrderLifecycleFeeKind::CancellationEffective,
+                               .source = control.cancel_request_id(),
+                               .order_id = control.order_id()},
+                        .request = before->request(),
+                        .before = std::addressof(*before),
+                        .after = std::addressof(closure.after()),
+                        .requested_at = decision->second.requested_at,
+                        .effective_at = control.effective_at(),
+                        .closure_reason = decision->second.closure_reason,
+                };
+                const auto finalize = [&]() noexcept {
+                    if (!replay.schedule(*report_event)) {
+                        std::terminate();
+                    }
+                    closure.commit();
+                    if (reservation_release) {
+                        reservation_release->commit();
+                    }
+                    retire_terminal_order(control.order_id());
+                    decision->second.receipt.result = OrderCancelResult::Canceled;
+                };
+                const auto committed = commit_lifecycle_transition(
+                        effective, replay, finalize, 1);
+                if (!committed) {
+                    const auto converted = std::visit(
+                            []<typename Issue>(const Issue &issue) -> Error {
+                                if constexpr (std::constructible_from<Error, const Issue &>) {
+                                    return Error{issue};
+                                } else {
+                                    return Error{ApplyFillError::AdmissionInProgress};
+                                }
+                            },
+                            committed.error());
+                    return Outcome::failure(converted);
+                }
+                return Outcome::success();
+            }
+
+            void retire_terminal_order(const OrderId id) noexcept {
                 const auto order = orders_.find(id);
-                if (!order || !is_terminal(order->status()) ||
-                    !order->request().expires_at()) {
+                if (!order || !is_terminal(order->status())) {
+                    return;
+                }
+                retire_pending_arrival(id);
+                if (!order->request().expires_at()) {
                     return;
                 }
                 if (active_expiring_orders_ == 0) {
@@ -2400,6 +2624,45 @@ namespace orvyquant {
                 }
                 --active_expiring_orders_;
                 compact_expiry_heap_if_needed();
+            }
+
+            void retire_pending_arrival(const OrderId id) noexcept {
+                const auto ordinal = static_cast<std::uint64_t>(id);
+                if (ordinal == 0 || ordinal > pending_arrival_active_.size()) {
+                    return;
+                }
+                auto &active = pending_arrival_active_.at(
+                        static_cast<std::size_t>(ordinal - 1U));
+                if (active == 0U) {
+                    return;
+                }
+                active = 0U;
+                if (active_pending_arrivals_ == 0) {
+                    std::terminate();
+                }
+                --active_pending_arrivals_;
+                compact_pending_arrivals_if_needed();
+            }
+
+            void compact_pending_arrivals_if_needed() noexcept {
+                constexpr std::size_t stale_entry_floor = 64;
+                const auto heap_size = pending_arrivals_.size();
+                if (heap_size <= active_pending_arrivals_) {
+                    return;
+                }
+                const auto stale_entries = heap_size - active_pending_arrivals_;
+                if (stale_entries <= stale_entry_floor ||
+                    stale_entries <= active_pending_arrivals_) {
+                    return;
+                }
+                // Batch stale timer removal so terminal transitions stay O(1) amortized.
+                std::erase_if(pending_arrivals_, [this](const PendingArrival &arrival) {
+                    const auto ordinal = static_cast<std::uint64_t>(arrival.id);
+                    return ordinal == 0 || ordinal > pending_arrival_active_.size() ||
+                           pending_arrival_active_.at(
+                                   static_cast<std::size_t>(ordinal - 1U)) == 0U;
+                });
+                std::ranges::make_heap(pending_arrivals_, LaterArrival{});
             }
 
             void compact_expiry_heap_if_needed() noexcept {
@@ -2426,12 +2689,12 @@ namespace orvyquant {
                              const ReplayContext &replay) {
                 using Outcome = Result<void, Error>;
                 while (!expiry_heap_.empty()) {
-                    const auto next = expiry_heap_.front();
+                    const auto next = expiry_heap_.at(0);
                     if (next.expires_at > now || (!include_equal && next.expires_at == now)) {
                         break;
                     }
                     std::ranges::pop_heap(expiry_heap_, EarlierExpiry{});
-                    const auto due = expiry_heap_.back();
+                    const auto due = expiry_heap_.at(expiry_heap_.size() - 1U);
                     expiry_heap_.pop_back();
                     const auto order = orders_.find(due.id);
                     if (!order || is_terminal(order->status())) {
@@ -2491,7 +2754,8 @@ namespace orvyquant {
                 const auto last_order = static_cast<std::uint64_t>(through_order.id);
                 for (auto id = static_cast<std::uint64_t>(previous_order); id < last_order;) {
                     const auto order = orders_.find(OrderId{++id});
-                    if (!order || order->status() == OrderStatus::Contingent ||
+                    if (!order || is_terminal(order->status()) ||
+                        order->status() == OrderStatus::Contingent ||
                         !execution_eligible_at(order->id(),
                                                replay.metadata().processing_sequence)) {
                         continue;
@@ -2651,6 +2915,7 @@ namespace orvyquant {
                     std::ranges::pop_heap(pending_arrivals_, LaterArrival{});
                     const auto due = pending_arrivals_.at(pending_arrivals_.size() - 1U);
                     pending_arrivals_.pop_back();
+                    retire_pending_arrival(due.id);
                     const auto ordinal = static_cast<std::uint64_t>(due.id);
                     if (ordinal == 0) {
                         continue;
@@ -2677,9 +2942,6 @@ namespace orvyquant {
                        const QuoteQualityPolicy
                                &quality) {
                 using Outcome = Result<void, Error>;
-                if constexpr (OrderArrivalExecutionPolicy<Policy>) {
-                    expire_standing_quotes(event.available_at());
-                }
                 const ObservationPolicyGuard<Policy> policy_event_guard{policy, event};
                 if (const auto *quote = std::get_if<QuoteEvent>(&event.payload())) {
                     const auto spread = quote->top_of_book.spread_state();
@@ -3644,12 +3906,12 @@ namespace orvyquant {
                     }
                     staged.commit();
                     if (is_terminal(staged.after().status())) {
-                        retire_expiry_order(staged.after().id());
+                        retire_terminal_order(staged.after().id());
                     }
                     for (const auto &update : staged.closure_reports()) {
                         if (const auto id = update.order_id()) {
                             if (*id != staged.after().id()) {
-                                retire_expiry_order(*id);
+                                retire_terminal_order(*id);
                             }
                         }
                     }
@@ -3740,6 +4002,8 @@ namespace orvyquant {
             DefaultOrderValidationPolicy default_order_validation_{};
             std::map<InstrumentId, std::deque<PendingOrder>> pending_;
             std::vector<PendingArrival> pending_arrivals_;
+            std::vector<std::uint8_t> pending_arrival_active_;
+            std::size_t active_pending_arrivals_{};
             std::vector<ExpiringOrder> expiry_heap_;
             std::size_t active_expiring_orders_{};
             std::map<OrderCancelRequestId, CancelDecision> cancel_requests_;
@@ -3804,6 +4068,7 @@ namespace orvyquant {
             FeeReserveEstimator fee_reserve_estimator_{};
             const void *order_eligibility_model_{};
             OrderEffectiveTimeResolver resolve_order_effective_at_{};
+            CancellationEffectiveTimeResolver resolve_cancellation_effective_at_{};
             struct OrderTiming {
                 MarketTimestamp effective_at;
             };
@@ -4323,13 +4588,13 @@ namespace orvyquant {
      * Observation matching and its accounting commit run before strategy
      * delivery. Same-time fill reports are delivered before that observation's
      * callback, so read-only context snapshots do not expose unreported fills.
-     * Arrival matching runs
-     * after each strategy callback for orders it newly accepted, in ID order.
-     * The latest delivered quote is usable at the same timestamp and skipped
-     * updates clear its instrument's cache. Arrival policies get one attempt
-     * per new order on the first delivered event at or after its venue-effective
-     * time, using the quote state available before that event. Known displayed
-     * size is consumed only on a committed fill.
+     * Arrival matching runs after each strategy callback for orders it newly
+     * accepted, in ID order. A delayed arrival receives an internal scheduler
+     * wake at its exact venue-effective time. It sees only the latest quote
+     * delivered before that wake; a later-available quote cannot be used early.
+     * Configured quote-age limits are checked at the wake. Known displayed size
+     * is consumed only on a committed fill. Internal wakes are not sent to the
+     * strategy callback.
      * Fill reports are queued at execution time. Input, allocation, and
      * callback exceptions propagate. On failure, delivery stops and pending
      * reports are discarded. Earlier callback effects remain.
@@ -4338,6 +4603,8 @@ namespace orvyquant {
      * The optional event hooks bracket quote or trade print matching and
      * begin before any quote quality check.
      * `on_fill_applied` runs only after the engine successfully applies a fill.
+     * A timing policy may provide `cancellation_effective_at`; otherwise its
+     * `order_effective_at` result is used for cancellation messages as well.
      */
     template <ReplayEventRange Events, typename Policy, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,

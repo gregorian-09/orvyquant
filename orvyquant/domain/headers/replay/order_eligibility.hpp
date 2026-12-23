@@ -64,6 +64,19 @@ namespace orvyquant {
             return Result<MarketTimestamp, OrderEligibilityError>::success(effective_at);
         }
 
+        /** @brief Resolves cancellation effectiveness through the same order path.
+         * @param decision_ready_at Time the strategy issues the cancellation.
+         * @param request Instructions of the order being canceled.
+         * @return The checked venue-effective time, or timestamp overflow.
+         * @note Custom models may provide a distinct `cancellation_effective_at`
+         *       implementation for message-specific routing or venue behavior.
+         */
+        [[nodiscard]] constexpr Result<MarketTimestamp, OrderEligibilityError>
+        cancellation_effective_at(const MarketTimestamp decision_ready_at,
+                                  const OrderRequest &request) const noexcept {
+            return order_effective_at(decision_ready_at, request);
+        }
+
     private:
         LatencyStageDurations stages_;
     };
@@ -73,6 +86,12 @@ namespace orvyquant {
         [[nodiscard]] constexpr static Result<MarketTimestamp, OrderEligibilityError>
         order_effective_at(const MarketTimestamp decision_ready_at,
                            [[maybe_unused]] const OrderRequest &request) noexcept {
+            return Result<MarketTimestamp, OrderEligibilityError>::success(decision_ready_at);
+        }
+
+        [[nodiscard]] constexpr static Result<MarketTimestamp, OrderEligibilityError>
+        cancellation_effective_at(const MarketTimestamp decision_ready_at,
+                                  [[maybe_unused]] const OrderRequest &request) noexcept {
             return Result<MarketTimestamp, OrderEligibilityError>::success(decision_ready_at);
         }
     };

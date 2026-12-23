@@ -363,7 +363,32 @@ namespace orvyquant {
                     !expired) {
                     return depth_replay_failure(expired.error());
                 }
-                if (const auto *frame = std::get_if<DepthFrame>(&event.payload())) {
+                execution_.set_lifecycle_fee_model(fees);
+                if (const auto *control =
+                            std::get_if<ReplayControlEvent>(&event.payload())) {
+                    if (control->kind() == ReplayControlKind::OrderArrival) {
+                        if (const auto matched = process_order(
+                                    control->order_id(), now, replay, route, cash_model,
+                                    fees, quality, std::nullopt);
+                            !matched) {
+                            return matched;
+                        }
+                    } else if (control->kind() ==
+                               ReplayControlKind::CancellationEffectiveness) {
+                        if (const auto canceled =
+                                    execution_.template apply_cancellation_effective<
+                                            DepthAccountingReplayError>(*control, replay);
+                            !canceled) {
+                            return depth_replay_failure(canceled.error());
+                        }
+                    }
+                    if (const auto expired =
+                                execution_.template expire_orders_at<DepthAccountingReplayError>(
+                                        now, true, replay);
+                        !expired) {
+                        return depth_replay_failure(expired.error());
+                    }
+                } else if (const auto *frame = std::get_if<DepthFrame>(&event.payload())) {
                     if (const auto delivered = history_.deliver(event); !delivered) {
                         return depth_replay_failure(delivered.error());
                     }
@@ -417,6 +442,9 @@ namespace orvyquant {
             notify(const ReplayEvent &event, const ReplayContext &replay, Router &route,
                    CashModel &cash_model, Model &fees, Handler &strategy,
                    const QuoteQualityPolicy &quality) {
+                if (std::holds_alternative<ReplayControlEvent>(event.payload())) {
+                    return DepthAccountingOutcome::success();
+                }
                 const auto previously_accepted = execution_.orders_.last_accepted_id();
                 const auto now = event.available_at();
                 if (const auto *fill = std::get_if<Fill>(&event.payload())) {
@@ -652,8 +680,10 @@ namespace orvyquant {
      * @return Success or the first replay, planning, or accounting failure.
      *
      * After strategy returns, each newly accepted order gets one attempt in
-     * acceptance order. Unrouted orders, missing books, and unfilled remainders
-     * stay working. A later failure leaves prior committed fills intact. Same-time
+     * acceptance order. A delayed order gets an internal wake at its exact
+     * venue-effective time and sweeps only the latest delivered book then.
+     * Unrouted orders, missing books, and unfilled remainders stay working. A
+     * later failure leaves prior committed fills intact. Same-time
      * fill reports precede the next historical event, and strategy snapshots
      * advance as each report is delivered. Errors stop replay before further
      * callbacks.
@@ -692,7 +722,7 @@ namespace orvyquant {
             {},
             const CapitalPolicyType &capital_policy = {},
             const OrderEligibilityPolicyType &order_eligibility = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
-                                                  // policy is borrowed by the replay state.
+                                                                        // policy is borrowed by the replay state.
         using Outcome = detail::DepthAccountingOutcome;
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {

@@ -11,6 +11,7 @@
 #include "orvyquant/domain/headers/instruments/instrument_lifecycle.hpp"
 #include "orvyquant/domain/headers/orders/order_cancellation.hpp"
 #include "orvyquant/domain/headers/orders/order_update.hpp"
+#include "orvyquant/domain/headers/replay/replay_control_event.hpp"
 
 #include <optional>
 #include <type_traits>
@@ -18,10 +19,11 @@
 
 namespace orvyquant {
 
-    /// Payloads delivered by market, execution, and accounting replay.
+    /// Payloads carried by replay envelopes; internal controls are not strategy callbacks.
     using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate,
                                        BarOpenEvent, FeePosting, QuoteEvent, TradePrintEvent,
-                                       DepthFrame, LifecycleReplayEvent, OrderCancelReport>;
+                                       DepthFrame, LifecycleReplayEvent, OrderCancelReport,
+                                       ReplayControlEvent>;
 
     /**
      * @brief Owns an event payload and its simulated availability time.
@@ -124,6 +126,10 @@ namespace orvyquant {
         }
 
         static constexpr MarketTimestamp earliest_delivery(const OrderCancelReport &event) noexcept {
+            return event.effective_at();
+        }
+
+        static constexpr MarketTimestamp earliest_delivery(const ReplayControlEvent &event) noexcept {
             return event.effective_at();
         }
 

@@ -14,10 +14,11 @@ namespace orvyquant {
 
     /// Replacement constraints applied before the sequential cancel/submit flow.
     enum class OrderReplaceFailure : std::uint8_t {
-        InstrumentMismatch, ///< A replacement cannot move to another instrument chain.
-        SideMismatch,       ///< A replacement cannot reverse the old order's side.
-        TooLateToCancel,    ///< The old order was terminal before replacement could begin.
-        InvalidQuantity,    ///< The requested total cannot produce a positive checked remainder.
+        InstrumentMismatch,  ///< A replacement cannot move to another instrument chain.
+        SideMismatch,        ///< A replacement cannot reverse the old order's side.
+        TooLateToCancel,     ///< The old order was terminal before replacement could begin.
+        InvalidQuantity,     ///< The requested total cannot produce a positive checked remainder.
+        CancellationPending, ///< Wait for delayed cancellation effectiveness before replacing.
     };
 
     /// Error from validating, canceling, or submitting a sequential replacement.
