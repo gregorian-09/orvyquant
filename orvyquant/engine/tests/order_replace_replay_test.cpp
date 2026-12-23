@@ -88,6 +88,8 @@ namespace {
         std::optional<OrderId> new_id;
         std::size_t fills = 0;
         std::size_t cancel_reports = 0;
+        bool cancel_snapshot_visible = false;
+        bool replacement_ack_visible = false;
         bool valid = true;
         const auto replayed = replay_with_execution(
                 feed, execution,
@@ -118,17 +120,14 @@ namespace {
                                 test_support::must_have_value(retried).replacement &&
                                 !test_support::must_have_value(retried).cancellation.is_new &&
                                 !test_support::must_have_value(retried).replacement->is_new &&
-                                old_order && old_order->status() == OrderStatus::Canceled &&
+                                old_order && old_order->status() == OrderStatus::PartiallyFilled &&
                                 old_order->filled_quantity() == quantity(30) &&
-                                old_order->open_quantity().scaled_units() == 0;
+                                old_order->open_quantity() == quantity(70);
                         if (replaced && test_support::must_have_value(replaced).replacement &&
                             test_support::must_have_value(replaced).replacement->order_id) {
                             new_id =
                                     test_support::must_have_value(replaced).replacement->order_id;
-                            const auto new_order = context.order(*new_id);
-                            valid = valid && new_id != old_id && new_order &&
-                                    new_order->request().quantity() == quantity(50) &&
-                                    new_order->status() == OrderStatus::Working;
+                            valid = valid && new_id != old_id && !context.order(*new_id);
                         }
                     } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
                         ++fills;
@@ -150,10 +149,25 @@ namespace {
                                 report->filled_quantity() == quantity(30) &&
                                 report->open_quantity().scaled_units() == 0 &&
                                 report->effective_at() == start + 2ns;
+                        const auto state = old_id ? context.order(*old_id) : std::nullopt;
+                        cancel_snapshot_visible = state &&
+                                                  state->status() == OrderStatus::Canceled &&
+                                                  state->filled_quantity() == quantity(30) &&
+                                                  state->open_quantity() == Quantity{};
+                    } else if (const auto *update =
+                                       std::get_if<OrderUpdate>(&event.payload())) {
+                        const auto timing = context.report_delivery_timing();
+                        if (timing && timing->kind == OrderReportKind::Acknowledgement &&
+                            new_id && update->order_id() == new_id) {
+                            const auto state = context.order(*new_id);
+                            replacement_ack_visible =
+                                    state && state->request().quantity() == quantity(50) &&
+                                    state->status() == OrderStatus::Working;
+                        }
                     }
                 });
         return replayed && valid && old_id && new_id && fills == 2 &&
-               cancel_reports == 1;
+               cancel_reports == 1 && cancel_snapshot_visible && replacement_ack_visible;
     }
 
     /**

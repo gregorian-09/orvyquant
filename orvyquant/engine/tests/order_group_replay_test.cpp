@@ -84,7 +84,8 @@ namespace {
         const auto replayed = replay_with_execution(
                 feed, fill_open_quantity,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
-                    if (event.available_at() == submitted_at) {
+                    if (event.available_at() == submitted_at &&
+                        std::holds_alternative<MarketEvent>(event.payload())) {
                         const auto declared = context.create_oco_group(definition);
                         const auto retry = context.create_oco_group(definition);
                         const auto one =
@@ -201,7 +202,8 @@ namespace {
         const auto replayed = replay_with_accounting(
                 feed, fill_open_quantity, cash_model, fees, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
-                    if (event.available_at() != submitted_at) {
+                    if (event.available_at() != submitted_at ||
+                        !std::holds_alternative<MarketEvent>(event.payload())) {
                         return;
                     }
                     const auto declared = context.create_oco_group(definition);

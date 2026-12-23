@@ -187,6 +187,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
                         return;
                     }
@@ -230,10 +234,22 @@ namespace {
         auto policy = execution_policy();
         LifecycleFeeModel fee_model;
         bool valid = true;
+        bool cancellation_visible = false;
         constexpr std::array events{bar(start)};
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
+                    if (const auto *report = std::get_if<OrderCancelReport>(&event.payload())) {
+                        const auto state = context.order(report->order_id());
+                        cancellation_visible =
+                                report->result() == OrderCancelResult::Canceled && state &&
+                                state->status() == OrderStatus::Canceled;
+                        return;
+                    }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
                         return;
                     }
@@ -254,10 +270,10 @@ namespace {
                             test_support::must_have_value(canceled).result ==
                                     OrderCancelResult::Canceled &&
                             retry && !test_support::must_have_value(retry).is_new &&
-                            state && state->status() == OrderStatus::Canceled &&
+                            state && state->status() == OrderStatus::Working &&
                             cash_is(ledger, 9'670);
                 });
-        return replayed && valid && fee_model.committed == 3 &&
+        return replayed && valid && cancellation_visible && fee_model.committed == 3 &&
                cash_is(ledger, 9'670);
     }
 
@@ -281,6 +297,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (const auto *observed = std::get_if<BarEvent>(&event.payload());
                         observed != nullptr && observed->available_at() == start) {
                         const auto accepted = context.submit(key(1), request);
@@ -326,6 +346,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (event.available_at() == start &&
                         std::holds_alternative<BarEvent>(event.payload())) {
                         const auto submitted = context.submit(key(25), request);
@@ -369,6 +393,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
                         return;
                     }
@@ -448,6 +476,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
                         return;
                     }
@@ -511,6 +543,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, cash_model, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (event.available_at() == start &&
                         std::holds_alternative<BarEvent>(event.payload())) {
                         const auto declared = context.create_oco_group(definition);
@@ -579,6 +615,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (event.available_at() != start ||
                         !std::holds_alternative<BarEvent>(event.payload())) {
                         return;
@@ -638,6 +678,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (event.available_at() == start &&
                         std::holds_alternative<BarEvent>(event.payload())) {
                         const auto order = context.submit(key(40), stop_request);
@@ -700,6 +744,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (event.available_at() == start &&
                         std::holds_alternative<BarEvent>(event.payload())) {
                         const auto submitted = context.submit(key(50), stop_request);
@@ -745,6 +793,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
                         return;
                     }

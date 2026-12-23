@@ -130,10 +130,8 @@ namespace {
                                 !conflict &&
                                 conflict.error() == OrderCancelError::ConflictingRequest &&
                                 canceled_state &&
-                                canceled_state->status() == OrderStatus::Canceled &&
-                                canceled_state->closure_reason() ==
-                                        OrderClosureReason::UserRequest &&
-                                canceled_state->open_quantity().scaled_units() == 0 &&
+                                canceled_state->status() == OrderStatus::Working &&
+                                canceled_state->open_quantity() == quantity(2) &&
                                 live_state && live_state->status() == OrderStatus::Working;
                     } else if (std::holds_alternative<Fill>(event.payload())) {
                         ++fills;
@@ -190,9 +188,9 @@ namespace {
                             const auto state = context.order(*id);
                             valid = valid && canceled &&
                                     test_support::must_have_value(canceled).is_new && state &&
-                                    state->status() == OrderStatus::Canceled &&
+                                    state->status() == OrderStatus::PartiallyFilled &&
                                     state->filled_quantity() == quantity(1) &&
-                                    state->open_quantity().scaled_units() == 0;
+                                    state->open_quantity() == quantity(1);
                         }
                     } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
                         ++fills;
@@ -312,7 +310,7 @@ namespace {
                                 *replace_issue == OrderReplaceFailure::CancellationPending &&
                                 cancellation && !cancellation.value().is_new &&
                                 cancellation.value().result == OrderCancelResult::Pending &&
-                                state && state->status() == OrderStatus::PendingCancel && later &&
+                                state && state->status() == OrderStatus::Working && later &&
                                 canceled_before_arrival && later_cancel &&
                                 later_cancel.value().is_new &&
                                 later_cancel.value().result == OrderCancelResult::Pending;

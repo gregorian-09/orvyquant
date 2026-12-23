@@ -115,6 +115,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 feed, fill_entire_open_order, zero_trade_cash, fees, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    const auto timing = context.report_delivery_timing();
+                    if (timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (event.available_at() == submitted_at) {
                         const auto first = context.submit(first_key, first_request);
                         const auto second = context.submit(second_key, second_request);
@@ -178,6 +182,10 @@ namespace {
         const auto replayed = replay_with_accounting(
                 feed, fill_entire_open_order, zero_trade_cash, fees, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    const auto timing = context.report_delivery_timing();
+                    if (timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (event.available_at() == submitted_at) {
                         const auto first = context.submit(ordinary_key, ordinary);
                         const auto second = context.submit(exit_key, exit);

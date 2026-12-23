@@ -84,6 +84,10 @@ namespace {
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
                         const auto accepted = context.submit(key(1), order);
                         id = accepted ? test_support::must_have_value(accepted).order_id
@@ -126,6 +130,10 @@ namespace {
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
                         const auto accepted = context.submit(key(1), order);
                         id = accepted ? test_support::must_have_value(accepted).order_id
@@ -174,6 +182,10 @@ namespace {
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
                         const auto first = context.submit(key(1), fok);
                         const auto second = context.submit(key(2), ioc);
@@ -239,6 +251,10 @@ namespace {
         const auto rejected = replay_with_execution(
                 insufficient_feed, insufficient_policy,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
                         const auto receipt = context.submit(key(1), fok);
                         rejected_id = receipt
@@ -263,6 +279,10 @@ namespace {
         const auto accepted = replay_with_execution(
                 sufficient_feed, sufficient_policy,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
                         valid = valid && context.submit(key(1), fok).has_value();
                     } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
@@ -307,6 +327,10 @@ namespace {
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
                         const auto accepted = context.submit(key(1), day);
                         id = accepted ? test_support::must_have_value(accepted).order_id
@@ -392,6 +416,10 @@ namespace {
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
                         const auto off_tick = context.submit(key(1), off_tick_order);
                         const auto off_tick_retry = context.submit(key(1), off_tick_order);
@@ -462,24 +490,34 @@ namespace {
         auto execution = policy();
         std::optional<OrderId> id;
         std::size_t fills = 0;
+        bool adjusted_request_visible = false;
         bool valid = true;
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto timing = context.report_delivery_timing();
+                        timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        const auto *update = std::get_if<OrderUpdate>(&event.payload());
+                        if (id && update != nullptr && update->order_id() == id) {
+                            const auto working = context.order(*id);
+                            adjusted_request_visible =
+                                    working && working->status() == OrderStatus::Working &&
+                                    working->request().quantity() == quantity(5);
+                        }
+                        return;
+                    }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
                         const auto accepted = context.submit(key(1), requested);
                         const auto retry = context.submit(key(1), requested);
                         id = accepted ? test_support::must_have_value(accepted).order_id
                                       : std::nullopt;
-                        const auto working = id ? context.order(*id) : std::nullopt;
                         const auto original =
                                 id ? context.original_request(*id) : std::nullopt;
                         valid = valid && accepted &&
                                 test_support::must_have_value(accepted).is_new && retry &&
                                 !test_support::must_have_value(retry).is_new &&
                                 test_support::must_have_value(retry).order_id == id &&
-                                id == OrderId{1} && working &&
-                                working->request().quantity() == quantity(5) &&
+                                id == OrderId{1} && !context.order(*id) &&
                                 original == requested && validation.calls == 1;
                     } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
                         ++fills;
@@ -488,7 +526,7 @@ namespace {
                     }
                 },
                 0, {}, {}, {}, nullptr, validation);
-        return replayed && valid && id == OrderId{1} && fills == 1 &&
+        return replayed && valid && adjusted_request_visible && id == OrderId{1} && fills == 1 &&
                validation.calls == 1;
     }
 

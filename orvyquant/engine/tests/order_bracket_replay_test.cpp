@@ -314,6 +314,8 @@ namespace {
         std::optional<OrderId> second_id;
         std::array<std::size_t, 8> reservation_counts{};
         std::size_t risk_evaluations = 0;
+        bool first_ack_visible = false;
+        bool second_ack_visible = false;
         const HardRiskGate gate{ReservationCountProbe{.counts = &reservation_counts,
                                                       .evaluations = &risk_evaluations}};
         constexpr OrderSubmissionId observer_key{.sequence = 14,
@@ -328,6 +330,23 @@ namespace {
         const auto replayed = replay_with_accounting(
                 feed, execution, cash_model, fees, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto *update = std::get_if<OrderUpdate>(&event.payload())) {
+                        const auto timing = context.report_delivery_timing();
+                        if (timing && timing->kind == OrderReportKind::Acknowledgement &&
+                            update->status() == OrderStatus::Contingent) {
+                            const auto visible = update->order_id()
+                                                         ? context.order(*update->order_id())
+                                                         : std::nullopt;
+                            if (update->order_id() == OrderId{2}) {
+                                first_ack_visible = visible &&
+                                                    visible->status() == OrderStatus::Contingent;
+                            } else if (update->order_id() == OrderId{3}) {
+                                second_ack_visible = visible &&
+                                                     visible->status() == OrderStatus::Contingent;
+                            }
+                        }
+                        return;
+                    }
                     if (event.available_at() != submit_at ||
                         !std::holds_alternative<MarketEvent>(event.payload())) {
                         return;
@@ -357,18 +376,15 @@ namespace {
                     };
                     const auto created = context.create_bracket_reserved(
                             corrected_definition, corrected_proposals);
-                    const auto first = context.order(OrderId{2});
-                    const auto second = context.order(OrderId{3});
                     const auto observer = context.submit(observer_key, parent);
-                    first_id = first ? std::optional{first->id()} : std::nullopt;
-                    second_id = second ? std::optional{second->id()} : std::nullopt;
-                    valid = valid && created && first && second &&
-                            first->status() == OrderStatus::Contingent &&
-                            second->status() == OrderStatus::Contingent && observer &&
+                    first_id = created ? std::optional{OrderId{2}} : std::nullopt;
+                    second_id = created ? std::optional{OrderId{3}} : std::nullopt;
+                    valid = valid && created && observer &&
                             observer.value().order_id == OrderId{4};
                 },
                 0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
-        return replayed && valid && first_id == OrderId{2} && second_id == OrderId{3} &&
+        return replayed && valid && first_ack_visible && second_ack_visible &&
+               first_id == OrderId{2} && second_id == OrderId{3} &&
                risk_evaluations == 6U &&
                reservation_counts == std::array<std::size_t, 8>{0, 0, 1, 0, 1, 2, 0, 0};
     }
