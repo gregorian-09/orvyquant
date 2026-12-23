@@ -62,6 +62,7 @@ namespace orvyquant {
         OrderValidationRejected,       ///< A custom request-validation policy rejected the request.
         InstrumentClosed,              ///< The instrument's configured lifecycle cutoff has passed.
         LifecycleFeePostingFailed,     ///< Lifecycle fee accounting rejected this admission.
+        OrderEligibilityTimeInvalid,   ///< The configured order-path model could not resolve a usable effective time.
     };
 
     /// Indicates whether an execution changed the registered order.

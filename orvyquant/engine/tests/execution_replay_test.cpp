@@ -1823,6 +1823,163 @@ namespace {
         }
     };
 
+    struct MarketEventFillPolicy {
+        [[nodiscard]] static bool supports_time_in_force(
+                [[maybe_unused]] const OrderRequest &request) noexcept {
+            return true;
+        }
+
+        [[nodiscard]] static std::optional<Fill> operator()(
+                const ReplayEvent &event, const WorkingOrder &order,
+                [[maybe_unused]] const MarketTimestamp effective_at,
+                const OrderAcceptanceCutoff cutoff, const ExecutionId execution) noexcept {
+            const auto *market = std::get_if<MarketEvent>(&event.payload());
+            if (market == nullptr || !cutoff.includes(order.id())) {
+                return std::nullopt;
+            }
+            return Fill::from_execution(execution, order.id(), market->instrument_id,
+                                        order.request().side(), market->price,
+                                        order.open_quantity(), event.available_at());
+        }
+    };
+
+    /** @brief A delayed order cannot reuse its designated opening or retry implicitly.
+     * The first matching open is at 1 ns, before the order becomes effective at
+     * 5 ns. The later 6 ns open is not a second opportunity for this order.
+     */
+    bool delayed_next_bar_open_does_not_retry_after_its_opening() {
+        constexpr MarketTimestamp decision_time{0ns};
+        constexpr MarketTimestamp first_open{1ns};
+        constexpr MarketTimestamp later_open{6ns};
+        const auto decision_event = must_have_value(ReplayEvent::from_payload(
+                MarketEvent{.timestamp = decision_time,
+                            .price = price(100),
+                            .instrument_id = stock},
+                decision_time));
+        const std::array input{decision_event,
+                               opening_at(first_open, price(101)),
+                               opening_at(later_open, price(102))};
+        const FixedLatencyOrderEligibility eligibility{LatencyStageDurations{
+                .outbound_route = must_have_value(LatencyDuration::from_nanoseconds(5)),
+        }};
+        std::optional<OrderId> accepted;
+        std::size_t fills = 0;
+        const auto replayed = replay_with_execution(
+                input, NextBarOpenPolicy{},
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    const auto *market = std::get_if<MarketEvent>(&event.payload());
+                    if (market != nullptr && market->timestamp == decision_time) {
+                        const auto submitted = context.submit(close_signal, buy);
+                        accepted = submitted ? must_have_value(submitted).order_id : std::nullopt;
+                    } else if (std::holds_alternative<Fill>(event.payload())) {
+                        ++fills;
+                    }
+                },
+                0, {}, {}, {}, nullptr, {}, {}, eligibility);
+        return replayed && accepted == OrderId{1} && fills == 0;
+    }
+
+    /** @brief Prevents a delayed feed delivery from reviving a pre-effective print.
+     * The source-time 3 ns event is delivered at 10 ns, after the order becomes
+     * effective at 5 ns, but it remains ineligible; the 6 ns event may fill.
+     */
+    bool delayed_orders_require_post_effective_observations() {
+        constexpr MarketTimestamp decision_time{0ns};
+        constexpr MarketTimestamp stale_source{3ns};
+        constexpr MarketTimestamp eligible_source{6ns};
+        constexpr MarketTimestamp delivery_time{10ns};
+        const auto event = [](const MarketTimestamp source,
+                              const MarketTimestamp available) {
+            return must_have_value(ReplayEvent::from_payload(
+                    MarketEvent{.timestamp = source, .price = price(101),
+                                .instrument_id = stock},
+                    available));
+        };
+        const std::array input{event(decision_time, decision_time),
+                               event(stale_source, delivery_time),
+                               event(eligible_source, delivery_time)};
+        const FixedLatencyOrderEligibility eligibility{LatencyStageDurations{
+                .outbound_route = must_have_value(LatencyDuration::from_nanoseconds(5)),
+        }};
+        std::optional<OrderId> accepted;
+        std::size_t fills = 0;
+        bool valid = true;
+        const auto replayed = replay_with_execution(
+                input, MarketEventFillPolicy{},
+                [&](const ReplayEvent &delivered, const ExecutionReplayContext &context) {
+                    if (const auto *market = std::get_if<MarketEvent>(&delivered.payload());
+                        market != nullptr && market->timestamp == decision_time) {
+                        const auto submitted = context.submit(close_signal, buy);
+                        accepted = submitted ? must_have_value(submitted).order_id : std::nullopt;
+                        valid = valid && submitted && accepted.has_value();
+                    } else if (const auto *fill = std::get_if<Fill>(&delivered.payload())) {
+                        ++fills;
+                        valid = valid && accepted && fill->order_id() == *accepted &&
+                                fill->executed_at() == delivery_time;
+                    }
+                },
+                0, {}, {}, {}, nullptr, {}, {}, eligibility);
+        return replayed && valid && accepted && fills == 1;
+    }
+
+    struct StandingArrivalProbe {
+        MarketTimestamp *arrival_at{};
+        MarketTimestamp *quote_at{};
+
+        [[nodiscard]] static bool supports_time_in_force(
+                [[maybe_unused]] const OrderRequest &request) noexcept {
+            return true;
+        }
+
+        [[nodiscard]] std::optional<Fill> on_order_arrival(
+                const QuoteEvent &quote_event, const WorkingOrder &order,
+                const MarketTimestamp now, const ExecutionId execution) const noexcept {
+            *arrival_at = now;
+            *quote_at = quote_event.timestamp;
+            if (!quote_event.top_of_book.ask) {
+                return std::nullopt;
+            }
+            return Fill::from_execution(execution, order.id(), quote_event.instrument_id,
+                                        order.request().side(),
+                                        quote_event.top_of_book.ask->price,
+                                        order.open_quantity(), now);
+        }
+    };
+
+    /** @brief Delayed arrival uses quote state preceding the later delivered update.
+     * The order becomes effective at 5 ns. The 3 ns update is delivered at 10 ns,
+     * so the due order sees the previously standing 0 ns quote before that update.
+     */
+    bool delayed_arrivals_use_preexisting_quote_state() {
+        constexpr MarketTimestamp decision_time{0ns};
+        constexpr MarketTimestamp next_source{3ns};
+        constexpr MarketTimestamp later_delivery{10ns};
+        const std::array input{ask_quote(decision_time, decision_time, std::nullopt),
+                               ask_quote(next_source, later_delivery, std::nullopt)};
+        const FixedLatencyOrderEligibility eligibility{LatencyStageDurations{
+                .outbound_route = must_have_value(LatencyDuration::from_nanoseconds(5)),
+        }};
+        MarketTimestamp arrival_at{};
+        MarketTimestamp quote_at{};
+        std::optional<OrderId> accepted;
+        std::size_t fills = 0;
+        StandingArrivalProbe policy{.arrival_at = &arrival_at, .quote_at = &quote_at};
+        const auto replayed = replay_with_execution(
+                input, policy,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    const auto *observed = std::get_if<QuoteEvent>(&event.payload());
+                    if (observed != nullptr && observed->timestamp == decision_time) {
+                        const auto submitted = context.submit(close_signal, buy);
+                        accepted = submitted ? must_have_value(submitted).order_id : std::nullopt;
+                    } else if (std::holds_alternative<Fill>(event.payload())) {
+                        ++fills;
+                    }
+                },
+                0, {}, {}, {}, nullptr, {}, {}, eligibility);
+        return replayed && accepted && fills == 1 && arrival_at == later_delivery &&
+               quote_at == decision_time;
+    }
+
     /**
      * @brief Rejects stop requests before assigning IDs when an arrival-only profile cannot trigger them.
      *
@@ -2402,6 +2559,9 @@ int main() try {
         }
     };
     check("next-bar-open replay", replays_same_feed_with(next_bar_open_fill, true));
+    check("delayed next-bar-open opportunity", delayed_next_bar_open_does_not_retry_after_its_opening());
+    check("delayed order eligibility", delayed_orders_require_post_effective_observations());
+    check("delayed arrival quote state", delayed_arrivals_use_preexisting_quote_state());
     check("custom pending order", custom_policy_can_leave_orders_pending());
     check("historical execution ID collision", rejects_a_colliding_historical_fill());
     check("limit-price validation", rejects_a_fill_that_violates_the_limit());

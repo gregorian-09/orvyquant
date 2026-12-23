@@ -340,6 +340,11 @@ namespace orvyquant {
                 execution_.set_order_validation(terms, validation);
             }
 
+            template <OrderEligibilityPolicy EligibilityPolicy>
+            void set_order_eligibility_policy(const EligibilityPolicy &policy) noexcept {
+                execution_.set_order_eligibility_policy(policy);
+            }
+
             template <CapitalExecutionPolicy CapitalPolicyType>
             void set_execution_capital_policy(const CapitalPolicyType &policy) noexcept {
                 execution_.set_execution_capital_policy(policy);
@@ -472,6 +477,10 @@ namespace orvyquant {
                     order->status() == OrderStatus::Contingent ||
                     !execution_.execution_eligible_at(
                             id, replay.metadata().processing_sequence)) {
+                    return DepthAccountingOutcome::success();
+                }
+                const auto effective_at = execution_.order_effective_at(id, now);
+                if (now < effective_at) {
                     return DepthAccountingOutcome::success();
                 }
                 const auto book_id = std::invoke(route, *order);
@@ -638,6 +647,8 @@ namespace orvyquant {
      * and quantity rules.
      * @param order_validation Policy that accepts or explicitly adjusts the request
      * before risk checks.
+     * @param order_eligibility Determines venue-effective time for accepted orders.
+     * The zero-latency model is the default.
      * @return Success or the first replay, planning, or accounting failure.
      *
      * After strategy returns, each newly accepted order gets one attempt in
@@ -651,10 +662,12 @@ namespace orvyquant {
               DepthReplenishmentPolicy Replenishment, typename CashModel,
               typename Model, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,
-              typename CapitalPolicyType = UnrestrictedExecutionCapitalPolicy>
+              typename CapitalPolicyType = UnrestrictedExecutionCapitalPolicy,
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility>
         requires CashPostingModel<std::remove_reference_t<CashModel>> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  CapitalExecutionPolicy<CapitalPolicyType> &&
+                 OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
                  FeeModel<std::remove_reference_t<Model>> &&
                  std::invocable<Handler &, const ReplayEvent &,
                                 const ExecutionReplayContext &>
@@ -677,7 +690,8 @@ namespace orvyquant {
             ValidationPolicy &&order_validation = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                   // replay state borrows this policy.
             {},
-            const CapitalPolicyType &capital_policy = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
+            const CapitalPolicyType &capital_policy = {},
+            const OrderEligibilityPolicyType &order_eligibility = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
                                                   // policy is borrowed by the replay state.
         using Outcome = detail::DepthAccountingOutcome;
         if (quote_quality.maximum_quote_age &&
@@ -693,6 +707,7 @@ namespace orvyquant {
             return Outcome::failure(ExecutionReplayFailure::PolicyInUse);
         }
         detail::DepthAccountingReplay state{ledger, order_terms};
+        state.set_order_eligibility_policy(order_eligibility);
         state.set_order_validation(order_terms, order_validation);
         if constexpr (!std::same_as<CapitalPolicyType,
                                     UnrestrictedExecutionCapitalPolicy>) {

@@ -18,6 +18,7 @@
 #include "orvyquant/domain/headers/replay/latency_intervals.hpp"
 #include "orvyquant/domain/headers/replay/stochastic_latency_profile.hpp"
 #include "orvyquant/domain/headers/replay/latency_routes.hpp"
+#include "orvyquant/domain/headers/replay/order_eligibility.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
@@ -48,6 +49,15 @@ namespace orvyquant {
     concept LatencyProfile = requires(const Profile &profile, const LatencyStage stage) {
         { profile.duration(stage) } noexcept -> std::same_as<std::optional<LatencyDuration>>;
         { profile.metadata() } noexcept -> std::same_as<const LatencyProfileMetadata &>;
+    };
+
+    /// Calculates one accepted order's checked venue-effective time without throwing.
+    template <typename Policy>
+    concept OrderEligibilityPolicy = requires(
+            const Policy &policy, const MarketTimestamp decision_ready_at,
+            const OrderRequest &request) {
+        { policy.order_effective_at(decision_ready_at, request) }
+                noexcept -> std::same_as<Result<MarketTimestamp, OrderEligibilityError>>;
     };
 
     /// Resolves one named stage from observed timing evidence and explicit assumptions.

@@ -15,7 +15,7 @@ namespace orvyquant {
      * @brief Models a market fill at the opening price and start of a bar.
      * @param event The event currently being delivered at its availability time.
      * @param order Current snapshot of an accepted order.
-     * @param accepted_at The order's effective acceptance time in Unix-epoch
+     * @param order_effective_at The order's venue-effective time in Unix-epoch
      * nanoseconds.
      * @param cutoff Acceptance cutoff captured from the same order registry
      *               before exposing this opening to strategy code.
@@ -35,12 +35,12 @@ namespace orvyquant {
      */
     [[nodiscard]] constexpr std::optional<Fill>
     next_bar_open_fill(const ReplayEvent &event, const WorkingOrder &order,
-                       const MarketTimestamp accepted_at,
+                       const MarketTimestamp order_effective_at,
                        const OrderAcceptanceCutoff cutoff,
                        const ExecutionId execution_id) noexcept {
         const auto *opening = std::get_if<BarOpenEvent>(&event.payload());
         if ((opening == nullptr) || !cutoff.includes(order.id()) ||
-            accepted_at > opening->starts_at ||
+            order_effective_at > opening->starts_at ||
             event.available_at() != opening->starts_at) {
             return std::nullopt;
         }
@@ -82,24 +82,44 @@ namespace orvyquant {
             return request.time_in_force() != TimeInForce::Unresolved;
         }
 
+        /** @brief Identifies this order's one designated opening opportunity.
+         * @param event Delivered replay observation.
+         * @param order Current order snapshot.
+         * @param submitted_at Strategy decision time.
+         * @param cutoff Order acceptance snapshot captured before this opening.
+         * @return True for the first matching opening after submission, if eligible by identity.
+         */
+        [[nodiscard]] constexpr static bool designated_opportunity(
+                const ReplayEvent &event, const WorkingOrder &order,
+                const MarketTimestamp submitted_at,
+                const OrderAcceptanceCutoff cutoff) noexcept {
+            const auto *opening = std::get_if<BarOpenEvent>(&event.payload());
+            const auto request = order.request();
+            const bool executable_type = request.type() == OrderType::Market ||
+                                         (request.is_stop() && order.is_triggered());
+            return opening != nullptr && executable_type &&
+                   opening->instrument_id == request.instrument_id() &&
+                   opening->starts_at >= submitted_at && cutoff.includes(order.id());
+        }
+
         [[nodiscard]] constexpr static bool
         execution_attempt(const ReplayEvent &event, const WorkingOrder &order,
-                          const MarketTimestamp accepted_at,
+                          const MarketTimestamp order_effective_at,
                           const OrderAcceptanceCutoff cutoff) noexcept {
             const auto *opening = std::get_if<BarOpenEvent>(&event.payload());
             return (opening != nullptr) &&
                    opening->instrument_id == order.request().instrument_id() &&
-                   accepted_at <= opening->starts_at &&
+                   order_effective_at <= opening->starts_at &&
                    event.available_at() == opening->starts_at &&
                    cutoff.includes(order.id());
         }
 
         [[nodiscard]] constexpr std::optional<Fill>
         operator()(const ReplayEvent &event, const WorkingOrder &order,
-                   const MarketTimestamp accepted_at,
+                   const MarketTimestamp order_effective_at,
                    const OrderAcceptanceCutoff cutoff,
                    const ExecutionId execution_id) const noexcept {
-            return next_bar_open_fill(event, order, accepted_at, cutoff, execution_id);
+            return next_bar_open_fill(event, order, order_effective_at, cutoff, execution_id);
         }
     };
 

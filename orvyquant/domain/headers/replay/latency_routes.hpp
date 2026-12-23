@@ -128,9 +128,9 @@ namespace orvyquant {
      * @param route Defined route; @param stage Named stage; @param duration Nonnegative replacement.
      */
     struct RouteStageOverride {
-        LatencyRoute route; ///< Exact directional route scope.
-        LatencyStage stage; ///< Stage whose base value is replaced.
-        LatencyDuration duration; ///< Replacement value, not an additive delay.
+        LatencyRoute route{MarketDataRouteId{}}; ///< Exact directional route scope.
+        LatencyStage stage{}; ///< Stage whose base value is replaced.
+        LatencyDuration duration{LatencyDuration::zero()}; ///< Replacement value, not an additive delay.
     };
 
     /** @brief Immutable bindings for market-data, order, and report paths.

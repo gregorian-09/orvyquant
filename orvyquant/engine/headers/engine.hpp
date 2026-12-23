@@ -1103,6 +1103,20 @@ namespace orvyquant {
             using FeeReserveEstimator =
                     Result<std::vector<Money>, CapitalReservationError> (*)(
                             const void *, const WorkingOrder &, MarketTimestamp);
+            using OrderEffectiveTimeResolver = Result<MarketTimestamp, OrderEligibilityError> (*) (
+                    const void *, MarketTimestamp, const OrderRequest &) noexcept;
+
+            template <typename Policy>
+                requires OrderEligibilityPolicy<Policy>
+            void set_order_eligibility_policy(const Policy &policy) noexcept {
+                order_eligibility_model_ = std::addressof(policy);
+                resolve_order_effective_at_ = [](const void *model,
+                                                 const MarketTimestamp decision_ready_at,
+                                                 const OrderRequest &request) noexcept {
+                    return static_cast<const Policy *>(model)->order_effective_at(
+                            decision_ready_at, request);
+                };
+            }
 
             explicit ExecutionReplayState(PortfolioLedger *ledger) noexcept
                 : ledger_{ledger} {
@@ -1751,6 +1765,25 @@ namespace orvyquant {
                 OrderId id{};
             };
 
+            struct PendingArrival {
+                MarketTimestamp effective_at;
+                OrderId id{};
+            };
+
+            struct OrderRangeEnd {
+                OrderId id{};
+            };
+
+            struct LaterArrival {
+                [[nodiscard]] bool operator()(const PendingArrival &left,
+                                              const PendingArrival &right) const noexcept {
+                    if (left.effective_at != right.effective_at) {
+                        return left.effective_at > right.effective_at;
+                    }
+                    return left.id > right.id;
+                }
+            };
+
             struct ReduceOnlyCapacity {
                 bool position_can_be_reduced{};
                 bool valid{true};
@@ -2192,6 +2225,13 @@ namespace orvyquant {
                     !expired) {
                     return expired;
                 }
+                if constexpr (OrderArrivalExecutionPolicy<Policy>) {
+                    if (const auto due = match_due_arrivals<Error>(
+                                event.available_at(), replay, policy, apply_fill);
+                        !due) {
+                        return due;
+                    }
+                }
                 if (const auto matched = match_impl<Error>(
                             event, replay, policy, trigger_policy, apply_fill, quality);
                     !matched) {
@@ -2227,8 +2267,9 @@ namespace orvyquant {
                 if constexpr (OrderArrivalExecutionPolicy<Policy>) {
                     const auto previous_order = orders_.last_accepted_id();
                     call_strategy();
-                    return match_arrivals<Error>(previous_order, event.available_at(), replay,
-                                                 policy, apply_fill);
+                    return match_arrivals<Error>(
+                            previous_order, OrderRangeEnd{orders_.last_accepted_id()},
+                            event.available_at(), replay, policy, apply_fill);
                 } else {
                     call_strategy();
                     return Outcome::success();
@@ -2442,16 +2483,21 @@ namespace orvyquant {
 
             template <typename Error, typename Policy, typename Apply>
             [[nodiscard]] Result<void, Error>
-            match_arrivals(const OrderId previous_order, const MarketTimestamp now,
+            match_arrivals(const OrderId previous_order, const OrderRangeEnd through_order,
+                           const MarketTimestamp now,
                            const ReplayContext &replay, Policy &policy,
                            Apply &apply_fill) {
                 using Outcome = Result<void, Error>;
-                const auto last_order = static_cast<std::uint64_t>(orders_.last_accepted_id());
+                const auto last_order = static_cast<std::uint64_t>(through_order.id);
                 for (auto id = static_cast<std::uint64_t>(previous_order); id < last_order;) {
                     const auto order = orders_.find(OrderId{++id});
                     if (!order || order->status() == OrderStatus::Contingent ||
                         !execution_eligible_at(order->id(),
                                                replay.metadata().processing_sequence)) {
+                        continue;
+                    }
+                    const auto effective_at = order_effective_at(order->id(), now);
+                    if (effective_at > now) {
                         continue;
                     }
                     const auto request = order->request();
@@ -2591,6 +2637,32 @@ namespace orvyquant {
                     side->displayed_size = remainder;
                     notify_fill_applied(policy, committed_fill);
                     ++last_execution_;
+                }
+                return Outcome::success();
+            }
+
+            template <typename Error, typename Policy, typename Apply>
+            [[nodiscard]] Result<void, Error> match_due_arrivals(
+                    const MarketTimestamp now, const ReplayContext &replay,
+                    Policy &policy, Apply &apply_fill) {
+                using Outcome = Result<void, Error>;
+                while (!pending_arrivals_.empty() &&
+                       pending_arrivals_.at(0).effective_at <= now) {
+                    std::ranges::pop_heap(pending_arrivals_, LaterArrival{});
+                    const auto due = pending_arrivals_.at(pending_arrivals_.size() - 1U);
+                    pending_arrivals_.pop_back();
+                    const auto ordinal = static_cast<std::uint64_t>(due.id);
+                    if (ordinal == 0) {
+                        continue;
+                    }
+                    if (const auto matched = match_arrivals<Error>(
+                                OrderId{ordinal - 1U}, OrderRangeEnd{due.id},
+                                now,
+                                replay, policy,
+                                apply_fill);
+                        !matched) {
+                        return matched;
+                    }
                 }
                 return Outcome::success();
             }
@@ -2736,6 +2808,7 @@ namespace orvyquant {
                 if (!instrument) {
                     return Outcome::success();
                 }
+                const auto source_at = observation_source_at(event);
                 const auto pending = pending_.find(*instrument);
                 if (pending == pending_.end()) {
                     return Outcome::success();
@@ -2755,6 +2828,31 @@ namespace orvyquant {
                     if (order->status() == OrderStatus::Contingent ||
                         !execution_eligible_at(order->id(),
                                                replay.metadata().processing_sequence)) {
+                        continue;
+                    }
+                    const auto effective_at = order_effective_at(order->id(), accepted_at);
+                    if (missed_execution_opportunity(order->id())) {
+                        continue;
+                    }
+                    if constexpr (requires(const Policy &selected, const ReplayEvent &candidate,
+                                           const WorkingOrder &working,
+                                           const MarketTimestamp submitted,
+                                           const OrderAcceptanceCutoff accepted) {
+                                      { selected.designated_opportunity(candidate, working,
+                                                                        submitted, accepted) }
+                                              noexcept -> std::same_as<bool>;
+                                  }) {
+                        const auto designated = policy.designated_opportunity(
+                                event, *order, accepted_at, OrderAcceptanceCutoff{cutoff});
+                        if (designated) {
+                            mark_execution_opportunity_missed(order->id());
+                        }
+                        if (designated && source_at && *source_at < effective_at) {
+                            continue;
+                        }
+                    }
+                    if (event.available_at() < effective_at ||
+                        (source_at && *source_at < effective_at)) {
                         continue;
                     }
                     std::optional<WorkingOrder> reduced_order;
@@ -2808,7 +2906,7 @@ namespace orvyquant {
                     if (one_shot && !awaits_stop_trigger &&
                         (!execution_attempt_ ||
                          !execution_attempt_(execution_policy_, event, *execution_order,
-                                             accepted_at, OrderAcceptanceCutoff{cutoff}))) {
+                                             effective_at, OrderAcceptanceCutoff{cutoff}))) {
                         continue;
                     }
                     if (order->request().is_stop() && !order->is_triggered()) {
@@ -2977,7 +3075,7 @@ namespace orvyquant {
                     }
                     const auto proposed_execution = last_execution_ + 1;
                     const auto fill = std::invoke(
-                            policy, event, *execution_order, MarketTimestamp{accepted_at},
+                            policy, event, *execution_order, effective_at,
                             OrderAcceptanceCutoff{cutoff}, ExecutionId{proposed_execution});
                     if (!fill) {
                         if (one_shot) {
@@ -3584,7 +3682,7 @@ namespace orvyquant {
                     const OrderClosureReason cancel_reason) {
                 using Outcome = Result<void, AccountingReplayError>;
                 auto reduced_fill = std::optional<Fill>{};
-                auto candidate = std::addressof(initial_fill);
+                const auto *candidate = std::addressof(initial_fill);
                 auto effective_cancel_reason = cancel_reason;
                 constexpr std::size_t maximum_reductions = 32;
                 for (std::size_t attempt = 0; attempt <= maximum_reductions; ++attempt) {
@@ -3641,6 +3739,7 @@ namespace orvyquant {
             CapitalReservationBook reservations_;
             DefaultOrderValidationPolicy default_order_validation_{};
             std::map<InstrumentId, std::deque<PendingOrder>> pending_;
+            std::vector<PendingArrival> pending_arrivals_;
             std::vector<ExpiringOrder> expiry_heap_;
             std::size_t active_expiring_orders_{};
             std::map<OrderCancelRequestId, CancelDecision> cancel_requests_;
@@ -3703,6 +3802,13 @@ namespace orvyquant {
             void *lifecycle_fee_model_{};
             LifecycleFeeHandler lifecycle_fee_handler_{};
             FeeReserveEstimator fee_reserve_estimator_{};
+            const void *order_eligibility_model_{};
+            OrderEffectiveTimeResolver resolve_order_effective_at_{};
+            struct OrderTiming {
+                MarketTimestamp effective_at;
+            };
+            std::vector<OrderTiming> order_timings_;
+            std::vector<std::uint8_t> missed_execution_opportunities_;
 
             [[nodiscard]] bool execution_eligible_at(
                     const OrderId id,
@@ -3717,13 +3823,53 @@ namespace orvyquant {
                        processing_sequence > barrier;
             }
 
+            [[nodiscard]] MarketTimestamp order_effective_at(
+                    const OrderId id, const MarketTimestamp fallback) const noexcept {
+                const auto ordinal = static_cast<std::uint64_t>(id);
+                if (ordinal == 0 || ordinal > order_timings_.size()) {
+                    return fallback;
+                }
+                return order_timings_.at(static_cast<std::size_t>(ordinal - 1)).effective_at;
+            }
+
+            [[nodiscard]] bool missed_execution_opportunity(const OrderId id) const noexcept {
+                const auto ordinal = static_cast<std::uint64_t>(id);
+                return ordinal != 0 && ordinal <= missed_execution_opportunities_.size() &&
+                       missed_execution_opportunities_.at(
+                               static_cast<std::size_t>(ordinal - 1)) != 0;
+            }
+
+            void mark_execution_opportunity_missed(const OrderId id) noexcept {
+                const auto ordinal = static_cast<std::uint64_t>(id);
+                if (ordinal != 0 && ordinal <= missed_execution_opportunities_.size()) {
+                    missed_execution_opportunities_.at(
+                            static_cast<std::size_t>(ordinal - 1)) = 1U;
+                }
+            }
+
+            [[nodiscard]] static std::optional<MarketTimestamp> observation_source_at(
+                    const ReplayEvent &event) {
+                return std::visit([]<typename Payload>(const Payload &payload)
+                                          -> std::optional<MarketTimestamp> {
+                    if constexpr (requires { payload.timestamp; }) {
+                        return payload.timestamp;
+                    } else if constexpr (std::same_as<Payload, BarEvent>) {
+                        return payload.available_at();
+                    } else if constexpr (std::same_as<Payload, BarOpenEvent>) {
+                        return payload.starts_at;
+                    } else {
+                        return std::nullopt;
+                    }
+                }, event.payload());
+            }
+
             void
             set_eligibility_barrier(const std::span<const OrderId> orders,
                                     const std::uint64_t processing_sequence) noexcept {
                 for (const auto id : orders) {
                     const auto ordinal = static_cast<std::uint64_t>(id);
                     if (ordinal != 0 && ordinal <= eligibility_barriers_.size()) {
-                        eligibility_barriers_[static_cast<std::size_t>(ordinal - 1)] = // NOLINT(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                        eligibility_barriers_.at(static_cast<std::size_t>(ordinal - 1)) =
                                 processing_sequence;
                     }
                 }
@@ -4170,6 +4316,8 @@ namespace orvyquant {
      * before risk checks.
      * @param hard_risk_gate Optional hard gate evaluated synchronously before order
      * ID assignment. Risk rejection returns diagnostics without mutating submission state.
+     * @param order_eligibility Determines the order's venue-effective time from its
+     * strategy decision time. The zero-latency model is the default.
      * @return Success or the first replay or execution error.
      *
      * Observation matching and its accounting commit run before strategy
@@ -4179,7 +4327,9 @@ namespace orvyquant {
      * after each strategy callback for orders it newly accepted, in ID order.
      * The latest delivered quote is usable at the same timestamp and skipped
      * updates clear its instrument's cache. Arrival policies get one attempt
-     * per new order. Known displayed size is consumed only on a committed fill.
+     * per new order on the first delivered event at or after its venue-effective
+     * time, using the quote state available before that event. Known displayed
+     * size is consumed only on a committed fill.
      * Fill reports are queued at execution time. Input, allocation, and
      * callback exceptions propagate. On failure, delivery stops and pending
      * reports are discarded. Earlier callback effects remain.
@@ -4191,10 +4341,12 @@ namespace orvyquant {
      */
     template <ReplayEventRange Events, typename Policy, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,
-              typename HardRiskGateType = detail::NoHardRiskGate>
+              typename HardRiskGateType = detail::NoHardRiskGate,
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
+                 OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
                  std::invocable<Handler &, const ReplayEvent &,
                                 const ExecutionReplayContext &>
     [[nodiscard]] Result<void, ExecutionReplayError>
@@ -4211,7 +4363,8 @@ namespace orvyquant {
                           ValidationPolicy &&order_validation = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                                 // validator is reused per order.
                           {},
-                          const HardRiskGateType &hard_risk_gate = {}) {
+                          const HardRiskGateType &hard_risk_gate = {},
+                          const OrderEligibilityPolicyType &order_eligibility = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, ExecutionReplayError>::failure(
@@ -4229,6 +4382,7 @@ namespace orvyquant {
         }
         detail::ExecutionReplayState state{nullptr, policy, input_capabilities,
                                            session_calendar, order_terms};
+        state.set_order_eligibility_policy(order_eligibility);
         state.set_order_validation(order_terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_scheduled_replay<ExecutionReplayError>(
@@ -4283,6 +4437,8 @@ namespace orvyquant {
      * ID assignment. Risk rejection returns diagnostics without mutating submission state.
      * @param capital_policy Optional fill-time policy that accepts, rejects, or reduces
      * candidate executions before their accounting transaction commits.
+     * @param order_eligibility Determines the order's venue-effective time from its
+     * strategy decision time. The zero-latency model is the default.
      * @return Success or the first replay, execution, order, or ledger failure.
      *
      * Fees effective at execution time commit atomically with trade cash and
@@ -4300,10 +4456,12 @@ namespace orvyquant {
               typename Model, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,
               typename HardRiskGateType = detail::NoHardRiskGate,
-              typename ExecutionCapitalPolicyType = UnrestrictedExecutionCapitalPolicy>
+              typename ExecutionCapitalPolicyType = UnrestrictedExecutionCapitalPolicy,
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
+                 OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
                  CapitalExecutionPolicy<ExecutionCapitalPolicyType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<Model>> &&
@@ -4328,7 +4486,8 @@ namespace orvyquant {
                                                   // validator is reused per order.
             {},
             const HardRiskGateType &hard_risk_gate = {},
-            const ExecutionCapitalPolicyType &capital_policy = {}) {
+            const ExecutionCapitalPolicyType &capital_policy = {},
+            const OrderEligibilityPolicyType &order_eligibility = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -4351,6 +4510,7 @@ namespace orvyquant {
         }
         detail::ExecutionReplayState state{&ledger, policy, input_capabilities,
                                            session_calendar, order_terms};
+        state.set_order_eligibility_policy(order_eligibility);
         state.set_order_validation(order_terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
         if constexpr (!std::same_as<ExecutionCapitalPolicyType,
@@ -4413,6 +4573,8 @@ namespace orvyquant {
      * before risk checks.
      * @param hard_risk_gate Optional hard gate evaluated synchronously before order
      * ID assignment. Risk rejection returns diagnostics without mutating submission state.
+     * @param order_eligibility Determines venue-effective time for orders submitted
+     * by the strategy; zero latency remains the default.
      * @return Success or the first replay, execution, accounting, or lifecycle
      * failure.
      *
@@ -4426,10 +4588,12 @@ namespace orvyquant {
               typename FeeModelType, InstrumentLifecycleModel LifecycleModel,
               typename Observer, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,
-              typename HardRiskGateType = detail::NoHardRiskGate>
+              typename HardRiskGateType = detail::NoHardRiskGate,
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
+                 OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<FeeModelType>> &&
                  std::invocable<Observer &, const InstrumentLifecycleEvent &> &&
@@ -4460,7 +4624,8 @@ namespace orvyquant {
             ValidationPolicy &&order_validation = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                   // validator is reused per order.
             {},
-            const HardRiskGateType &hard_risk_gate = {}) {
+            const HardRiskGateType &hard_risk_gate = {},
+            const OrderEligibilityPolicyType &order_eligibility = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -4478,6 +4643,7 @@ namespace orvyquant {
         }
         detail::ExecutionReplayState state{&ledger, policy, input_capabilities,
                                            session_calendar, &terms};
+        state.set_order_eligibility_policy(order_eligibility);
         state.set_order_validation(&terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_scheduled_replay<AccountingReplayError>(

@@ -564,6 +564,19 @@ namespace orvyquant {
                 return Outcome::failure(HardRiskGateError::InvalidAssessment);
             }
             const auto &request = effective;
+            const auto timing = resolve_order_effective_at_ == nullptr
+                                        ? Result<MarketTimestamp, OrderEligibilityError>::success(now)
+                                        : resolve_order_effective_at_(order_eligibility_model_, now,
+                                                                      request);
+            if (!timing) {
+                return reject_submission(request,
+                                         OrderSubmissionError::OrderEligibilityTimeInvalid);
+            }
+            const auto order_effective_at = timing.value();
+            if (order_effective_at < now) {
+                return reject_submission(request,
+                                         OrderSubmissionError::OrderEligibilityTimeInvalid);
+            }
             const auto admit = [](const OrderRequest &) { return true; };
             bool contingent = false;
             if (group_id) {
@@ -592,7 +605,7 @@ namespace orvyquant {
             std::optional<MarketTimestamp> resolved_expiry;
             if (request.time_in_force() == TimeInForce::GoodTillDate) {
                 const auto expiry = request.expires_at();
-                if (!expiry || *expiry <= now) {
+                if (!expiry || *expiry <= order_effective_at) {
                     return reject_submission(request, OrderSubmissionError::InvalidExpiry);
                 }
             } else if (request.time_in_force() == TimeInForce::Day) {
@@ -601,7 +614,8 @@ namespace orvyquant {
                 }
                 const auto session = session_calendar_.session_at(request.instrument_id(), now);
                 if (!session || session->session_key == 0 || session->opens_at > now ||
-                    now >= session->closes_at || session->closes_at <= session->opens_at) {
+                    order_effective_at >= session->closes_at ||
+                    session->closes_at <= session->opens_at) {
                     return reject_submission(request, OrderSubmissionError::OutsideActiveSession);
                 }
                 resolved_expiry = session->closes_at;
@@ -612,7 +626,7 @@ namespace orvyquant {
                  (queue_working_orders_ && (execution_attempt_ == nullptr)))) {
                 return reject_submission(request, OrderSubmissionError::UnsupportedTimeInForce);
             }
-            if (!orders_.before_instrument_cutoff(request.instrument_id(), now)) {
+            if (!orders_.before_instrument_cutoff(request.instrument_id(), order_effective_at)) {
                 return reject_submission(request, OrderSubmissionError::InstrumentClosed);
             }
             if (request.is_stop()) {
@@ -657,12 +671,26 @@ namespace orvyquant {
             bool pending_reserved = false;
             bool expiry_reserved = false;
             bool eligibility_reserved = false;
+            bool timing_reserved = false;
+            bool opportunity_reserved = false;
             std::optional<OrderId> admitted_id;
             const auto rollback_admission = [&] noexcept {
                 if (admitted_id) {
                     const auto ordinal = std::to_underlying(*admitted_id);
                     if (ordinal != 0 && ordinal == eligibility_barriers_.size()) {
                         eligibility_barriers_.pop_back();
+                    }
+                    if (ordinal != 0 && ordinal == order_timings_.size()) {
+                        order_timings_.pop_back();
+                    }
+                    if (ordinal != 0 && ordinal == missed_execution_opportunities_.size()) {
+                        missed_execution_opportunities_.pop_back();
+                    }
+                    const auto arrival = std::ranges::find(
+                            pending_arrivals_, *admitted_id, &PendingArrival::id);
+                    if (arrival != pending_arrivals_.end()) {
+                        pending_arrivals_.erase(arrival);
+                        std::ranges::make_heap(pending_arrivals_, LaterArrival{});
                     }
                     if (auto pending = pending_.find(request.instrument_id()); pending != pending_.end()) {
                         const auto found = std::ranges::find(pending->second, *admitted_id, &PendingOrder::id);
@@ -684,10 +712,20 @@ namespace orvyquant {
                     pending_reserved = false;
                     expiry_reserved = false;
                     eligibility_reserved = false;
+                    timing_reserved = false;
+                    opportunity_reserved = false;
                 } else {
                     if (eligibility_reserved) {
                         eligibility_barriers_.pop_back();
                         eligibility_reserved = false;
+                    }
+                    if (timing_reserved) {
+                        order_timings_.pop_back();
+                        timing_reserved = false;
+                    }
+                    if (opportunity_reserved) {
+                        missed_execution_opportunities_.pop_back();
+                        opportunity_reserved = false;
                     }
                     if (pending_reserved) {
                         pending_entry->second.pop_back();
@@ -705,11 +743,18 @@ namespace orvyquant {
                 }
             };
             try {
-                if (std::to_underlying(orders_.last_accepted_id()) != eligibility_barriers_.size()) {
+                if (std::to_underlying(orders_.last_accepted_id()) != eligibility_barriers_.size() ||
+                    order_timings_.size() != eligibility_barriers_.size() ||
+                    missed_execution_opportunities_.size() != eligibility_barriers_.size()) {
                     return Outcome::failure(OrderSubmissionError::InProgress);
                 }
                 eligibility_barriers_.push_back(std::numeric_limits<std::uint64_t>::max());
                 eligibility_reserved = true;
+                order_timings_.push_back(
+                        OrderTiming{.effective_at = order_effective_at});
+                timing_reserved = true;
+                missed_execution_opportunities_.push_back(0U);
+                opportunity_reserved = true;
                 // Allocate replay tracking before the registry publishes an accepted ID.
                 if (queue_working_orders_) {
                     pending_entry = pending_.try_emplace(request.instrument_id()).first;
@@ -725,11 +770,21 @@ namespace orvyquant {
                                                     contingent, &original_request);
                 if (receipt && receipt.value().is_new && receipt.value().order_id) {
                     eligibility_reserved = false;
+                    timing_reserved = false;
+                    opportunity_reserved = false;
                     admitted_id = receipt.value().order_id;
                     const auto after = orders_.find(*receipt.value().order_id);
                     if (!after) {
                         rollback_admission();
                         return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
+                    }
+                    if (execution_policy_ != nullptr && !queue_working_orders_ &&
+                        order_effective_at > now) {
+                        pending_arrivals_.push_back(PendingArrival{
+                                .effective_at = order_effective_at,
+                                .id = *receipt.value().order_id,
+                        });
+                        std::ranges::push_heap(pending_arrivals_, LaterArrival{});
                     }
                     auto fee_estimate = estimate_fee_reserve(*after, now);
                     if (!fee_estimate) {
@@ -792,6 +847,10 @@ namespace orvyquant {
                 } else {
                     eligibility_barriers_.pop_back();
                     eligibility_reserved = false;
+                    order_timings_.pop_back();
+                    timing_reserved = false;
+                    missed_execution_opportunities_.pop_back();
+                    opportunity_reserved = false;
                     if (pending_reserved) {
                         pending_entry->second.pop_back();
                         pending_reserved = false;
