@@ -3,6 +3,7 @@
 
 #include "orvyquant/concepts/headers/numeric_concepts.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/latency_time.hpp"
 #include "orvyquant/domain/headers/common/quantity.hpp"
 #include "orvyquant/domain/headers/accounting/lifecycle_posting.hpp"
 #include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
