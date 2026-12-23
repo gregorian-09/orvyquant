@@ -15,6 +15,7 @@
 #include "orvyquant/domain/headers/accounting/cash_asset_pnl.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_pnl.hpp"
 #include "orvyquant/domain/headers/replay/latency_profile.hpp"
+#include "orvyquant/domain/headers/replay/latency_intervals.hpp"
 #include "orvyquant/domain/headers/replay/latency_routes.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
@@ -46,6 +47,14 @@ namespace orvyquant {
     concept LatencyProfile = requires(const Profile &profile, const LatencyStage stage) {
         { profile.duration(stage) } noexcept -> std::same_as<std::optional<LatencyDuration>>;
         { profile.metadata() } noexcept -> std::same_as<const LatencyProfileMetadata &>;
+    };
+
+    /// Resolves one named stage from observed timing evidence and explicit assumptions.
+    template <typename Policy>
+    concept LatencyIntervalResolutionPolicy = requires(
+            const Policy &policy, const LatencyIntervalRequest &request) {
+        { policy.resolve(request) }
+                -> std::same_as<Result<ResolvedLatencyInterval, LatencyIntervalError>>;
     };
 
     /// Selects explicit directional market-data, order-entry, and report routes.
