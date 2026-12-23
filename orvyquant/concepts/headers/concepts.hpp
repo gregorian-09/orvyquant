@@ -14,6 +14,7 @@
 #include "orvyquant/domain/headers/accounting/cost_basis.hpp"
 #include "orvyquant/domain/headers/accounting/cash_asset_pnl.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_pnl.hpp"
+#include "orvyquant/domain/headers/replay/latency_profile.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
@@ -38,6 +39,13 @@
 #include <vector>
 
 namespace orvyquant {
+
+    /// Exposes deterministic stage durations and immutable profile metadata.
+    template <typename Profile>
+    concept LatencyProfile = requires(const Profile &profile, const LatencyStage stage) {
+        { profile.duration(stage) } noexcept -> std::same_as<std::optional<LatencyDuration>>;
+        { profile.metadata() } noexcept -> std::same_as<const LatencyProfileMetadata &>;
+    };
 
     struct IntentConflictPair;
     enum class IntentArbitrationError : std::uint8_t;

@@ -196,6 +196,12 @@ cc_test(
 )
 
 cc_test(
+    name = "latency_profile_test",
+    srcs = ["orvyquant/domain/tests/replay/latency_profile_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "depth_book_test",
     srcs = [
         "orvyquant/domain/tests/market_data/depth_book_test.cpp",
