@@ -782,6 +782,26 @@ namespace orvyquant {
                         rollback_admission();
                         return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
                     }
+                    auto report_delivery = stage_report_delivery();
+                    const auto acknowledgement = OrderUpdate::from_order(
+                            key, *after, order_effective_at);
+                    const ReplayPayload acknowledgement_payload{acknowledgement};
+                    const auto planned_acknowledgement = report_delivery.add(
+                            acknowledgement_payload, OrderReportKind::Acknowledgement,
+                            order_effective_at);
+                    if (!planned_acknowledgement) {
+                        rollback_admission();
+                        return Outcome::failure(OrderSubmissionError::ReportDeliveryFailed);
+                    }
+                    const auto &acknowledgement_report =
+                            report_delivery.at(planned_acknowledgement.value());
+                    const std::array acknowledgement_timings{acknowledgement_report.timing};
+                    auto acknowledgement_visibility = stage_order_update_visibility(
+                            std::span<const OrderUpdate>{&acknowledgement, 1},
+                            acknowledgement_timings,
+                            [after](const OrderUpdate &) -> const WorkingOrder & {
+                                return *after;
+                            });
                     if (!queue_working_orders_ && order_effective_at > now) {
                         if (execution_policy_ != nullptr) {
                             pending_arrivals_.push_back(PendingArrival{
@@ -846,27 +866,46 @@ namespace orvyquant {
                                                           : OrderClosureReason::None,
                         };
                         const auto finalize = [&staged_reservation, &arrival_wake,
-                                               &replay] noexcept {
+                                               &replay, &report_delivery,
+                                               &acknowledgement_report,
+                                               &acknowledgement_visibility] noexcept {
                             if (arrival_wake && !replay.schedule(*arrival_wake)) {
                                 std::terminate();
                             }
+                            if (!replay.schedule(acknowledgement_report.event)) {
+                                std::terminate();
+                            }
+                            report_delivery.commit();
+                            acknowledgement_visibility.commit();
                             if (staged_reservation) {
                                 staged_reservation->commit();
                             }
                         };
                         if (const auto fees = commit_lifecycle_transition(
-                                    transition, replay, finalize, arrival_wake ? 1U : 0U);
+                                    transition, replay, finalize,
+                                    1U + (arrival_wake ? 1U : 0U));
                             !fees) {
                             rollback_admission();
                             return Outcome::failure(OrderSubmissionError::LifecycleFeePostingFailed);
                         }
                     } else {
+                        const auto reserved = replay.reserve_pending_additional(
+                                1U + (arrival_wake ? 1U : 0U));
+                        if (!reserved) {
+                            rollback_admission();
+                            return Outcome::failure(OrderSubmissionError::ReportDeliveryFailed);
+                        }
                         if (staged_reservation) {
                             staged_reservation->commit();
                         }
                         if (arrival_wake && !replay.schedule(*arrival_wake)) {
                             std::terminate();
                         }
+                        if (!replay.schedule(acknowledgement_report.event)) {
+                            std::terminate();
+                        }
+                        report_delivery.commit();
+                        acknowledgement_visibility.commit();
                     }
                     if (arrival_wake) {
                         const auto *control =
@@ -1597,14 +1636,34 @@ namespace orvyquant {
                             return Outcome::failure(OrderCancelError::MutationInProgress);
                         }
                         auto pending = std::move(staged).value();
-                        const auto update = ReplayEvent::from_payload(
-                                *pending.update(), now);
+                        const auto pending_update = pending.update();
+                        if (!pending_update) {
+                            cancel_requests_.erase(decision);
+                            return Outcome::failure(OrderCancelError::MutationInProgress);
+                        }
+                        const auto &update_value = pending_update.value();
+                        auto report_delivery = stage_report_delivery();
+                        const ReplayPayload update_payload{update_value};
+                        const auto planned_update = report_delivery.add(
+                                update_payload, OrderReportKind::OrderState, now);
+                        if (!planned_update) {
+                            cancel_requests_.erase(decision);
+                            return Outcome::failure(OrderCancelError::SchedulingRejected);
+                        }
+                        const auto &update = report_delivery.at(planned_update.value());
+                        const std::array report_timings{update.timing};
+                        auto update_visibility = stage_order_update_visibility(
+                                std::span<const OrderUpdate>{&update_value, 1},
+                                report_timings,
+                                [&pending](const OrderUpdate &) -> const WorkingOrder & {
+                                    return pending.after();
+                                });
                         const ReplayPayload wake_payload{
                                 ReplayControlEvent::cancellation_effectiveness(
                                         request_id, order_id, timing.value())};
                         const auto wake = ReplayEvent::from_payload(
                                 wake_payload, timing.value());
-                        if (!update || !wake) {
+                        if (!wake) {
                             cancel_requests_.erase(decision);
                             return Outcome::failure(OrderCancelError::SchedulingRejected);
                         }
@@ -1620,10 +1679,12 @@ namespace orvyquant {
                                 .closure_reason = closure_reason,
                         };
                         const auto finalize = [&]() noexcept {
-                            if (!replay.schedule(*update) || !replay.schedule(*wake)) {
+                            if (!replay.schedule(update.event) || !replay.schedule(*wake)) {
                                 std::terminate();
                             }
+                            report_delivery.commit();
                             pending.commit();
+                            update_visibility.commit();
                         };
                         const auto committed = commit_lifecycle_transition(
                                 requested, replay, finalize, 2);
@@ -1668,10 +1729,18 @@ namespace orvyquant {
 
                 const auto report = OrderCancelReport::from_order(
                         request_id, result, prepared ? prepared->after() : *before, now, now);
-                const auto report_event = ReplayEvent::from_payload(report, now);
-                if (!report_event) {
+                auto report_delivery = stage_report_delivery();
+                const ReplayPayload report_payload{report};
+                const auto planned_report = report_delivery.add(
+                        report_payload, OrderReportKind::Cancellation, now);
+                if (!planned_report) {
                     cancel_requests_.erase(decision);
                     return Outcome::failure(OrderCancelError::SchedulingRejected);
+                }
+                const auto &scheduled_report = report_delivery.at(planned_report.value());
+                std::optional<CancelVisibilityStage> cancellation_visibility;
+                if (result == OrderCancelResult::Canceled && prepared) {
+                    cancellation_visibility.emplace(stage_cancel_visibility(*before));
                 }
                 std::optional<CapitalReservationBook::PreparedReservationTransition>
                         reservation_release;
@@ -1706,15 +1775,22 @@ namespace orvyquant {
                 };
                 const std::array transitions{requested, effective};
                 const auto finalize = [&] noexcept {
-                    if (!replay.schedule(*report_event)) {
+                    if (!replay.schedule(scheduled_report.event)) {
                         std::terminate();
                     }
+                    report_delivery.commit();
+                    decision->second.report_timing = scheduled_report.timing;
+                    decision->second.reported_order_state =
+                            prepared ? prepared->after() : *before;
+                    decision->second.report_pending_state =
+                            cancellation_visibility.has_value();
                     if (result == OrderCancelResult::Canceled && prepared) {
                         prepared->commit();
                         if (reservation_release) {
                             reservation_release->commit();
                         }
                         retire_terminal_order(order_id);
+                        cancellation_visibility->commit();
                     }
                 };
                 const auto committed = result == OrderCancelResult::Canceled
@@ -1852,15 +1928,6 @@ namespace orvyquant {
                 }
             }
 
-            // Queue first so successful application cannot lose its report to an allocation
-            // failure. If application fails, replay stops before delivering the report.
-            const auto report = ReplayEvent::from_payload(fill, now);
-            if (!report.has_value()) {
-                return Outcome::failure(ExecutionReplayFailure::InvalidFill);
-            }
-            if (const auto queued = replay.schedule(report.value()); !queued) {
-                return Outcome::failure(queued.error());
-            }
             auto prepared = orders_.prepare_fill(
                     fill, effective_cancel_reason != OrderClosureReason::None, effective_cancel_reason,
                     group_members, OrderClosureReason::OcoGroup);
@@ -1871,8 +1938,29 @@ namespace orvyquant {
             if (staged.application() == FillApplication::AlreadyApplied) {
                 return Outcome::success();
             }
+            auto report_delivery = stage_report_delivery();
+            const ReplayPayload fill_payload{fill};
+            const auto planned_fill = report_delivery.add(
+                    fill_payload, OrderReportKind::Execution, now);
+            if (!planned_fill) {
+                return Outcome::failure(planned_fill.error());
+            }
+            const auto &fill_report = report_delivery.at(planned_fill.value());
+            std::vector<ReportDeliveryTiming> closure_report_timings;
+            closure_report_timings.reserve(staged.closure_reports().size());
+            for (const auto &update : staged.closure_reports()) {
+                const ReplayPayload update_payload{update};
+                const auto planned_update = report_delivery.add(
+                        update_payload, OrderReportKind::OrderState, now);
+                if (!planned_update) {
+                    return Outcome::failure(planned_update.error());
+                }
+                closure_report_timings.push_back(
+                        report_delivery.at(planned_update.value()).timing);
+            }
             auto order_visibility = stage_order_update_visibility(
                     staged.closure_reports(),
+                    closure_report_timings,
                     [&staged](const OrderUpdate &update) -> const WorkingOrder & {
                         const auto id = update.order_id();
                         const auto *after = id ? staged.after_order(*id) : nullptr;
@@ -1882,12 +1970,18 @@ namespace orvyquant {
                         }
                         return *after;
                     });
-            for (const auto &update : staged.closure_reports()) {
-                const auto lifecycle_report = ReplayEvent::from_payload(update, now);
-                if (!lifecycle_report.has_value()) {
-                    return Outcome::failure(ExecutionReplayFailure::InvalidFill);
-                }
-                if (const auto queued = replay.schedule(lifecycle_report.value()); !queued) {
+            const auto reserved_reports =
+                    replay.reserve_pending_additional(report_delivery.size());
+            if (!reserved_reports) {
+                return Outcome::failure(reserved_reports.error());
+            }
+            if (const auto queued = replay.schedule(fill_report.event); !queued) {
+                return Outcome::failure(queued.error());
+            }
+            for (std::size_t index = 0; index < closure_report_timings.size(); ++index) {
+                if (const auto queued =
+                            replay.schedule(report_delivery.at(index + 1U).event);
+                    !queued) {
                     return Outcome::failure(queued.error());
                 }
             }
@@ -1920,11 +2014,13 @@ namespace orvyquant {
                 }
                 staged_reservation_releases.emplace(std::move(releases).value());
             }
-            auto visibility = stage_visibility(fill, staged.before(), staged.after());
+            auto visibility = stage_visibility(fill, staged.before(), staged.after(), {},
+                                               std::nullopt, fill_report.timing);
             if (staged_reservation_releases) {
                 staged_reservation_releases->commit();
             }
             staged.commit();
+            report_delivery.commit();
             if (is_terminal(staged.after().status())) {
                 retire_terminal_order(staged.after().id());
             }

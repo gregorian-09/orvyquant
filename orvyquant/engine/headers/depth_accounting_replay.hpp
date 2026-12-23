@@ -41,6 +41,7 @@ namespace orvyquant {
             ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
             ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic,
             LifecycleReplayError, StopTriggerPolicyDiagnostic, CapitalPolicyDiagnostic,
+            ReportDeliveryDiagnostic,
             DepthReplayDiagnostic,
             DepthSweepError, DepthQuoteDiagnostic, DepthReplenishmentDiagnostic>;
 
@@ -345,6 +346,11 @@ namespace orvyquant {
                 execution_.set_order_eligibility_policy(policy);
             }
 
+            template <ReportDeliveryPolicy DeliveryPolicy>
+            void set_report_delivery_policy(const DeliveryPolicy &policy) noexcept {
+                execution_.set_report_delivery_policy(policy);
+            }
+
             template <CapitalExecutionPolicy CapitalPolicyType>
             void set_execution_capital_policy(const CapitalPolicyType &policy) noexcept {
                 execution_.set_execution_capital_policy(policy);
@@ -447,13 +453,18 @@ namespace orvyquant {
                 }
                 const auto previously_accepted = execution_.orders_.last_accepted_id();
                 const auto now = event.available_at();
+                std::optional<ReportDeliveryTiming> report_timing;
                 if (const auto *fill = std::get_if<Fill>(&event.payload())) {
-                    execution_.publish_fill_report(*fill);
+                    report_timing = execution_.publish_fill_report(*fill);
                 } else if (const auto *update =
                                    std::get_if<OrderUpdate>(&event.payload())) {
-                    execution_.publish_order_update_report(*update);
+                    report_timing = execution_.publish_order_update_report(*update, now);
+                } else if (const auto *cancel =
+                                   std::get_if<OrderCancelReport>(&event.payload())) {
+                    report_timing = execution_.publish_cancel_report(*cancel);
                 }
-                const auto view = execution_.context(now, replay.metadata(), replay);
+                const auto view = execution_.context(now, replay.metadata(), replay,
+                                                     report_timing);
                 std::invoke(strategy, event, view);
                 const auto last =
                         static_cast<std::uint64_t>(execution_.orders_.last_accepted_id());
@@ -677,6 +688,8 @@ namespace orvyquant {
      * before risk checks.
      * @param order_eligibility Determines venue-effective time for accepted orders.
      * The zero-latency model is the default.
+     * @param report_delivery Selects report delay, optional ordered stream, route,
+     * and profile attribution. The immediate policy is the default.
      * @return Success or the first replay, planning, or accounting failure.
      *
      * After strategy returns, each newly accepted order gets one attempt in
@@ -693,11 +706,13 @@ namespace orvyquant {
               typename Model, typename Handler,
               typename ValidationPolicy = DefaultOrderValidationPolicy,
               typename CapitalPolicyType = UnrestrictedExecutionCapitalPolicy,
-              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility>
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
+              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy>
         requires CashPostingModel<std::remove_reference_t<CashModel>> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  CapitalExecutionPolicy<CapitalPolicyType> &&
                  OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
+                 ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
                  FeeModel<std::remove_reference_t<Model>> &&
                  std::invocable<Handler &, const ReplayEvent &,
                                 const ExecutionReplayContext &>
@@ -721,7 +736,8 @@ namespace orvyquant {
                                                   // replay state borrows this policy.
             {},
             const CapitalPolicyType &capital_policy = {},
-            const OrderEligibilityPolicyType &order_eligibility = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
+            const OrderEligibilityPolicyType &order_eligibility = {},
+            const ReportDeliveryPolicyType &report_delivery = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
                                                                         // policy is borrowed by the replay state.
         using Outcome = detail::DepthAccountingOutcome;
         if (quote_quality.maximum_quote_age &&
@@ -738,6 +754,7 @@ namespace orvyquant {
         }
         detail::DepthAccountingReplay state{ledger, order_terms};
         state.set_order_eligibility_policy(order_eligibility);
+        state.set_report_delivery_policy(report_delivery);
         state.set_order_validation(order_terms, order_validation);
         if constexpr (!std::same_as<CapitalPolicyType,
                                     UnrestrictedExecutionCapitalPolicy>) {
