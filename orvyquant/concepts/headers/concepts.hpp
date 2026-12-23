@@ -16,6 +16,7 @@
 #include "orvyquant/domain/headers/accounting/portfolio_pnl.hpp"
 #include "orvyquant/domain/headers/replay/latency_profile.hpp"
 #include "orvyquant/domain/headers/replay/latency_intervals.hpp"
+#include "orvyquant/domain/headers/replay/stochastic_latency_profile.hpp"
 #include "orvyquant/domain/headers/replay/latency_routes.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
@@ -55,6 +56,16 @@ namespace orvyquant {
             const Policy &policy, const LatencyIntervalRequest &request) {
         { policy.resolve(request) }
                 -> std::same_as<Result<ResolvedLatencyInterval, LatencyIntervalError>>;
+    };
+
+    /// Samples reproducible or explicitly non-reproducible latency from stable event context.
+    template <typename Policy>
+    concept StochasticLatencyProfilePolicy = requires(
+            const Policy &policy, const LatencySampleContext &context) {
+        { policy.sample(context) }
+                -> std::same_as<Result<LatencySampleRecord, LatencySamplingError>>;
+        { policy.metadata() } noexcept -> std::same_as<const LatencyStochasticMetadata &>;
+        { policy.exactly_reproducible() } noexcept -> std::same_as<bool>;
     };
 
     /// Selects explicit directional market-data, order-entry, and report routes.
