@@ -730,6 +730,12 @@ cc_test(
 )
 
 cc_test(
+    name = "portfolio_pnl_replay_test",
+    srcs = ["orvyquant/engine/tests/portfolio_pnl_replay_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "trailing_stop_offset_test",
     srcs = [
         "orvyquant/domain/tests/orders/trailing_stop_offset_test.cpp",
