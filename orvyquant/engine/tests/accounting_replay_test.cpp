@@ -550,7 +550,7 @@ namespace {
                 });
 
         return has_ledger_error(replayed, LedgerError::CashBalanceMissing) &&
-               strategy_calls == 1 && fill_reports == 0 && fees.commits == 0 &&
+               strategy_calls == 2 && fill_reports == 0 && fees.commits == 0 &&
                has_cash(ledger, opening_cash) && !ledger.position(stock);
     }
 
@@ -575,7 +575,7 @@ namespace {
                 });
 
         return has_ledger_error(replayed, LedgerError::FeePostingTimeMismatch) &&
-               strategy_calls == 1 && fees.commits == 0 &&
+               strategy_calls == 2 && fees.commits == 0 &&
                has_cash(ledger, opening_cash) && !ledger.position(stock);
     }
 
@@ -604,7 +604,7 @@ namespace {
 
         const auto position = ledger.position(stock);
         return has_ledger_error(replayed, LedgerError::CashBalanceMissing) &&
-               strategy_calls == 3 && fee_reports == 0 && fees.commits == 1 &&
+               strategy_calls == 4 && fee_reports == 0 && fees.commits == 1 &&
                has_cash(ledger, must_have_value(Money::from_scaled_units(usd, 98'000, 2))) &&
                !ledger.cash(jpy) && position &&
                position->side() == PositionSide::Long &&
@@ -644,7 +644,7 @@ namespace {
 
         const auto position = ledger.position(stock);
         return has_cash_error(replayed, CashBalanceError::AmountOutOfRange) &&
-               strategy_calls == 3 && fee_reports == 0 && fees.commits == 1 &&
+               strategy_calls == 4 && fee_reports == 0 && fees.commits == 1 &&
                has_cash(ledger, opening) && position &&
                position->side() == PositionSide::Long &&
                position->quantity().scaled_units() == 2;

@@ -199,6 +199,10 @@ bool runs_two_instruments_through_shared_cash() {
                   second_quantity.scaled_units() &&
               fill->executed_at() == second_fill_at;
           valid = valid && (is_first || is_second);
+        } else if (std::holds_alternative<OrderUpdate>(event.payload())) {
+          const auto timing = context.report_delivery_timing();
+          valid = valid && timing &&
+                  timing->kind == OrderReportKind::Acknowledgement;
         } else {
           valid = false;
         }

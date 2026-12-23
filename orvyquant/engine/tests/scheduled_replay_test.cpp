@@ -448,6 +448,10 @@ namespace {
 
         const auto result = replay_with_execution(merged, fill_at_observation,
             [&](const ReplayEvent& event, const ExecutionReplayContext& context) {
+                const auto timing = context.report_delivery_timing();
+                if (timing && timing->kind == OrderReportKind::Acknowledgement) {
+                    return;
+                }
                 const auto& metadata = context.metadata();
                 if (const auto* fill = std::get_if<Fill>(&event.payload())) {
                     callbacks.push_back('F');

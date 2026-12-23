@@ -173,6 +173,10 @@ namespace {
                                 account_matches(context, *entry_order, OrderStatus::Filled);
                     } else if (const auto *update =
                                        std::get_if<OrderUpdate>(&event.payload())) {
+                        const auto timing = context.report_delivery_timing();
+                        if (timing && timing->kind == OrderReportKind::Acknowledgement) {
+                            return;
+                        }
                         const auto ended_order = after_open_order
                                                          ? context.order(*after_open_order)
                                                          : std::nullopt;

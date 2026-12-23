@@ -314,6 +314,10 @@ namespace {
                             fill->price().scaled_units() == 102 && fill->executed_at() == open_time &&
                             fill->quantity().scaled_units() == 1;
                 } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
+                    const auto timing = context.report_delivery_timing();
+                    if (timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        return;
+                    }
                     deliveries.push_back(Delivery::RunEnded);
                     valid = valid && update->status() == OrderStatus::Expired &&
                             update->closure_reason() == OrderClosureReason::RunEnded &&
@@ -405,7 +409,10 @@ namespace {
                                         price(102), one, event.available_at());
         };
         const auto replayed = replay_with_execution(rows, outside_limit,
-                                                    [&](const ReplayEvent &, const ExecutionReplayContext &context) {
+                                                    [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                                                        if (!std::holds_alternative<BarEvent>(event.payload())) {
+                                                            return;
+                                                        }
                                                         ++delivered;
                                                         constexpr auto limit = must_have_value(
                                                                 OrderRequest::limit(stock, OrderSide::Buy,
@@ -479,6 +486,14 @@ namespace {
                                                             ++fills;
                                                             valid = valid && order_id && fill->order_id() == *order_id &&
                                                                     fill->price().scaled_units() == 100 && fill->executed_at() == valid_at;
+                                                            return;
+                                                        }
+                                                        if (std::holds_alternative<OrderUpdate>(event.payload())) {
+                                                            const auto timing = context.report_delivery_timing();
+                                                            if (timing && timing->kind == OrderReportKind::Acknowledgement) {
+                                                                return;
+                                                            }
+                                                            valid = false;
                                                             return;
                                                         }
                                                         valid = false;
@@ -884,14 +899,45 @@ namespace {
         bool replacement_rolled_back = false;
         bool replacement_retried = false;
         bool reservation_transferred = false;
+        bool old_cancel_report_visible = false;
+        bool replacement_ack_visible = false;
+        std::optional<OrderId> original_order_id;
+        std::optional<OrderId> replacement_order_id;
         const auto replayed = replay_with_execution(
                 input, next_bar_open_fill,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto *update = std::get_if<OrderUpdate>(&event.payload())) {
+                        const auto timing = context.report_delivery_timing();
+                        if (timing && update->order_id() == original_order_id &&
+                            timing->kind == OrderReportKind::OrderState &&
+                            update->status() == OrderStatus::Canceled) {
+                            const auto visible = context.order(*original_order_id);
+                            old_cancel_report_visible = visible &&
+                                                        visible->status() == OrderStatus::Canceled;
+                        } else if (timing && update->order_id() == replacement_order_id &&
+                                   timing->kind == OrderReportKind::Acknowledgement) {
+                            const auto visible = context.order(*replacement_order_id);
+                            replacement_ack_visible = visible &&
+                                                      visible->status() == OrderStatus::Working;
+                        }
+                        return;
+                    }
+                    if (const auto *cancel = std::get_if<OrderCancelReport>(&event.payload())) {
+                        const auto timing = context.report_delivery_timing();
+                        if (timing && timing->kind == OrderReportKind::Cancellation &&
+                            original_order_id && cancel->order_id() == *original_order_id) {
+                            const auto visible = context.order(*original_order_id);
+                            old_cancel_report_visible = visible &&
+                                                        visible->status() == OrderStatus::Canceled;
+                        }
+                        return;
+                    }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
                         return;
                     }
                     const auto original = context.submit_reserved(close_signal, buy, old_amounts);
                     const auto old_id = original ? original.value().order_id : std::nullopt;
+                    original_order_id = old_id;
                     original_admitted = original && original.value().is_new &&
                                         old_id == OrderId{1};
                     if (!old_id) {
@@ -907,7 +953,7 @@ namespace {
                     replacement_rolled_back = reserve_error != nullptr &&
                                               *reserve_error == CapitalReservationError::NegativeAmount &&
                                               old_after_failure &&
-                                              old_after_failure->status() == OrderStatus::Canceled;
+                                              old_after_failure->status() == OrderStatus::Working;
                     const auto cancel_retry = context.cancel(
                             cancel_request_id(OrderSubmitterId{1}), *old_id);
                     replacement_rolled_back = replacement_rolled_back && cancel_retry &&
@@ -921,17 +967,18 @@ namespace {
                                           replaced.value().replacement->is_new &&
                                           replaced.value().replacement->order_id == OrderId{2} &&
                                           !replaced.value().cancellation.is_new;
+                    if (replacement_retried) {
+                        replacement_order_id = replaced.value().replacement->order_id;
+                    }
                     const auto observer = context.submit(observer_signal, buy);
-                    const auto old_state = context.order(*old_id);
-                    const auto new_state = context.order(OrderId{2});
                     reservation_transferred = observer &&
                                               reserve_counts.at(3) == 1 && reserve_units.at(3) == 5'000 &&
-                                              old_state && old_state->status() == OrderStatus::Canceled &&
-                                              new_state && new_state->status() == OrderStatus::Working;
+                                              replacement_order_id == OrderId{2};
                 },
                 0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
         return replayed && original_admitted && replacement_rolled_back &&
-               replacement_retried && reservation_transferred && evaluations == 4 &&
+               replacement_retried && reservation_transferred && old_cancel_report_visible &&
+               replacement_ack_visible && evaluations == 4 &&
                reserve_counts == std::array<std::size_t, 4>{0, 0, 0, 1} &&
                reserve_units == std::array<std::int64_t, 4>{0, 0, 0, 5'000};
     }
@@ -1302,6 +1349,10 @@ namespace {
                                                             return;
                                                         }
                                                         if (const auto *update = std::get_if<OrderUpdate>(&event.payload())) {
+                                                            const auto timing = context.report_delivery_timing();
+                                                            if (timing && timing->kind == OrderReportKind::Acknowledgement) {
+                                                                return;
+                                                            }
                                                             ++run_end_reports;
                                                             const auto order = update->order_id() ? context.order(*update->order_id()) : std::nullopt;
                                                             valid = valid && update->status() == OrderStatus::Expired &&
@@ -1583,10 +1634,14 @@ namespace {
                             fill->price() == price(101) && fill->executed_at() == fill_at &&
                             fill->quantity() == one;
                 } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
-                    ++trigger_reports;
-                    valid = valid && accepted && update->order_id() == accepted &&
-                            update->status() == OrderStatus::Triggered && update->is_triggered() &&
-                            update->effective_at() == trigger_at;
+                    const auto timing = context.report_delivery_timing();
+                    if (timing && timing->kind == OrderReportKind::OrderState &&
+                        update->is_triggered()) {
+                        ++trigger_reports;
+                        valid = valid && accepted && update->order_id() == accepted &&
+                                update->status() == OrderStatus::Triggered &&
+                                update->effective_at() == trigger_at;
+                    }
                 } }, 0, {}, stop_capabilities);
         return replayed && valid && accepted && trigger_observations == 1 && trigger_reports == 1 && fills == 1;
     }
@@ -1640,9 +1695,13 @@ namespace {
                                     evidence->trigger_level == price(trigger_level) && trigger_reports == 1;
                         }
                     } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
-                        ++trigger_reports;
-                        valid = valid && update->status() == OrderStatus::Triggered &&
-                                update->effective_at() == trigger_at;
+                        const auto timing = context.report_delivery_timing();
+                        if (timing && timing->kind == OrderReportKind::OrderState &&
+                            update->is_triggered()) {
+                            ++trigger_reports;
+                            valid = valid && update->status() == OrderStatus::Triggered &&
+                                    update->effective_at() == trigger_at;
+                        }
                     } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
                         ++fills;
                         valid = valid && accepted && fill->order_id() == *accepted &&
@@ -2136,9 +2195,13 @@ namespace {
                                 evidence->triggered_at == trigger_at && trigger_reports == 1;
                     }
                 } else if (const auto* update = std::get_if<OrderUpdate>(&event.payload())) {
-                    ++trigger_reports;
-                    valid = valid && update->status() == OrderStatus::Triggered &&
-                            update->effective_at() == trigger_at;
+                    const auto timing = context.report_delivery_timing();
+                    if (timing && timing->kind == OrderReportKind::OrderState &&
+                        update->is_triggered()) {
+                        ++trigger_reports;
+                        valid = valid && update->status() == OrderStatus::Triggered &&
+                                update->effective_at() == trigger_at;
+                    }
                 } else if (const auto* fill = std::get_if<Fill>(&event.payload())) {
                     ++fills;
                     valid = valid && order_id && fill->order_id() == *order_id &&
