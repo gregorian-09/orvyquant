@@ -11,6 +11,7 @@
 #include "orvyquant/domain/headers/accounting/valuation.hpp"
 #include "orvyquant/domain/headers/accounting/currency_conversion.hpp"
 #include "orvyquant/domain/headers/accounting/cost_basis.hpp"
+#include "orvyquant/domain/headers/accounting/cash_asset_pnl.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"

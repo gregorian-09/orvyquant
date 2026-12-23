@@ -724,6 +724,12 @@ cc_test(
 )
 
 cc_test(
+    name = "cash_asset_pnl_test",
+    srcs = ["orvyquant/domain/tests/accounting/cash_asset_pnl_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "trailing_stop_offset_test",
     srcs = [
         "orvyquant/domain/tests/orders/trailing_stop_offset_test.cpp",
