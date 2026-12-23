@@ -15,6 +15,7 @@
 #include "orvyquant/domain/headers/accounting/cash_asset_pnl.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_pnl.hpp"
 #include "orvyquant/domain/headers/replay/latency_profile.hpp"
+#include "orvyquant/domain/headers/replay/latency_routes.hpp"
 #include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/stop_trigger_policy.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
@@ -45,6 +46,20 @@ namespace orvyquant {
     concept LatencyProfile = requires(const Profile &profile, const LatencyStage stage) {
         { profile.duration(stage) } noexcept -> std::same_as<std::optional<LatencyDuration>>;
         { profile.metadata() } noexcept -> std::same_as<const LatencyProfileMetadata &>;
+    };
+
+    /// Selects explicit directional market-data, order-entry, and report routes.
+    template <typename Policy>
+    concept LatencyRouteBindingPolicy = requires(
+            const Policy &policy, const ReplayFeedId feed,
+            const std::optional<InstrumentId> instrument,
+            const LatencyEndpointId sender, const LatencyEndpointId receiver) {
+        { policy.market_data_route(feed, instrument) }
+                -> std::same_as<Result<MarketDataRouteId, RouteBindingError>>;
+        { policy.order_route(sender, receiver) }
+                -> std::same_as<Result<OrderRouteId, RouteBindingError>>;
+        { policy.report_route(sender, receiver) }
+                -> std::same_as<Result<ReportRouteId, RouteBindingError>>;
     };
 
     struct IntentConflictPair;
