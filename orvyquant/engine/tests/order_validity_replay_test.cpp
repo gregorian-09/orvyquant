@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -323,12 +324,19 @@ namespace {
         std::optional<OrderId> id;
         std::size_t fills = 0;
         std::size_t expiry_reports = 0;
+        bool expiry_visible_on_ack = false;
         bool valid = true;
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                     if (const auto timing = context.report_delivery_timing();
                         timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        const auto *update = std::get_if<OrderUpdate>(&event.payload());
+                        if (update != nullptr && id && update->order_id() == id) {
+                            const auto visible = context.order(*id);
+                            expiry_visible_on_ack =
+                                    visible && visible->request().expires_at() == deadline;
+                        }
                         return;
                     }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
@@ -336,8 +344,7 @@ namespace {
                         id = accepted ? test_support::must_have_value(accepted).order_id
                                       : std::nullopt;
                         const auto state = id ? context.order(*id) : std::nullopt;
-                        valid = valid && accepted && state &&
-                                state->request().expires_at() == deadline;
+                        valid = valid && accepted && !state;
                     } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
                         ++fills;
                         valid = valid && id && fill->order_id() == *id &&
@@ -349,7 +356,8 @@ namespace {
                     }
                 },
                 0, {}, {}, OrderSessionCalendar::borrow(calendar));
-        return replayed && valid && id && fills == 1 && expiry_reports == 0;
+        return replayed && valid && id && fills == 1 && expiry_reports == 0 &&
+               expiry_visible_on_ack;
     }
 
     /**
@@ -412,12 +420,20 @@ namespace {
         auto execution = policy();
         std::optional<OrderId> accepted_id;
         std::size_t fills = 0;
+        bool accepted_ack_visible = false;
         bool valid = true;
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                     if (const auto timing = context.report_delivery_timing();
                         timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        const auto *update = std::get_if<OrderUpdate>(&event.payload());
+                        if (update != nullptr && accepted_id &&
+                            update->order_id() == accepted_id) {
+                            const auto working = context.order(*accepted_id);
+                            accepted_ack_visible =
+                                    working && working->request() == valid_order;
+                        }
                         return;
                     }
                     if (std::holds_alternative<BarEvent>(event.payload())) {
@@ -446,8 +462,7 @@ namespace {
                                 std::get<OrderSubmissionError>(off_increment.error()) ==
                                         OrderSubmissionError::QuantityOffIncrement &&
                                 accepted && test_support::must_have_value(accepted).is_new &&
-                                accepted_id == OrderId{1} && original == valid_order && working &&
-                                working->request() == valid_order;
+                                accepted_id == OrderId{1} && original == valid_order && !working;
                     } else if (const auto *fill = std::get_if<Fill>(&event.payload())) {
                         ++fills;
                         valid = valid && accepted_id && fill->order_id() == *accepted_id &&
@@ -456,7 +471,8 @@ namespace {
                     }
                 },
                 0, {}, {}, {}, &terms);
-        return replayed && valid && accepted_id == OrderId{1} && fills == 1;
+        return replayed && valid && accepted_id == OrderId{1} && fills == 1 &&
+               accepted_ack_visible;
     }
 
     /**
@@ -533,15 +549,35 @@ namespace {
 } // namespace
 
 int main() try {
-    return gtd_fill_wins_the_expiry_timestamp_tie() &&
-                           gtd_expires_after_the_deadline_attempt() &&
-                           fok_failure_preserves_liquidity_for_ioc() &&
-                           fok_requires_one_complete_current_attempt() &&
-                           day_order_uses_calendar_close_inclusive_of_fill() &&
-                           instrument_rules_reject_before_order_id_assignment() &&
-                           custom_validation_adjustment_is_auditable_and_idempotent()
-                   ? 0
-                   : 1;
+    if (!gtd_fill_wins_the_expiry_timestamp_tie()) {
+        std::fputs("GTD fill/deadline tie failed\n", stderr);
+        return 1;
+    }
+    if (!gtd_expires_after_the_deadline_attempt()) {
+        std::fputs("GTD deadline attempt failed\n", stderr);
+        return 1;
+    }
+    if (!fok_failure_preserves_liquidity_for_ioc()) {
+        std::fputs("FOK/IOC liquidity transition failed\n", stderr);
+        return 1;
+    }
+    if (!fok_requires_one_complete_current_attempt()) {
+        std::fputs("FOK current-attempt rule failed\n", stderr);
+        return 1;
+    }
+    if (!day_order_uses_calendar_close_inclusive_of_fill()) {
+        std::fputs("DAY session-close ordering failed\n", stderr);
+        return 1;
+    }
+    if (!instrument_rules_reject_before_order_id_assignment()) {
+        std::fputs("Instrument rule validation failed\n", stderr);
+        return 1;
+    }
+    if (!custom_validation_adjustment_is_auditable_and_idempotent()) {
+        std::fputs("Custom validation adjustment failed\n", stderr);
+        return 1;
+    }
+    return 0;
 } catch (...) {
     return 1;
 }

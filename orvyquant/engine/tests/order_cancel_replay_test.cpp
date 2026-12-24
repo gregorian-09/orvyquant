@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <variant>
 
@@ -129,10 +130,7 @@ namespace {
                                         test_support::must_have_value(canceled).result &&
                                 !conflict &&
                                 conflict.error() == OrderCancelError::ConflictingRequest &&
-                                canceled_state &&
-                                canceled_state->status() == OrderStatus::Working &&
-                                canceled_state->open_quantity() == quantity(2) &&
-                                live_state && live_state->status() == OrderStatus::Working;
+                                !canceled_state && !live_state;
                     } else if (std::holds_alternative<Fill>(event.payload())) {
                         ++fills;
                     } else if (const auto *report =
@@ -310,7 +308,7 @@ namespace {
                                 *replace_issue == OrderReplaceFailure::CancellationPending &&
                                 cancellation && !cancellation.value().is_new &&
                                 cancellation.value().result == OrderCancelResult::Pending &&
-                                state && state->status() == OrderStatus::Working && later &&
+                                !state && later &&
                                 canceled_before_arrival && later_cancel &&
                                 later_cancel.value().is_new &&
                                 later_cancel.value().result == OrderCancelResult::Pending;
@@ -399,13 +397,27 @@ namespace {
 } // namespace
 
 int main() try {
-    return cancel_is_idempotent_and_reported() &&
-                           partial_fill_then_cancel_preserves_executed_quantity() &&
-                           filled_order_rejects_later_cancel_once() &&
-                           delayed_cancel_is_effective_at_its_exact_time() &&
-                           stale_arrival_compaction_preserves_live_orders()
-                   ? 0
-                   : 1;
+    if (!cancel_is_idempotent_and_reported()) {
+        std::fputs("Cancellation idempotency or report visibility failed\n", stderr);
+        return 1;
+    }
+    if (!partial_fill_then_cancel_preserves_executed_quantity()) {
+        std::fputs("Partial-fill cancellation lost executed quantity\n", stderr);
+        return 1;
+    }
+    if (!filled_order_rejects_later_cancel_once()) {
+        std::fputs("Filled-order cancellation result failed\n", stderr);
+        return 1;
+    }
+    if (!delayed_cancel_is_effective_at_its_exact_time()) {
+        std::fputs("Delayed cancellation timing failed\n", stderr);
+        return 1;
+    }
+    if (!stale_arrival_compaction_preserves_live_orders()) {
+        std::fputs("Stale arrival compaction changed live-order behavior\n", stderr);
+        return 1;
+    }
+    return 0;
 } catch (...) {
     return 1;
 }

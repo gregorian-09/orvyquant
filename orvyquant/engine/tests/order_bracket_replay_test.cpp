@@ -176,9 +176,7 @@ namespace {
                         const auto first = context.order(OrderId{2});
                         const auto second = context.order(OrderId{3});
                         submitted = accepted && accepted.value().order_id == OrderId{1} &&
-                                    linked && retry && first && second &&
-                                    first->status() == OrderStatus::Contingent &&
-                                    second->status() == OrderStatus::Contingent;
+                                    linked && retry && !first && !second;
                         bracket_created = static_cast<bool>(linked);
                     }
                     if (const auto *fill = std::get_if<Fill>(&event.payload())) {

@@ -61,6 +61,30 @@ namespace orvyquant {
         return Outcome::success();
     }
 
+    Result<std::size_t, ReplayScheduleError> ReplayScheduler::remove_pending_if_impl(
+            const void *predicate,
+            bool (*matches)(const void *, const ReplayEvent &) noexcept) {
+        using Outcome = Result<std::size_t, ReplayScheduleError>;
+        if (mutation_active_) {
+            return Outcome::failure(ReplayScheduleError::MutationInProgress);
+        }
+        const MutationGuard guard{mutation_active_};
+        std::size_t removed = 0;
+        const auto first_removed = std::ranges::remove_if(
+                pending_, [&](const PendingEvent &pending) noexcept {
+                    if (!matches(predicate, pending.event)) {
+                        return false;
+                    }
+                    ++removed;
+                    return true;
+                });
+        pending_.erase(first_removed.begin(), first_removed.end());
+        if (removed != 0) {
+            std::ranges::make_heap(pending_, Later{});
+        }
+        return Outcome::success(removed);
+    }
+
     Result<void, ReplayScheduleError> ReplayScheduler::schedule(const ReplayEvent &event) {
         return schedule_impl(event, std::nullopt);
     }

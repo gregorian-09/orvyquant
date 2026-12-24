@@ -8,7 +8,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace orvyquant {
@@ -66,6 +70,38 @@ namespace orvyquant {
                 std::size_t additional);
 
         /**
+         * @brief Removes pending events selected by a nonthrowing predicate.
+         * @param predicate Predicate called with each pending event.
+         * @return Number removed, or `MutationInProgress` if the queue is active.
+         *
+         * The remaining events preserve their enqueue sequence for equal times.
+         * This is intended for rolling back a transaction that already queued
+         * events but has not returned control to the replay loop.
+         */
+        template <typename Predicate>
+            requires std::is_nothrow_invocable_r_v<bool, const Predicate &, const ReplayEvent &>
+        [[nodiscard]] Result<std::size_t, ReplayScheduleError>
+        remove_pending_if(Predicate &&predicate) {
+            using PredicateType = std::remove_reference_t<Predicate>;
+            if constexpr (std::is_function_v<PredicateType>) {
+                using StoredPredicate = std::add_pointer_t<PredicateType>;
+                const StoredPredicate stored_predicate = std::addressof(predicate);
+                const auto invoke_predicate = [](const void *state,
+                                                 const ReplayEvent &event) noexcept {
+                    return std::invoke(*static_cast<const StoredPredicate *>(state), event);
+                };
+                return remove_pending_if_impl(std::addressof(stored_predicate), invoke_predicate);
+            } else {
+                using StoredPredicate = PredicateType;
+                const auto invoke_predicate = [](const void *state,
+                                                 const ReplayEvent &event) noexcept {
+                    return std::invoke(*static_cast<const StoredPredicate *>(state), event);
+                };
+                return remove_pending_if_impl(std::addressof(predicate), invoke_predicate);
+            }
+        }
+
+        /**
          * @brief Copies an event into the pending sequence.
          * @param event Validated event to enqueue. Keep it alive and unchanged
          *              until this call returns, including during allocation callbacks.
@@ -118,6 +154,9 @@ namespace orvyquant {
     private:
         [[nodiscard]] Result<void, ReplayScheduleError> schedule_impl(
                 const ReplayEvent &event, std::optional<ReplayFeedPosition> source);
+        [[nodiscard]] Result<std::size_t, ReplayScheduleError> remove_pending_if_impl(
+                const void *predicate,
+                bool (*matches)(const void *, const ReplayEvent &) noexcept);
 
         struct PendingEvent {
             ReplayEvent event;

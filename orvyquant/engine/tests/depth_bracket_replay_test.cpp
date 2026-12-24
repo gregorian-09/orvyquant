@@ -123,23 +123,39 @@ namespace {
         };
         std::array<std::uint64_t, 3> filled{};
         bool linked = false;
-        bool exits_initially_contingent = false;
+        bool exits_hidden_until_acknowledgement = false;
+        bool first_exit_acknowledged = false;
+        bool second_exit_acknowledged = false;
         bool activated_capacity_visible = false;
         std::size_t closures = 0;
         const auto result = replay_with_depth_accounting(
                 feed, route, replenishment, cash_model, fees, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto *update = std::get_if<OrderUpdate>(&event.payload())) {
+                        const auto timing = context.report_delivery_timing();
+                        if (timing && timing->kind == OrderReportKind::Acknowledgement &&
+                            update->status() == OrderStatus::Contingent &&
+                            update->order_id()) {
+                            const auto visible = context.order(*update->order_id());
+                            if (update->order_id() == OrderId{2}) {
+                                first_exit_acknowledged =
+                                        visible && visible->status() == OrderStatus::Contingent;
+                            } else if (update->order_id() == OrderId{3}) {
+                                second_exit_acknowledged =
+                                        visible && visible->status() == OrderStatus::Contingent;
+                            }
+                        }
+                        if (update->closure_reason() == OrderClosureReason::OcoGroup) {
+                            ++closures;
+                        }
+                        return;
+                    }
                     if (const auto *fill = std::get_if<Fill>(&event.payload())) {
                         const auto index = static_cast<std::size_t>(
                                 static_cast<std::uint64_t>(fill->order_id()) - 1);
                         if (index < filled.size()) {
                             filled.at(index) += fill->quantity().scaled_units();
                         }
-                    }
-                    if (const auto *update = std::get_if<OrderUpdate>(&event.payload());
-                        update &&
-                        update->closure_reason() == OrderClosureReason::OcoGroup) {
-                        ++closures;
                     }
                     if (event.available_at() == setup_time &&
                         std::holds_alternative<MarketEvent>(event.payload())) {
@@ -152,9 +168,7 @@ namespace {
                         const auto first = context.order(OrderId{2});
                         const auto second = context.order(OrderId{3});
                         linked = accepted && created;
-                        exits_initially_contingent =
-                                first && second && first->status() == OrderStatus::Contingent &&
-                                second->status() == OrderStatus::Contingent;
+                        exits_hidden_until_acknowledgement = !first && !second;
                     }
                     if (event.available_at() == entry_time &&
                         std::holds_alternative<DepthFrame>(event.payload())) {
@@ -169,7 +183,8 @@ namespace {
                     }
                 });
         const auto position = ledger.position(book.instrument_id);
-        const bool success = result && linked && exits_initially_contingent &&
+        const bool success = result && linked && exits_hidden_until_acknowledgement &&
+                             first_exit_acknowledged && second_exit_acknowledged &&
                              activated_capacity_visible && filled[0] == 40 &&
                              filled[1] == 20 && filled[2] == 20 && closures == 3 &&
                              position && position->side() == PositionSide::Flat &&
@@ -178,7 +193,7 @@ namespace {
             std::println(stderr,
                          "state result={} link={} contingent={} active={} "
                          "fills={},{},{} closures={} pos={} side={} qty={}",
-                         result.has_value(), linked, exits_initially_contingent,
+                         result.has_value(), linked, exits_hidden_until_acknowledgement,
                          activated_capacity_visible, filled[0], filled[1], filled[2],
                          closures, position.has_value(),
                          position ? static_cast<unsigned>(position->side()) : 0U,
@@ -252,7 +267,7 @@ namespace {
                                                    ? context.order(*receipt.value().order_id)
                                                    : std::nullopt;
                         submitted = receipt && receipt.value().order_id == OrderId{1} &&
-                                    order && order->open_quantity() == quantity(3);
+                                    !order;
                     }
                 });
         const auto position = ledger.position(book.instrument_id);

@@ -113,6 +113,18 @@ namespace orvyquant {
             return scheduler_.reserve_pending_additional(additional);
         }
 
+        /**
+         * @brief Removes events queued by a transaction that later rolled back.
+         * @param predicate Nonthrowing event selector.
+         * @return Number removed, or a scheduler mutation error.
+         */
+        template <typename Predicate>
+            requires std::is_nothrow_invocable_r_v<bool, const Predicate &, const ReplayEvent &>
+        [[nodiscard]] Result<std::size_t, ReplayScheduleError>
+        remove_pending_if(Predicate &&predicate) const {
+            return scheduler_.remove_pending_if(std::forward<Predicate>(predicate));
+        }
+
     private:
         ReplayDispatchMetadata metadata_;
         ReplayScheduler &scheduler_;
@@ -1893,6 +1905,9 @@ namespace orvyquant {
             order(const OrderId id) const noexcept {
                 if (const auto visible = visible_orders_.find(id);
                     visible != visible_orders_.end()) {
+                    if (visible->second.hidden_until_report) {
+                        return std::nullopt;
+                    }
                     return visible->second.state;
                 }
                 return orders_.find(id);
@@ -2251,6 +2266,7 @@ namespace orvyquant {
                 State state;
                 std::size_t pending_reports{};
                 std::uint64_t revision{};
+                bool hidden_until_report{};
             };
 
             struct PendingVisibility {
@@ -2303,6 +2319,10 @@ namespace orvyquant {
                                     owner.visible_orders_.try_emplace(
                                             id, VisibleSnapshot<WorkingOrder>{.state = *before,
                                                                               .pending_reports = 0});
+                            if (inserted_visible) {
+                                visible->second.hidden_until_report =
+                                        report_timing.kind == OrderReportKind::Acknowledgement;
+                            }
                             static_cast<void>(visible);
                             try {
                                 const auto [pending, inserted_pending] =
@@ -2564,6 +2584,7 @@ namespace orvyquant {
                 const auto timing = staged->timing;
                 const auto id = *reported_id;
                 if (auto visible = visible_orders_.find(id); visible != visible_orders_.end()) {
+                    visible->second.hidden_until_report = false;
                     if (timing.order_state_revision >= visible->second.revision) {
                         visible->second.state = staged->state;
                         visible->second.revision = timing.order_state_revision;
@@ -2591,6 +2612,7 @@ namespace orvyquant {
                 const auto timing = pending->second.timing;
                 if (auto visible = visible_orders_.find(fill.order_id());
                     visible != visible_orders_.end()) {
+                    visible->second.hidden_until_report = false;
                     if (timing.order_state_revision >= visible->second.revision) {
                         visible->second.state = pending->second.order_after;
                         visible->second.revision = timing.order_state_revision;
@@ -2645,6 +2667,7 @@ namespace orvyquant {
                 if (decision->second.report_pending_state) {
                     if (auto visible = visible_orders_.find(report.order_id());
                         visible != visible_orders_.end()) {
+                        visible->second.hidden_until_report = false;
                         if (decision->second.reported_order_state &&
                             timing.order_state_revision >= visible->second.revision) {
                             visible->second.state =

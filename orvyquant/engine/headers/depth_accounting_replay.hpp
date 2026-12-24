@@ -416,7 +416,7 @@ namespace orvyquant {
                             }
                         }
                         std::erase_if(active->second, [this](const OrderId id) {
-                            const auto order = execution_.order(id);
+                            const auto order = execution_.registered_order(id);
                             return !order || is_terminal(order->status());
                         });
                         if (active->second.empty()) {
@@ -471,7 +471,7 @@ namespace orvyquant {
                 for (auto ordinal = static_cast<std::uint64_t>(previously_accepted);
                      ordinal < last;) {
                     const auto id = OrderId{++ordinal};
-                    const auto order = execution_.order(id);
+                    const auto order = execution_.registered_order(id);
                     if (order && !is_terminal(order->status())) {
                         active_orders_by_instrument_[order->request().instrument_id()].push_back(id);
                     }
@@ -511,7 +511,7 @@ namespace orvyquant {
                           CashModel &cash_model, Model &fees,
                           const QuoteQualityPolicy &quality,
                           const std::optional<DepthBookKey> required_book) {
-                const auto order = execution_.order(id);
+                const auto order = execution_.registered_order(id);
                 if (!order || is_terminal(order->status()) ||
                     order->status() == OrderStatus::Contingent ||
                     !execution_.execution_eligible_at(
@@ -601,7 +601,7 @@ namespace orvyquant {
                                 return DepthSweepCommitResult::failure(
                                         ExecutionReplayFailure::ExecutionIdsExhausted);
                             }
-                            const auto current = execution_.order(order->id());
+                            const auto current = execution_.registered_order(order->id());
                             if (!current) {
                                 return DepthSweepCommitResult::failure(
                                         ApplyFillError::UnknownOrder);
@@ -644,7 +644,7 @@ namespace orvyquant {
                     return DepthAccountingOutcome::success();
                 }
                 if (order->request().time_in_force() == TimeInForce::ImmediateOrCancel) {
-                    const auto after = execution_.order(id);
+                    const auto after = execution_.registered_order(id);
                     if (after && !is_terminal(after->status())) {
                         return execution_.template close_order<DepthAccountingReplayError>(
                                 id, false, OrderClosureReason::TimeInForce, now, now, replay);

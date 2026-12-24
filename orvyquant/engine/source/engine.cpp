@@ -1264,6 +1264,39 @@ namespace orvyquant {
                         ordinal != pending_arrival_active_.size()) {
                         return false;
                     }
+                    const auto pending_updates = pending_order_updates_.find(key);
+                    if (pending_updates == pending_order_updates_.end()) {
+                        return false;
+                    }
+                    const auto staged_updates = std::ranges::count_if(
+                            pending_updates->second,
+                            [id](const PendingOrderUpdate &update) noexcept {
+                                return update.report.order_id() == id;
+                            });
+                    const auto visible = visible_orders_.find(*id);
+                    if (staged_updates != 1 || visible == visible_orders_.end() ||
+                        visible->second.pending_reports == 0) {
+                        return false;
+                    }
+                    const auto withdrawn = replay.remove_pending_if(
+                            [key, id](const ReplayEvent &event) noexcept {
+                                const auto *update =
+                                        std::get_if<OrderUpdate>(&event.payload());
+                                return update != nullptr &&
+                                       update->submission_id() == key &&
+                                       update->order_id() == id;
+                            });
+                    if (!withdrawn || withdrawn.value() != 1U) {
+                        return false;
+                    }
+                    std::erase_if(pending_updates->second,
+                                  [id](const PendingOrderUpdate &update) noexcept {
+                                      return update.report.order_id() == id;
+                                  });
+                    if (pending_updates->second.empty()) {
+                        pending_order_updates_.erase(pending_updates);
+                    }
+                    visible_orders_.erase(visible);
                     retire_pending_arrival(*id);
                     pending_arrival_active_.pop_back();
                     eligibility_barriers_.pop_back();

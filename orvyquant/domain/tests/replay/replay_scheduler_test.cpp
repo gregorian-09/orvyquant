@@ -52,6 +52,11 @@ namespace {
                event->available_at() == expected && scheduler.now() == expected;
     }
 
+    bool is_rollback_event(const ReplayEvent &event) noexcept {
+        const auto *market = std::get_if<MarketEvent>(&event.payload());
+        return market != nullptr && market->price.scaled_units() == 102;
+    }
+
     bool delivers_by_availability_across_payload_types() {
         ReplayScheduler scheduler;
         constexpr OrderId order_id{1};
@@ -102,6 +107,44 @@ namespace {
                pops_observation(scheduler, opened, 103) &&
                pops_observation(scheduler, opened + 1ms, 105) &&
                !scheduler.pop_next() && scheduler.now() == opened + 1ms;
+    }
+
+    /**
+     * @brief Removes a transaction's queued event and retains equal-time FIFO.
+     * @return True when the selected event is absent and the others stay ordered.
+     */
+    bool removes_rolled_back_events_without_reordering_ties() {
+        ReplayScheduler scheduler;
+        if (!scheduler.schedule(observation(opened, opened, 101)) ||
+            !scheduler.schedule(observation(opened, opened, 102)) ||
+            !scheduler.schedule(observation(opened, opened, 103))) {
+            return false;
+        }
+        const auto removed = scheduler.remove_pending_if(
+                [](const ReplayEvent &event) noexcept {
+                    const auto *market = std::get_if<MarketEvent>(&event.payload());
+                    return market != nullptr && market->price.scaled_units() == 102;
+                });
+        return removed && removed.value() == 1U &&
+               pops_observation(scheduler, opened, 101) &&
+               pops_observation(scheduler, opened, 103) && !scheduler.pop_next();
+    }
+
+    /**
+     * @brief Accepts a nonthrowing free function as the pending-event predicate.
+     * @return True when the named function removes its matching event.
+     */
+    bool removes_pending_events_with_function_predicate() {
+        ReplayScheduler scheduler;
+        if (!scheduler.schedule(observation(opened, opened, 101)) ||
+            !scheduler.schedule(observation(opened, opened, 102)) ||
+            !scheduler.schedule(observation(opened, opened, 103))) {
+            return false;
+        }
+        const auto removed = scheduler.remove_pending_if(is_rollback_event);
+        return removed && removed.value() == 1U &&
+               pops_observation(scheduler, opened, 101) &&
+               pops_observation(scheduler, opened, 103) && !scheduler.pop_next();
     }
 
     bool compares_clock_limits_without_arithmetic() {
@@ -271,6 +314,8 @@ namespace {
 int main() {
     if (!delivers_by_availability_across_payload_types() ||
         !retains_fifo_for_ties_and_rejects_past_events() ||
+        !removes_rolled_back_events_without_reordering_ties() ||
+        !removes_pending_events_with_function_predicate() ||
         !compares_clock_limits_without_arithmetic() ||
         !preserves_historical_source_when_popping()) {
         std::fputs("Replay scheduling broke delivery order or clock semantics\n", stderr);

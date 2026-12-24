@@ -545,10 +545,22 @@ namespace {
         bool reduced_with_first_id = false;
         bool retry_retains_reduction = false;
         bool retry_shares_diagnostics = false;
+        bool reduced_order_visible_on_ack = false;
         const RiskDiagnostic *first_diagnostic = nullptr;
         const auto replayed = replay_with_execution(
                 input, next_bar_open_fill,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto *update = std::get_if<OrderUpdate>(&event.payload())) {
+                        const auto timing = context.report_delivery_timing();
+                        if (timing && timing->kind == OrderReportKind::Acknowledgement &&
+                            update->order_id() == OrderId{1}) {
+                            const auto visible = context.order(OrderId{1});
+                            reduced_order_visible_on_ack =
+                                    visible &&
+                                    visible->request().quantity().scaled_units() == 4;
+                        }
+                        return;
+                    }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
                         return;
                     }
@@ -565,8 +577,7 @@ namespace {
                                                ? context.order(*accepted.value().order_id)
                                                : std::nullopt;
                     reduced_with_first_id = !absent && accepted && accepted.value().is_new &&
-                                            accepted.value().order_id == OrderId{1} && order &&
-                                            order->request().quantity().scaled_units() == 4 &&
+                                            accepted.value().order_id == OrderId{1} && !order &&
                                             accepted.value().decision.disposition ==
                                                     RiskGateDisposition::Reduced;
                     if (accepted) {
@@ -585,7 +596,7 @@ namespace {
                 0, {}, {}, {}, nullptr, DefaultOrderValidationPolicy{}, gate);
         return replayed && rejected_with_diagnostic && reduced_with_first_id &&
                retry_retains_reduction && retry_shares_diagnostics &&
-               evaluations == 2 && snapshot_is_valid;
+               reduced_order_visible_on_ack && evaluations == 2 && snapshot_is_valid;
     }
 
     /** @brief Target children use normal admission, stable retries, and target-scoped risk provenance. */
@@ -952,8 +963,7 @@ namespace {
                                                         : std::get_if<CapitalReservationError>(&failed.error());
                     replacement_rolled_back = reserve_error != nullptr &&
                                               *reserve_error == CapitalReservationError::NegativeAmount &&
-                                              old_after_failure &&
-                                              old_after_failure->status() == OrderStatus::Working;
+                                              !old_after_failure;
                     const auto cancel_retry = context.cancel(
                             cancel_request_id(OrderSubmitterId{1}), *old_id);
                     replacement_rolled_back = replacement_rolled_back && cancel_retry &&

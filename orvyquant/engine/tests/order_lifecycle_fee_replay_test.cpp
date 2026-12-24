@@ -235,12 +235,19 @@ namespace {
         LifecycleFeeModel fee_model;
         bool valid = true;
         bool cancellation_visible = false;
+        bool acceptance_ack_visible = false;
         constexpr std::array events{bar(start)};
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                     if (const auto timing = context.report_delivery_timing();
                         timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        const auto *update = std::get_if<OrderUpdate>(&event.payload());
+                        if (update != nullptr && update->order_id() == OrderId{1}) {
+                            const auto state = context.order(OrderId{1});
+                            acceptance_ack_visible =
+                                    state && state->status() == OrderStatus::Working;
+                        }
                         return;
                     }
                     if (const auto *report = std::get_if<OrderCancelReport>(&event.payload())) {
@@ -269,11 +276,11 @@ namespace {
                     valid = valid && canceled &&
                             test_support::must_have_value(canceled).result ==
                                     OrderCancelResult::Canceled &&
-                            retry && !test_support::must_have_value(retry).is_new &&
-                            state && state->status() == OrderStatus::Working &&
+                            retry && !test_support::must_have_value(retry).is_new && !state &&
                             cash_is(ledger, 9'670);
                 });
-        return replayed && valid && cancellation_visible && fee_model.committed == 3 &&
+        return replayed && valid && acceptance_ack_visible && cancellation_visible &&
+               fee_model.committed == 3 &&
                cash_is(ledger, 9'670);
     }
 
@@ -389,12 +396,32 @@ namespace {
         auto policy = execution_policy();
         LifecycleFeeModel fee_model;
         bool valid = true;
+        std::optional<OrderId> original_id;
+        std::optional<OrderId> replacement_id;
+        bool cancellation_visible = false;
+        bool replacement_ack_visible = false;
         constexpr std::array events{bar(start)};
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                     if (const auto timing = context.report_delivery_timing();
                         timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        const auto *update = std::get_if<OrderUpdate>(&event.payload());
+                        if (update != nullptr && replacement_id &&
+                            update->order_id() == replacement_id) {
+                            const auto visible = context.order(*replacement_id);
+                            replacement_ack_visible =
+                                    visible && visible->status() == OrderStatus::Working;
+                        }
+                        return;
+                    }
+                    if (const auto *report = std::get_if<OrderCancelReport>(&event.payload())) {
+                        if (original_id && report->order_id() == original_id) {
+                            const auto visible = context.order(*original_id);
+                            cancellation_visible =
+                                    visible && visible->status() == OrderStatus::Canceled &&
+                                    visible->closure_reason() == OrderClosureReason::Replacement;
+                        }
                         return;
                     }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
@@ -411,32 +438,32 @@ namespace {
                         valid = false;
                         return;
                     }
+                    original_id = id;
                     const auto replaced =
                             context.replace(cancel_key(1), key(2), *id,
                                             test_support::must_have_value(OrderRequest::limit(
                                                     stock, OrderSide::Buy, quantity(3),
                                                     test_support::must_have_value(
                                                             Price::from_scaled_units(9'800)))));
+                    if (replaced && test_support::must_have_value(replaced).replacement) {
+                        replacement_id =
+                                test_support::must_have_value(replaced).replacement->order_id;
+                    }
                     const auto old_state = context.order(*id);
-                    const auto new_state =
-                            replaced && test_support::must_have_value(replaced).replacement &&
-                                            test_support::must_have_value(replaced)
-                                                    .replacement->order_id
-                                    ? context.order(*test_support::must_have_value(replaced)
-                                                             .replacement->order_id)
-                                    : std::nullopt;
+                    const auto new_state = replacement_id ? context.order(*replacement_id)
+                                                          : std::nullopt;
                     valid =
                             valid && replaced &&
                             test_support::must_have_value(replaced).replacement &&
                             test_support::must_have_value(replaced).replacement->order_id ==
                                     OrderId{2} &&
-                            old_state &&
-                            old_state->closure_reason() == OrderClosureReason::Replacement &&
-                            new_state && new_state->status() == OrderStatus::Working &&
+                            !old_state && !new_state &&
                             cash_is(ledger, 9'220);
                 });
-        return replayed && valid && fee_model.committed == 5 &&
-               fee_model.run_end_events == 1 && cash_is(ledger, 9'220);
+        const bool success = replayed && valid && fee_model.committed == 5 &&
+                             fee_model.run_end_events == 1 && cash_is(ledger, 9'220) &&
+                             cancellation_visible && replacement_ack_visible;
+        return success;
     }
 
     /**
@@ -454,6 +481,8 @@ namespace {
         auto policy = execution_policy();
         LifecycleFeeModel fee_model;
         bool valid = true;
+        bool first_ack_visible = false;
+        bool second_ack_visible = false;
         constexpr auto parent_request =
                 test_support::must_have_value(OrderRequest::limit(
                         stock, OrderSide::Buy, quantity(2),
@@ -478,6 +507,16 @@ namespace {
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                     if (const auto timing = context.report_delivery_timing();
                         timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        const auto *update = std::get_if<OrderUpdate>(&event.payload());
+                        if (update != nullptr && update->order_id() == OrderId{2}) {
+                            const auto visible = context.order(OrderId{2});
+                            first_ack_visible =
+                                    visible && visible->status() == OrderStatus::Contingent;
+                        } else if (update != nullptr && update->order_id() == OrderId{3}) {
+                            const auto visible = context.order(OrderId{3});
+                            second_ack_visible =
+                                    visible && visible->status() == OrderStatus::Contingent;
+                        }
                         return;
                     }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
@@ -500,13 +539,12 @@ namespace {
                     const auto retried = context.create_bracket(bracket);
                     const auto first = context.order(OrderId{2});
                     const auto second = context.order(OrderId{3});
-                    valid = valid && retried && first && second &&
-                            first->status() == OrderStatus::Contingent &&
-                            second->status() == OrderStatus::Contingent &&
+                    valid = valid && retried && !first && !second &&
                             cash_is(ledger, minimum) && fee_model.committed == 3;
                 });
         return replayed && valid && fee_model.committed == 6 &&
-               fee_model.run_end_events == 3 && cash_is(ledger, minimum);
+               fee_model.run_end_events == 3 && cash_is(ledger, minimum) &&
+               first_ack_visible && second_ack_visible;
     }
 
     /**
@@ -789,12 +827,19 @@ namespace {
         LifecycleFeeModel fee_model;
         fee_model.accepted_units = -1;
         bool valid = true;
+        bool retried_ack_visible = false;
         constexpr std::array events{bar(start)};
         const auto replayed = replay_with_accounting(
                 events, policy, ZeroCashModel{}, fee_model, ledger,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
                     if (const auto timing = context.report_delivery_timing();
                         timing && timing->kind == OrderReportKind::Acknowledgement) {
+                        const auto *update = std::get_if<OrderUpdate>(&event.payload());
+                        if (update != nullptr && update->order_id() == OrderId{1}) {
+                            const auto visible = context.order(OrderId{1});
+                            retried_ack_visible =
+                                    visible && visible->status() == OrderStatus::Working;
+                        }
                         return;
                     }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
@@ -816,12 +861,11 @@ namespace {
                             test_support::must_have_value(retried).is_new &&
                             test_support::must_have_value(retried).order_id == OrderId{1} &&
                             exact_retry &&
-                            !test_support::must_have_value(exact_retry).is_new && state &&
-                            state->status() == OrderStatus::Working &&
+                            !test_support::must_have_value(exact_retry).is_new && !state &&
                             fee_model.committed == 1 &&
                             cash_is(ledger, std::numeric_limits<std::int64_t>::max() - 1);
                 });
-        return replayed && valid &&
+        return replayed && valid && retried_ack_visible &&
                cash_is(ledger, std::numeric_limits<std::int64_t>::max() - 1);
     }
 

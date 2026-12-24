@@ -167,7 +167,8 @@ namespace {
                     }
                 });
         return replayed && valid && old_id && new_id && fills == 2 &&
-               cancel_reports == 1 && cancel_snapshot_visible && replacement_ack_visible;
+               cancel_reports == 1 && cancel_snapshot_visible &&
+               replacement_ack_visible;
     }
 
     /**
@@ -229,9 +230,18 @@ namespace {
         auto execution = policy();
         std::optional<OrderId> old_id;
         bool valid = true;
+        bool cancellation_visible = false;
         const auto replayed = replay_with_execution(
                 feed, execution,
                 [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (const auto *report = std::get_if<OrderCancelReport>(&event.payload())) {
+                        if (old_id && report->order_id() == old_id) {
+                            const auto visible = context.order(*old_id);
+                            cancellation_visible =
+                                    visible && visible->status() == OrderStatus::Canceled;
+                        }
+                        return;
+                    }
                     if (!std::holds_alternative<BarEvent>(event.payload())) {
                         return;
                     }
@@ -250,9 +260,9 @@ namespace {
                             std::get_if<OrderSubmissionError>(&replaced.error()) != nullptr &&
                             std::get<OrderSubmissionError>(replaced.error()) ==
                                     OrderSubmissionError::UnresolvedTimeInForce &&
-                            old_order && old_order->status() == OrderStatus::Canceled;
+                            old_order && old_order->status() == OrderStatus::Working;
                 });
-        return replayed && valid && old_id == OrderId{1};
+        return replayed && valid && old_id == OrderId{1} && cancellation_visible;
     }
 
 } // namespace
