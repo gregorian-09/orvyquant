@@ -32,6 +32,8 @@ namespace {
             test_support::must_have_value(Money::from_scaled_units(usd, 1'000'000, 2));
     constexpr auto expected_cash =
             test_support::must_have_value(Money::from_scaled_units(usd, 898'900, 2));
+    constexpr auto zero_cash =
+            test_support::must_have_value(Money::from_scaled_units(usd, 0, 2));
     constexpr auto request = test_support::must_have_value(
             OrderRequest::market(stock, OrderSide::Buy, ten_shares));
     constexpr OrderSubmissionId close_signal{.sequence = 1,
@@ -65,6 +67,120 @@ namespace {
     constexpr auto following_close =
             completed_bar(open_at, close_at, opening_price);
     constexpr std::array feed{prior_close, bar_open, following_close};
+
+    struct LifecycleProbeStrategy {
+        std::optional<OrderId> submitted_order;
+        std::size_t start_calls{};
+        std::size_t event_calls{};
+        std::size_t finish_calls{};
+        bool initial_state_valid{};
+        bool final_state_valid{};
+
+        void on_start(const StrategyLifecycleContext &context) {
+            ++start_calls;
+            const auto cash = context.cash(usd);
+            initial_state_valid =
+                    context.phase() == StrategyLifecyclePhase::Starting &&
+                    !context.order(OrderId{1}) && !context.position(stock) &&
+                    (!cash || (cash->scaled_units() == initial_cash.scaled_units() &&
+                               cash->currency_id() == initial_cash.currency_id() &&
+                               cash->decimal_places() == initial_cash.decimal_places()));
+        }
+
+        void operator()([[maybe_unused]] const ReplayEvent &event,
+                        const ExecutionReplayContext &context) {
+            ++event_calls;
+            if (submitted_order) {
+                return;
+            }
+            const auto receipt = context.submit(close_signal, request);
+            if (receipt) {
+                submitted_order = test_support::must_have_value(receipt).order_id;
+            }
+        }
+
+        void on_finish(const StrategyLifecycleContext &context) {
+            ++finish_calls;
+            const auto order = submitted_order ? context.order(*submitted_order) : std::nullopt;
+            final_state_valid = context.phase() == StrategyLifecyclePhase::Finishing &&
+                                order && order->status() == OrderStatus::Expired &&
+                                order->open_quantity().scaled_units() == 0;
+        }
+    };
+
+    struct FailingLifecycleStrategy {
+        std::size_t start_calls{};
+        std::size_t finish_calls{};
+
+        void on_start([[maybe_unused]] const StrategyLifecycleContext &context) {
+            ++start_calls;
+        }
+
+        void operator()([[maybe_unused]] const ReplayEvent &event,
+                        [[maybe_unused]] const ExecutionReplayContext &context) {
+            throw std::runtime_error{"strategy callback failed"};
+        }
+
+        void on_finish([[maybe_unused]] const StrategyLifecycleContext &context) {
+            ++finish_calls;
+        }
+    };
+
+    /**
+     * @brief Runs start before strategy delivery and finish after run-end expiry.
+     * @return True when the hooks observe their expected phases and order states.
+     */
+    bool lifecycle_hooks_bracket_successful_replay() {
+        constexpr std::array one_event{prior_close};
+        LifecycleProbeStrategy strategy;
+        const auto result = replay_with_execution(one_event, next_bar_open_fill, strategy);
+        return result && strategy.start_calls == 1 && strategy.event_calls > 0 &&
+               strategy.finish_calls == 1 && strategy.initial_state_valid &&
+               strategy.final_state_valid;
+    }
+
+    /**
+     * @brief Exposes initial ledger cash to hooks on the accounting replay path.
+     * @return True when both hooks see valid state and no-fill cash is unchanged.
+     */
+    bool lifecycle_hooks_wrap_accounting_replay() {
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(initial_cash)) {
+            return false;
+        }
+        FlatPerOrderFeeModel fees{zero_cash, commission};
+        const auto cash_model = [](const Fill &fill,
+                                   [[maybe_unused]] const WorkingOrder &before, // NOLINT(bugprone-easily-swappable-parameters): before and after are ordered snapshots in the cash-model contract.
+                                   [[maybe_unused]] const WorkingOrder &after) {
+            return CashPosting{.amount = zero_cash,
+                               .source = fill.execution_id(),
+                               .posting_time = fill.executed_at()};
+        };
+        constexpr std::array one_event{prior_close};
+        LifecycleProbeStrategy strategy;
+        const auto result = replay_with_accounting(
+                one_event, next_bar_open_fill, cash_model, fees, ledger, strategy);
+        const auto cash = ledger.cash(usd);
+        return result && strategy.start_calls == 1 && strategy.finish_calls == 1 &&
+               strategy.initial_state_valid && strategy.final_state_valid && cash &&
+               cash->scaled_units() == initial_cash.scaled_units();
+    }
+
+    /**
+     * @brief Skips the finish hook after an event callback throws.
+     * @return True when the callback exception propagates and finish is absent.
+     */
+    bool failed_strategy_does_not_receive_finish_hook() {
+        FailingLifecycleStrategy strategy{};
+        bool caught_callback_failure = false;
+        try {
+            static_cast<void>(replay_with_execution(feed, next_bar_open_fill, strategy));
+        } catch (const std::runtime_error &) {
+            caught_callback_failure = true;
+        }
+        return caught_callback_failure && strategy.start_calls == 1 &&
+               strategy.finish_calls == 0;
+    }
 
     bool runs_stock_from_close_through_accounting() {
         PortfolioLedger ledger;
@@ -214,6 +330,18 @@ namespace {
 int main() try {
     if (!runs_stock_from_close_through_accounting()) {
         std::fputs("Stock next-bar-open accounting walkthrough failed\n", stderr);
+        return 1;
+    }
+    if (!lifecycle_hooks_bracket_successful_replay()) {
+        std::fputs("Strategy lifecycle hooks did not bracket a successful replay\n", stderr);
+        return 1;
+    }
+    if (!lifecycle_hooks_wrap_accounting_replay()) {
+        std::fputs("Strategy lifecycle hooks did not wrap accounting replay\n", stderr);
+        return 1;
+    }
+    if (!failed_strategy_does_not_receive_finish_hook()) {
+        std::fputs("Strategy finish hook ran after a callback failure\n", stderr);
         return 1;
     }
     return 0;

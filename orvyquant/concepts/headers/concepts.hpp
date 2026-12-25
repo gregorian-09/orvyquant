@@ -45,6 +45,28 @@
 
 namespace orvyquant {
 
+    class StrategyLifecycleContext;
+
+    /**
+     * @brief Accepts optional structural strategy start and finish hooks.
+     *
+     * A strategy may provide either hook or neither. A present hook accepts a
+     * borrowed `StrategyLifecycleContext` and returns `void`; exceptions follow
+     * the replay callback exception contract.
+     */
+    template <typename Strategy>
+    concept StrategyLifecycleHooks =
+            (!requires(Strategy &strategy, const StrategyLifecycleContext &context) {
+                 strategy.on_start(context);
+             } || requires(Strategy &strategy, const StrategyLifecycleContext &context) {
+                 { strategy.on_start(context) } -> std::same_as<void>;
+             }) &&
+            (!requires(Strategy &strategy, const StrategyLifecycleContext &context) {
+                 strategy.on_finish(context);
+             } || requires(Strategy &strategy, const StrategyLifecycleContext &context) {
+                 { strategy.on_finish(context) } -> std::same_as<void>;
+             });
+
     /// Exposes deterministic stage durations and immutable profile metadata.
     template <typename Profile>
     concept LatencyProfile = requires(const Profile &profile, const LatencyStage stage) {

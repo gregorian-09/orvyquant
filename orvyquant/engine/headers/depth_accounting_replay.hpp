@@ -503,6 +503,11 @@ namespace orvyquant {
                                 : depth_replay_failure(finished.error());
             }
 
+            [[nodiscard]] StrategyLifecycleContext lifecycle_context(
+                    const StrategyLifecyclePhase phase) const noexcept {
+                return execution_.lifecycle_context(phase);
+            }
+
         private:
             template <DepthOrderRouter Router, CashPostingModel CashModel, FeeModel Model>
             [[nodiscard]] DepthAccountingOutcome
@@ -700,6 +705,11 @@ namespace orvyquant {
      * fill reports precede the next historical event, and strategy snapshots
      * advance as each report is delivered. Errors stop replay before further
      * callbacks.
+     * A strategy may provide optional command-free `on_start` and `on_finish`
+     * hooks accepting a borrowed `StrategyLifecycleContext` and returning
+     * `void`. Start runs after scheduler setup and before the first event;
+     * finish runs after successful run-end processing and delivery of its
+     * reports. Hook exceptions propagate, and finish is skipped on failure.
      */
     template <ReplayEventRange Events, DepthOrderRouter Router,
               DepthReplenishmentPolicy Replenishment, typename CashModel,
@@ -714,6 +724,7 @@ namespace orvyquant {
                  OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
                  ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
                  FeeModel<std::remove_reference_t<Model>> &&
+                 StrategyLifecycleHooks<Handler> &&
                  std::invocable<Handler &, const ReplayEvent &,
                                 const ExecutionReplayContext &>
     [[nodiscard]] Result<void, DepthAccountingReplayError>
@@ -738,7 +749,7 @@ namespace orvyquant {
             const CapitalPolicyType &capital_policy = {},
             const OrderEligibilityPolicyType &order_eligibility = {},
             const ReportDeliveryPolicyType &report_delivery = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
-                                                                        // policy is borrowed by the replay state.
+                                                                    // policy is borrowed by the replay state.
         using Outcome = detail::DepthAccountingOutcome;
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
@@ -760,26 +771,32 @@ namespace orvyquant {
                                     UnrestrictedExecutionCapitalPolicy>) {
             state.set_execution_capital_policy(capital_policy);
         }
-        return detail::run_scheduled_replay<DepthAccountingReplayError>(
-                std::forward<Events>(events),
-                [&](const ReplayEvent &event, const ReplayContext &replay) {
-                    return state.prepare(event, replay, route, replenish, cash_model,
-                                         fee_model, quote_quality);
-                },
-                [&](const ReplayEvent &event, const ReplayContext &replay) {
-                    return state.notify(event, replay, route, cash_model, fee_model,
-                                        strategy, quote_quality);
-                },
-                [](const ReplayEvent &historical) -> Outcome {
-                    if (std::holds_alternative<Fill>(historical.payload())) {
-                        return Outcome::failure(ExecutionReplayFailure::HistoricalFill);
-                    }
-                    return Outcome::success();
-                },
-                pending_capacity, true,
-                [&](const std::optional<MarketTimestamp> run_ended_at,
-                    const ReplayContext &replay) {
-                    return state.finish_at_run_end(run_ended_at, replay);
+        return detail::run_strategy_with_lifecycle<DepthAccountingReplayError>(
+                strategy, state, [&](auto &&start) {
+                    return detail::run_scheduled_replay<DepthAccountingReplayError>(
+                            std::forward<Events>(events),
+                            [&](const ReplayEvent &event, const ReplayContext &replay) {
+                                return state.prepare(event, replay, route, replenish,
+                                                     cash_model, fee_model,
+                                                     quote_quality);
+                            },
+                            [&](const ReplayEvent &event, const ReplayContext &replay) {
+                                return state.notify(event, replay, route, cash_model,
+                                                    fee_model, strategy, quote_quality);
+                            },
+                            [](const ReplayEvent &historical) -> Outcome {
+                                if (std::holds_alternative<Fill>(historical.payload())) {
+                                    return Outcome::failure(
+                                            ExecutionReplayFailure::HistoricalFill);
+                                }
+                                return Outcome::success();
+                            },
+                            pending_capacity, true,
+                            [&](const std::optional<MarketTimestamp> run_ended_at,
+                                const ReplayContext &replay) {
+                                return state.finish_at_run_end(run_ended_at, replay);
+                            },
+                            std::forward<decltype(start)>(start));
                 });
     }
 
