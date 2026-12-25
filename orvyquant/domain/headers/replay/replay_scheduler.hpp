@@ -81,7 +81,7 @@ namespace orvyquant {
         template <typename Predicate>
             requires std::is_nothrow_invocable_r_v<bool, const Predicate &, const ReplayEvent &>
         [[nodiscard]] Result<std::size_t, ReplayScheduleError>
-        remove_pending_if(Predicate &&predicate) {
+        remove_pending_if(const Predicate &predicate) {
             using PredicateType = std::remove_reference_t<Predicate>;
             if constexpr (std::is_function_v<PredicateType>) {
                 using StoredPredicate = std::add_pointer_t<PredicateType>;
