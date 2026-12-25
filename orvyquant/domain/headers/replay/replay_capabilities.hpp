@@ -10,13 +10,16 @@
 
 namespace orvyquant {
 
-    /// Historical observation types a selected input source guarantees for an instrument.
+    /// Historical input types a selected source declares for one instrument.
     enum class ReplayDataCapability : std::uint8_t {
         None = 0,
-        CompletedBars = 1U << 0U,
-        TopOfBookQuotes = 1U << 1U,
-        TradePrints = 1U << 2U,
-        DepthBooks = 1U << 3U,
+        CompletedBars = 1U << 0U,             ///< Completed OHLC observations.
+        TopOfBookQuotes = 1U << 1U,           ///< L1 bid and ask observations.
+        TradePrints = 1U << 2U,               ///< Reported trades and optional sizes.
+        DepthBooks = 1U << 3U,                ///< L2 snapshots and updates.
+        MarketObservations = 1U << 4U,        ///< Generic normalized price observations.
+        BarOpenEvents = 1U << 5U,             ///< Opening prices exposed at bar starts.
+        InstrumentLifecycleEvents = 1U << 6U, ///< Source-supplied lifecycle records.
     };
 
     /**
@@ -40,6 +43,9 @@ namespace orvyquant {
         [[nodiscard]] constexpr bool includes_all(const ReplayDataCapabilitySet required) const noexcept {
             return (bits_ & required.bits_) == required.bits_;
         }
+
+        /// Returns whether this set contains no declared capability bits.
+        [[nodiscard]] constexpr bool is_empty() const noexcept { return bits_ == 0U; }
 
     private:
         constexpr ReplayDataCapabilitySet(const std::uint8_t bits) noexcept : bits_{bits} {}
@@ -93,7 +99,9 @@ namespace orvyquant {
      * The engine uses these declarations to reject orders whose selected
      * trigger input is unavailable before assigning an order ID. Capabilities
      * describe the configured feed contract; they are not inferred by scanning
-     * future events. Keep the declaration storage alive through replay.
+     * future events. Strategies may check their input requirements against the
+     * same declarations before lifecycle hooks or event delivery. Keep the
+     * declaration storage alive through replay.
      */
     class ReplayInputCapabilities {
     public:

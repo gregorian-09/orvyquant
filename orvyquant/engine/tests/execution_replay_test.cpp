@@ -29,6 +29,7 @@ static_assert(!orvyquant::MidpointSizeModel<decltype([](const auto &, const auto
 #include <optional>
 #include <print>
 #include <ranges>
+#include <span>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -43,11 +44,16 @@ namespace {
         StrategySubscriptions subscriptions();
     };
 
+    struct InvalidInputRequirementDeclaration {
+        int required_input_capabilities() const;
+    };
+
     struct NonVoidStrategyHandler {
         int operator()(const ReplayEvent &, const ExecutionReplayContext &) const;
     };
 
     static_assert(!StrategySubscriptionDeclaration<NonConstSubscriptionDeclaration>);
+    static_assert(!StrategyInputRequirementDeclaration<InvalidInputRequirementDeclaration>);
     static_assert(!StrategyEventHandler<NonVoidStrategyHandler>);
 
     constexpr OrderCancelRequestId cancel_request_id(
@@ -2573,6 +2579,118 @@ namespace {
         bool valid{true};
     };
 
+    struct ObservedReplayEvents {
+        std::span<const ReplayEvent> events;
+        std::size_t *begin_calls{};
+
+        [[nodiscard]] auto begin() const noexcept {
+            ++*begin_calls;
+            return events.begin();
+        }
+
+        [[nodiscard]] auto end() const noexcept { return events.end(); }
+    };
+
+    struct RequiredInputStrategy {
+        [[nodiscard]] int required_input_capabilities() {
+            ++nonconst_requirement_queries;
+            return 0;
+        }
+
+        [[nodiscard]] StrategyInputRequirements required_input_capabilities() const {
+            ++requirement_queries;
+            return StrategyInputRequirements::for_instruments({
+                    InstrumentReplayCapabilities{
+                            .instrument_id = stock,
+                            .mask = ReplayDataCapability::CompletedBars |
+                                    ReplayDataCapability::TradePrints,
+                    },
+                    InstrumentReplayCapabilities{
+                            .instrument_id = other_stock,
+                            .mask = ReplayDataCapability::DepthBooks,
+                    },
+            });
+        }
+
+        void on_start(const StrategyLifecycleContext &) noexcept { started = true; }
+        void on_finish(const StrategyLifecycleContext &) noexcept { finished = true; }
+
+        void operator()(const ReplayEvent &, const ExecutionReplayContext &) noexcept {
+            ++callbacks;
+        }
+
+        mutable std::size_t requirement_queries{};
+        std::size_t nonconst_requirement_queries{};
+        std::size_t callbacks{};
+        bool started{};
+        bool finished{};
+    };
+
+    static_assert(StrategyInputRequirementDeclaration<RequiredInputStrategy>);
+
+    /** @brief Checks input capabilities before feed traversal and lifecycle hooks. */
+    bool strategy_input_requirements_are_preflighted() {
+        const std::array available_inputs{
+                InstrumentReplayCapabilities{
+                        .instrument_id = stock,
+                        .mask = ReplayDataCapability::CompletedBars |
+                                ReplayDataCapability::TradePrints,
+                },
+                InstrumentReplayCapabilities{
+                        .instrument_id = other_stock,
+                        .mask = ReplayDataCapability::CompletedBars,
+                },
+        };
+        const ReplayInputCapabilities available{std::span{available_inputs}};
+
+        std::size_t missing_feed_begin_calls{};
+        RequiredInputStrategy missing_strategy;
+        const ObservedReplayEvents missing_feed{
+                .events = std::span<const ReplayEvent>{},
+                .begin_calls = &missing_feed_begin_calls,
+        };
+        const auto rejected = replay_with_execution(
+                missing_feed, next_bar_open_fill, missing_strategy, 0, {}, available);
+        const auto *diagnostic = rejected
+                                         ? nullptr
+                                         : std::get_if<StrategyInputRequirementDiagnostic>(
+                                                   &rejected.error());
+        const bool missing_was_preflighted =
+                diagnostic != nullptr && diagnostic->required.instrument_id == other_stock &&
+                diagnostic->required.includes(ReplayDataCapability::DepthBooks) &&
+                missing_strategy.requirement_queries == 1U &&
+                missing_strategy.nonconst_requirement_queries == 0U &&
+                missing_feed_begin_calls == 0U &&
+                !missing_strategy.started && !missing_strategy.finished &&
+                missing_strategy.callbacks == 0U;
+
+        const std::array complete_inputs{
+                InstrumentReplayCapabilities{
+                        .instrument_id = stock,
+                        .mask = ReplayDataCapability::CompletedBars |
+                                ReplayDataCapability::TradePrints,
+                },
+                InstrumentReplayCapabilities{
+                        .instrument_id = other_stock,
+                        .mask = ReplayDataCapability::DepthBooks,
+                },
+        };
+        const ReplayInputCapabilities complete{std::span{complete_inputs}};
+        std::size_t empty_feed_begin_calls{};
+        RequiredInputStrategy available_strategy;
+        const ObservedReplayEvents empty_feed{
+                .events = std::span<const ReplayEvent>{},
+                .begin_calls = &empty_feed_begin_calls,
+        };
+        const auto accepted = replay_with_execution(
+                empty_feed, next_bar_open_fill, available_strategy, 0, {}, complete);
+        return missing_was_preflighted && accepted &&
+               available_strategy.requirement_queries == 1U && empty_feed_begin_calls == 1U &&
+               available_strategy.nonconst_requirement_queries == 0U &&
+               available_strategy.started && available_strategy.finished &&
+               available_strategy.callbacks == 0U;
+    }
+
     /** @brief Filters strategy callbacks while hidden events still update order state. */
     bool subscriptions_filter_callbacks_without_filtering_execution() {
         const std::array input{
@@ -2779,6 +2897,7 @@ int main() try {
     check("trade-print size states", trade_print_distinguishes_zero_from_unknown());
     check("callback intent batch arbitration", callback_intent_batch_coalesces_arbitrates_and_rechecks_risk());
     check("callback subscriptions", subscriptions_filter_callbacks_without_filtering_execution());
+    check("strategy required input capabilities", strategy_input_requirements_are_preflighted());
     check("direct and batch call order", direct_commands_and_batches_follow_callback_call_order());
     check("generated-order capital reservations", generated_order_paths_commit_reservations());
     return passed ? 0 : 1;

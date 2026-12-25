@@ -25,6 +25,7 @@
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_replay.hpp"
 #include "orvyquant/engine/headers/risk_admission.hpp"
+#include "orvyquant/engine/headers/strategy/strategy_input_requirements.hpp"
 #include "orvyquant/engine/headers/strategy/strategy_subscriptions.hpp"
 
 #include <algorithm>
@@ -689,7 +690,8 @@ namespace orvyquant {
     using ExecutionReplayError =
             std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
                          ExecutionReplayFailure, QuoteQualityDiagnostic,
-                         StopTriggerPolicyDiagnostic, ReportDeliveryDiagnostic>;
+                         StopTriggerPolicyDiagnostic, ReportDeliveryDiagnostic,
+                         StrategyInputRequirementDiagnostic>;
 
     /// Failure while committing an execution and its cash and fee effects.
     using AccountingReplayError =
@@ -697,7 +699,7 @@ namespace orvyquant {
                          ExecutionReplayFailure, TradePostingError,
                          QuoteQualityDiagnostic, LifecycleReplayError,
                          StopTriggerPolicyDiagnostic, CapitalPolicyDiagnostic,
-                         ReportDeliveryDiagnostic>;
+                         ReportDeliveryDiagnostic, StrategyInputRequirementDiagnostic>;
     using OrderBracketError =
             std::variant<OrderBracketIssue, OrderGroupError, OrderSubmissionError,
                          HardRiskGateError, RiskGateDecision, CapitalReservationError>;
@@ -4809,9 +4811,19 @@ namespace orvyquant {
 
         template <typename Error, typename Strategy, typename State, typename Run>
             requires StrategyLifecycleHooks<Strategy> &&
-                     StrategySubscriptionDeclaration<Strategy>
+                     StrategySubscriptionDeclaration<Strategy> &&
+                     StrategyInputRequirementDeclaration<Strategy>
         [[nodiscard]] Result<void, Error> run_strategy_with_lifecycle(
-                Strategy &strategy, const State &state, Run &&run) {
+                Strategy &strategy, const State &state,
+                const ReplayInputCapabilities input_capabilities, Run &&run) {
+            if constexpr (requires(const Strategy &candidate) {
+                              candidate.required_input_capabilities();
+                          }) {
+                const auto requirements = std::as_const(strategy).required_input_capabilities();
+                if (const auto missing = requirements.first_unsatisfied_by(input_capabilities)) {
+                    return Result<void, Error>::failure(Error{*missing});
+                }
+            }
             auto subscriptions = StrategySubscriptions::all();
             StrategyCallbackView<Strategy> callback{strategy, subscriptions};
             const auto start = [&] {
@@ -5261,13 +5273,16 @@ namespace orvyquant {
      *                 `StrategySubscriptions`; absent that member, all public
      *                 events are selected. It may also provide optional
      *                 `on_start` and `on_finish` hooks accepting a borrowed
-     *                 `StrategyLifecycleContext` and returning `void`.
+     *                 `StrategyLifecycleContext` and returning `void`. An
+     *                 optional `required_input_capabilities() const` declaration
+     *                 is checked against `input_capabilities` before `on_start`.
      * @param pending_capacity Initial scheduler reservation.
      * @param quote_quality Handling for non-positive quotes and, when configured,
      * stale observations.
      * @param input_capabilities Feed-declared observation capabilities by
      * instrument. A stop request is rejected before ID assignment if its trigger
-     * source is absent.
+     * source is absent. Strategy requirements are checked against this same table
+     * before lifecycle hooks or event delivery.
      * @param session_calendar Borrowed instrument session calendar used to resolve
      * DAY order expiry.
      * @param order_terms Optional point-in-time catalog used by the built-in tick
@@ -5309,6 +5324,9 @@ namespace orvyquant {
      * accounting, and report-visible state updates still process every event.
      * The subscription value is read once after `on_start` and before the first
      * event callback.
+     * An optional `required_input_capabilities()` declaration is evaluated before
+     * `on_start`; a missing capability returns a typed diagnostic without reading
+     * the feed or invoking strategy lifecycle hooks.
      * A timing policy may provide `cancellation_effective_at`; otherwise its
      * `order_effective_at` result is used for cancellation messages as well.
      * Generated acknowledgements, order-state updates, fills, and cancellation
@@ -5330,6 +5348,7 @@ namespace orvyquant {
                  ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
                  StrategyLifecycleHooks<Handler> &&
                  StrategySubscriptionDeclaration<Handler> &&
+                 StrategyInputRequirementDeclaration<Handler> &&
                  StrategyEventHandler<Handler>
     [[nodiscard]] Result<void, ExecutionReplayError>
     replay_with_execution(Events &&events, Policy &&policy, // NOLINT(cppcoreguidelines-missing-std-forward):
@@ -5370,7 +5389,7 @@ namespace orvyquant {
         state.set_order_validation(order_terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_strategy_with_lifecycle<ExecutionReplayError>(
-                strategy, state, [&](auto &&start, auto &callback) {
+                strategy, state, input_capabilities, [&](auto &&start, auto &callback) {
                     return detail::run_scheduled_replay<ExecutionReplayError>(
                             std::forward<Events>(events),
                             [&](const ReplayEvent &event, const ReplayContext &replay) {
@@ -5416,13 +5435,16 @@ namespace orvyquant {
      *                 `StrategySubscriptions`; absent that member, all public
      *                 events are selected. Optional `on_start` and `on_finish`
      *                 hooks accept a borrowed `StrategyLifecycleContext` and
-     *                 return `void`.
+     *                 return `void`. An optional
+     *                 `required_input_capabilities() const` declaration is checked
+     *                 against the feed contract before `on_start`.
      * @param pending_capacity Initial capacity reserved for generated replay
      * events.
      * @param quote_quality Handling for non-positive quotes and, when configured,
      * stale observations.
      * @param input_capabilities Feed-declared observation capabilities by
-     * instrument.
+     * instrument. Strategy requirements are checked against this table before
+     * lifecycle hooks or event delivery.
      * @param session_calendar Borrowed instrument session calendar used to resolve
      * DAY order expiry.
      * @param order_terms Optional point-in-time catalog used by the built-in tick
@@ -5457,6 +5479,9 @@ namespace orvyquant {
      * Subscriptions affect only calls to the strategy; execution, accounting,
      * and report-state updates continue for all events. The subscription value
      * is read once after `on_start` and before the first event callback.
+     * An optional `required_input_capabilities()` declaration is evaluated before
+     * `on_start`; a missing capability returns a typed diagnostic without reading
+     * the feed or invoking strategy lifecycle hooks.
      */
     template <ReplayEventRange Events, typename Policy, typename CashModel,
               typename Model, typename Handler,
@@ -5475,6 +5500,7 @@ namespace orvyquant {
                  FeeModel<std::remove_reference_t<Model>> &&
                  StrategyLifecycleHooks<Handler> &&
                  StrategySubscriptionDeclaration<Handler> &&
+                 StrategyInputRequirementDeclaration<Handler> &&
                  StrategyEventHandler<Handler>
     [[nodiscard]] Result<void, AccountingReplayError> replay_with_accounting(
             Events &&events, Policy &&policy, // NOLINT(cppcoreguidelines-missing-std-forward):
@@ -5529,7 +5555,7 @@ namespace orvyquant {
             state.set_execution_capital_policy(capital_policy);
         }
         return detail::run_strategy_with_lifecycle<AccountingReplayError>(
-                strategy, state, [&](auto &&start, auto &callback) {
+                strategy, state, input_capabilities, [&](auto &&start, auto &callback) {
                     return detail::run_scheduled_replay<AccountingReplayError>(
                             std::forward<Events>(events),
                             [&](const ReplayEvent &event, const ReplayContext &replay) {
@@ -5584,11 +5610,14 @@ namespace orvyquant {
      *                 `subscriptions() const`, returning `StrategySubscriptions`;
      *                 absent that member, all public events are selected. Optional
      *                 command-free `on_start` and `on_finish` hooks accept a
-     *                 borrowed `StrategyLifecycleContext` and return `void`.
+     *                 borrowed `StrategyLifecycleContext` and return `void`. An
+     *                 optional `required_input_capabilities() const` declaration
+     *                 is checked against `input_capabilities` before `on_start`.
      * @param pending_capacity Initial reservation for generated replay events.
      * @param quote_quality Quote validation and stale-observation policy.
      * @param input_capabilities Feed-declared observation capabilities by
-     * instrument.
+     * instrument. Strategy requirements are checked against this table before
+     * lifecycle hooks or event delivery.
      * @param session_calendar Borrowed instrument session calendar used to resolve
      * DAY order expiry.
      * @param order_validation Policy that accepts or explicitly adjusts the request
@@ -5625,6 +5654,7 @@ namespace orvyquant {
                  std::invocable<Observer &, const InstrumentLifecycleEvent &> &&
                  StrategyLifecycleHooks<Handler> &&
                  StrategySubscriptionDeclaration<Handler> &&
+                 StrategyInputRequirementDeclaration<Handler> &&
                  StrategyEventHandler<Handler>
     [[nodiscard]] Result<void, AccountingReplayError>
     replay_with_accounting_and_instrument_lifecycle(
@@ -5676,7 +5706,7 @@ namespace orvyquant {
         state.set_order_validation(&terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
         return detail::run_strategy_with_lifecycle<AccountingReplayError>(
-                strategy, state, [&](auto &&start, auto &callback) {
+                strategy, state, input_capabilities, [&](auto &&start, auto &callback) {
                     return detail::run_scheduled_replay<AccountingReplayError>(
                             std::forward<Events>(events),
                             [&](const ReplayEvent &event, const ReplayContext &replay) {

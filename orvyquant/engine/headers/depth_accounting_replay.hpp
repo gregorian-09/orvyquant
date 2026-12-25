@@ -41,7 +41,7 @@ namespace orvyquant {
             ReplayScheduleError, ReplayFeedMergeDiagnostic, ApplyFillError,
             ExecutionReplayFailure, TradePostingError, QuoteQualityDiagnostic,
             LifecycleReplayError, StopTriggerPolicyDiagnostic, CapitalPolicyDiagnostic,
-            ReportDeliveryDiagnostic,
+            ReportDeliveryDiagnostic, StrategyInputRequirementDiagnostic,
             DepthReplayDiagnostic,
             DepthSweepError, DepthQuoteDiagnostic, DepthReplenishmentDiagnostic>;
 
@@ -695,6 +695,9 @@ namespace orvyquant {
      * The zero-latency model is the default.
      * @param report_delivery Selects report delay, optional ordered stream, route,
      * and profile attribution. The immediate policy is the default.
+     * @param input_capabilities Feed-declared historical inputs by instrument. An
+     * optional strategy requirement declaration is checked against this contract
+     * before lifecycle hooks or event delivery.
      * @return Success or the first replay, planning, or accounting failure.
      *
      * After strategy returns, each newly accepted order gets one attempt in
@@ -726,6 +729,7 @@ namespace orvyquant {
                  FeeModel<std::remove_reference_t<Model>> &&
                  StrategyLifecycleHooks<Handler> &&
                  StrategySubscriptionDeclaration<Handler> &&
+                 StrategyInputRequirementDeclaration<Handler> &&
                  StrategyEventHandler<Handler>
     [[nodiscard]] Result<void, DepthAccountingReplayError>
     replay_with_depth_accounting(
@@ -748,7 +752,8 @@ namespace orvyquant {
             {},
             const CapitalPolicyType &capital_policy = {},
             const OrderEligibilityPolicyType &order_eligibility = {},
-            const ReportDeliveryPolicyType &report_delivery = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
+            const ReportDeliveryPolicyType &report_delivery = {},
+            const ReplayInputCapabilities input_capabilities = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
                                                                     // policy is borrowed by the replay state.
         using Outcome = detail::DepthAccountingOutcome;
         if (quote_quality.maximum_quote_age &&
@@ -772,7 +777,7 @@ namespace orvyquant {
             state.set_execution_capital_policy(capital_policy);
         }
         return detail::run_strategy_with_lifecycle<DepthAccountingReplayError>(
-                strategy, state, [&](auto &&start, auto &callback) {
+                strategy, state, input_capabilities, [&](auto &&start, auto &callback) {
                     return detail::run_scheduled_replay<DepthAccountingReplayError>(
                             std::forward<Events>(events),
                             [&](const ReplayEvent &event, const ReplayContext &replay) {

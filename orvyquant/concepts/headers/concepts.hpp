@@ -47,6 +47,7 @@ namespace orvyquant {
 
     class StrategyLifecycleContext;
     class StrategySubscriptions;
+    class StrategyInputRequirements;
     class ReplayEvent;
     class ExecutionReplayContext;
 
@@ -102,6 +103,21 @@ namespace orvyquant {
                 strategy.subscriptions();
             }) || requires(const std::remove_reference_t<Strategy> &strategy) {
                 { strategy.subscriptions() } -> std::same_as<StrategySubscriptions>;
+            };
+
+    /**
+     * @brief Accepts an optional declaration of required historical input.
+     *
+     * A present `required_input_capabilities()` member is checked before
+     * lifecycle hooks or event delivery and returns an owned requirement value.
+     */
+    template <typename Strategy>
+    concept StrategyInputRequirementDeclaration =
+            (!requires(std::remove_reference_t<Strategy> &strategy) {
+                strategy.required_input_capabilities();
+            }) || requires(const std::remove_reference_t<Strategy> &strategy) {
+                { strategy.required_input_capabilities() } ->
+                        std::same_as<StrategyInputRequirements>;
             };
 
     /// Exposes deterministic stage durations and immutable profile metadata.
