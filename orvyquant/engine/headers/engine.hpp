@@ -22,6 +22,7 @@
 #include "orvyquant/domain/headers/replay/replay_feed_merge.hpp"
 #include "orvyquant/domain/headers/replay/report_delivery.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
+#include "orvyquant/domain/headers/results/run_result_capture.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_replay.hpp"
 #include "orvyquant/engine/headers/risk_admission.hpp"
@@ -150,9 +151,14 @@ namespace orvyquant {
             bool *active_;
         };
 
+        /// Phase reported when replay enters or leaves one complete event-time group.
+        enum class ReplayTimeGroupPhase : std::uint8_t { Before,
+                                                         After };
+
         template <typename Error, ReplayEventRange Events, typename Prepare,
                   typename Notify, typename ValidateHistorical,
-                  typename Finish = std::nullptr_t, typename Start = std::nullptr_t>
+                  typename Finish = std::nullptr_t, typename Start = std::nullptr_t,
+                  typename Boundary = std::nullptr_t>
         [[nodiscard]] Result<void, Error> run_scheduled_replay(
                 Events &&events,         // NOLINT(cppcoreguidelines-missing-std-forward):
                                          // range is traversed in place.
@@ -171,6 +177,9 @@ namespace orvyquant {
                 nullptr,
                 Start &&start = // NOLINT(cppcoreguidelines-missing-std-forward):
                                 // start hook is invoked once after scheduler setup.
+                nullptr,
+                Boundary &&boundary = // NOLINT(cppcoreguidelines-missing-std-forward):
+                                      // boundary observer is reused for each time group.
                 nullptr) {
             using Outcome = Result<void, Error>;
             ReplayScheduler scheduler;
@@ -196,6 +205,7 @@ namespace orvyquant {
             deferred_callbacks.reserve(pending_capacity);
             std::uint64_t next_processing_sequence = 0;
             bool processing_sequence_exhausted = false;
+            std::optional<MarketTimestamp> open_time_group;
 
             const auto feed_error =
                     [](const ReplayFeedMergeDiagnostic &diagnostic) -> Outcome {
@@ -223,7 +233,35 @@ namespace orvyquant {
                                               .processing_sequence = sequence};
             };
 
+            const auto notify_boundary = [&](const ReplayTimeGroupPhase phase,
+                                             const MarketTimestamp effective_at) -> Outcome {
+                if constexpr (std::same_as<std::remove_cvref_t<Boundary>, std::nullptr_t>) {
+                    static_cast<void>(phase);
+                    static_cast<void>(effective_at);
+                    return Outcome::success();
+                } else {
+                    return std::invoke(boundary, phase, effective_at);
+                }
+            };
+
             const auto deliver_chain = [&](const ScheduledReplayEvent &first) -> Outcome {
+                const auto effective_at = first.event.available_at();
+                if (open_time_group && *open_time_group != effective_at) {
+                    if (const auto ended = notify_boundary(ReplayTimeGroupPhase::After,
+                                                           *open_time_group);
+                        !ended) {
+                        return ended;
+                    }
+                    open_time_group.reset();
+                }
+                if (!open_time_group) {
+                    if (const auto started = notify_boundary(ReplayTimeGroupPhase::Before,
+                                                             effective_at);
+                        !started) {
+                        return started;
+                    }
+                    open_time_group = effective_at;
+                }
                 deferred_callbacks.clear();
                 std::size_t next_callback = 0;
                 const auto callback_limit = first.event.available_at();
@@ -305,6 +343,18 @@ namespace orvyquant {
                                                        : std::optional<MarketTimestamp>{
                                                                  deferred_cancellations.at(0)
                                                                          .event.available_at()};
+                    if (open_time_group &&
+                        (!next_time || *next_time != *open_time_group) &&
+                        (!deferred_time || *deferred_time != *open_time_group) &&
+                        !(defer_cancellation_at_limit && *open_time_group == limit)) {
+                        if (const auto ended = notify_boundary(ReplayTimeGroupPhase::After,
+                                                               *open_time_group);
+                            !ended) {
+                            return ended;
+                        }
+                        open_time_group.reset();
+                        continue;
+                    }
                     const bool deferred_is_due =
                             deferred_time &&
                             (*deferred_time < limit ||
@@ -354,6 +404,17 @@ namespace orvyquant {
             for (; row != end; ++row) {
                 // A temporary feed proxy may own the event it exposes.
                 auto &&entry = *row;
+                ReplayFeedPosition source{.feed = ReplayFeedId{0}, .row = historical_row};
+                bool row_sequence_exhausted = false;
+                if constexpr (requires {
+                                  {
+                                      entry.source_position()
+                                  } -> std::same_as<ReplayFeedPosition>;
+                              }) {
+                    source = entry.source_position();
+                } else {
+                    row_sequence_exhausted = historical_row_exhausted;
+                }
                 const ReplayEvent &historical = std::forward<decltype(entry)>(entry);
                 if (const auto valid = std::invoke(validate_historical, historical);
                     !valid) {
@@ -373,14 +434,7 @@ namespace orvyquant {
                 if (const auto delivered = deliver_through(historical_time, true); !delivered) {
                     return delivered;
                 }
-                ReplayFeedPosition source{.feed = ReplayFeedId{0}, .row = historical_row};
-                if constexpr (requires {
-                                  {
-                                      entry.source_position()
-                                  } -> std::same_as<ReplayFeedPosition>;
-                              }) {
-                    source = entry.source_position();
-                } else if (historical_row_exhausted) {
+                if (row_sequence_exhausted) {
                     return feed_error(ReplayFeedMergeDiagnostic{
                             .issue = ReplayFeedMergeIssue::RowSequenceExhausted,
                             .available_at = historical_time,
@@ -420,8 +474,8 @@ namespace orvyquant {
                 }
             }
 
-            while (const auto next = scheduler.pop_next_with_source()) {
-                if (const auto delivered = deliver_chain(*next); !delivered) {
+            while (const auto next_time = scheduler.next_available_at()) {
+                if (const auto delivered = deliver_through(*next_time); !delivered) {
                     return delivered;
                 }
             }
@@ -440,8 +494,8 @@ namespace orvyquant {
                     !finished) {
                     return finished;
                 }
-                while (const auto next = scheduler.pop_next_with_source()) {
-                    if (const auto delivered = deliver_chain(*next); !delivered) {
+                while (const auto next_time = scheduler.next_available_at()) {
+                    if (const auto delivered = deliver_through(*next_time); !delivered) {
                         return delivered;
                     }
                 }
@@ -507,6 +561,169 @@ namespace orvyquant {
                     return Result<void, ReplayScheduleError>::success();
                 },
                 pending_capacity);
+    }
+
+    /// Typed scheduling or merged-feed failure that stopped a captured replay.
+    using ReplayCaptureRunFailure =
+            std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic>;
+
+    /// Captured simulation facts and an optional typed replay failure.
+    struct ReplayCaptureOutcome {
+        RunResult<> result;                                    ///< Completed or aborted run with its captured observations.
+        std::optional<ReplayCaptureRunFailure> replay_failure; ///< Set for a typed replay stop.
+    };
+
+    /** @brief Replays events while recording scheduled equity observations.
+     * @tparam Events Single-pass, nondecreasing replay feed.
+     * @tparam Handler Strategy or caller callback invoked for each delivered event.
+     * @tparam Schedule Built-in or custom observation schedule.
+     * @tparam Provider Read-only source of observations at requested checkpoints.
+     * @param events Historical feed, unchanged during replay.
+     * @param handle_event Callback invoked serially on the replay owner thread.
+     * @param metadata Run identity whose interval and schedule descriptor match the inputs.
+     * @param schedule Owned observation schedule.
+     * @param provider Owned observation provider.
+     * @param pending_capacity Initial scheduler reservation.
+     * @return Captured completed or aborted run, or a capture validation error.
+     *
+     * Synthetic checkpoints before a replay timestamp are observed before that
+     * time group. Event-time observations are captured only after every event,
+     * same-time follow-up, and cancellation effect in the group has completed.
+     * Handler exceptions stop replay and return an aborted result with the
+     * committed observation prefix. Provider exceptions propagate, matching the
+     * `RunResultCapture` contract.
+     */
+    template <ReplayEventRange Events, typename Handler, EquityObservationSchedule Schedule,
+              EquityObservationProvider Provider>
+        requires std::invocable<Handler &, const ReplayEvent &, const ReplayContext &> &&
+                 std::move_constructible<Schedule> && std::move_constructible<Provider>
+    [[nodiscard]] Result<ReplayCaptureOutcome, RunResultCaptureError>
+    replay_scheduled_with_result_capture(Events &&events,
+                                         Handler &&handle_event, // NOLINT(cppcoreguidelines-missing-std-forward):
+                                                                 // handler is invoked repeatedly as an lvalue.
+                                         RunMetadata metadata,
+                                         Schedule schedule,
+                                         Provider provider,
+                                         const std::size_t pending_capacity = 0) {
+        using Capture = RunResultCapture<Schedule, Provider>;
+        using InternalError =
+                std::variant<ReplayScheduleError, ReplayFeedMergeDiagnostic,
+                             RunResultCaptureError, RunFailure>;
+        using InternalOutcome = Result<void, InternalError>;
+        using Outcome = Result<ReplayCaptureOutcome, RunResultCaptureError>;
+
+        const auto run_start = metadata.simulation_start;
+        auto created = Capture::create(std::move(metadata), std::move(schedule),
+                                       std::move(provider));
+        if (!created) {
+            return Outcome::failure(created.error());
+        }
+        auto capture = std::move(created).value();
+        std::uint64_t next_event_index = 0;
+        std::uint64_t current_event_index = 0;
+        auto current_effective_at = run_start;
+
+        const auto boundary = [&](const detail::ReplayTimeGroupPhase phase,
+                                  const MarketTimestamp effective_at) -> InternalOutcome {
+            current_effective_at = effective_at;
+            const auto observed = phase == detail::ReplayTimeGroupPhase::Before
+                                          ? capture.before_effective_time(effective_at)
+                                          : capture.after_effective_time(effective_at);
+            if (!observed) {
+                return InternalOutcome::failure(InternalError{observed.error()});
+            }
+            return InternalOutcome::success();
+        };
+        const auto notify = [&](const ReplayEvent &event,
+                                const ReplayContext &context) -> InternalOutcome {
+            current_effective_at = event.available_at();
+            current_event_index = next_event_index;
+            if (next_event_index != std::numeric_limits<std::uint64_t>::max()) {
+                ++next_event_index;
+            }
+            try {
+                std::invoke(handle_event, event, context);
+            } catch (const std::exception &error) {
+                return InternalOutcome::failure(InternalError{RunFailure{
+                        .event_index = current_event_index,
+                        .effective_at = current_effective_at,
+                        .callback = "event callback",
+                        .diagnostic = error.what()}});
+            } catch (...) {
+                return InternalOutcome::failure(InternalError{RunFailure{
+                        .event_index = current_event_index,
+                        .effective_at = current_effective_at,
+                        .callback = "event callback",
+                        .diagnostic = "callback threw a non-standard exception"}});
+            }
+            return InternalOutcome::success();
+        };
+        const auto prepare = [](const ReplayEvent &, const ReplayContext &) {
+            return InternalOutcome::success();
+        };
+        const auto validate = [&](const ReplayEvent &event) {
+            current_effective_at = event.available_at();
+            current_event_index = next_event_index;
+            return InternalOutcome::success();
+        };
+
+        const auto replayed = detail::run_scheduled_replay<InternalError>(
+                std::forward<Events>(events), prepare, notify, validate, pending_capacity, true,
+                nullptr, nullptr, boundary);
+        if (!replayed) {
+            const auto &error = replayed.error();
+            if (const auto *capture_error = std::get_if<RunResultCaptureError>(&error)) {
+                return Outcome::failure(*capture_error);
+            }
+            if (const auto *callback_failure = std::get_if<RunFailure>(&error)) {
+                if (const auto aborted = capture.abort(*callback_failure); !aborted) {
+                    return Outcome::failure(aborted.error());
+                }
+                auto released = std::move(capture).release();
+                if (!released) {
+                    return Outcome::failure(released.error());
+                }
+                return Outcome::success(
+                        ReplayCaptureOutcome{.result = std::move(released).value(),
+                                             .replay_failure = std::nullopt});
+            }
+
+            ReplayCaptureRunFailure replay_failure = ReplayScheduleError::FeedMergeFailed;
+            if (const auto *schedule_error = std::get_if<ReplayScheduleError>(&error)) {
+                replay_failure = *schedule_error;
+            } else if (const auto *feed_error = std::get_if<ReplayFeedMergeDiagnostic>(&error)) {
+                replay_failure = *feed_error;
+                current_effective_at = feed_error->available_at;
+            }
+            const auto *const diagnostic =
+                    std::holds_alternative<ReplayScheduleError>(replay_failure)
+                            ? "scheduled replay stopped on a scheduler error"
+                            : "scheduled replay stopped on a feed merge error";
+            if (const auto aborted = capture.abort(RunFailure{
+                        .event_index = current_event_index,
+                        .effective_at = current_effective_at,
+                        .callback = "scheduled replay",
+                        .diagnostic = diagnostic});
+                !aborted) {
+                return Outcome::failure(aborted.error());
+            }
+            auto released = std::move(capture).release();
+            if (!released) {
+                return Outcome::failure(released.error());
+            }
+            return Outcome::success(ReplayCaptureOutcome{.result = std::move(released).value(),
+                                                         .replay_failure = replay_failure});
+        }
+
+        if (const auto finished = capture.finish(); !finished) {
+            return Outcome::failure(finished.error());
+        }
+        auto released = std::move(capture).release();
+        if (!released) {
+            return Outcome::failure(released.error());
+        }
+        return Outcome::success(ReplayCaptureOutcome{.result = std::move(released).value(),
+                                                     .replay_failure = std::nullopt});
     }
 
     /// The frame's book has yet to publish a starting snapshot.

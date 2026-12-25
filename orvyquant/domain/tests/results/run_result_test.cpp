@@ -69,9 +69,9 @@ namespace {
         if (!total || !other_total || !wrong_scale || !maximum || !one) {
             return false;
         }
-        const auto component = [](const Money value) { return EquityComponent{.kind = EquityComponentKind::Cash, .instrument_id = std::nullopt, .source_currency = usd, .source_value = value, .reporting_value = value, .mark = std::nullopt, .conversion = std::nullopt, .diagnostic = ""}; };
+        const auto component = [](const Money value) { return EquityObservationComponent{.kind = EquityComponentKind::Cash, .instrument_id = std::nullopt, .source_currency = usd, .source_value = value, .reporting_value = value, .mark = std::nullopt, .conversion = std::nullopt, .diagnostic = ""}; };
         const auto rejects_sum = [&](const Money equity, const std::initializer_list<Money> values) {
-            std::vector<EquityComponent> components;
+            std::vector<EquityObservationComponent> components;
             for (const auto value : values) {
                 components.push_back(component(value));
             }

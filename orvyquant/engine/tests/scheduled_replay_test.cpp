@@ -10,6 +10,8 @@
 #include <optional>
 #include <ranges>
 #include <sstream>
+#include <stdexcept>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -71,6 +73,260 @@ namespace {
             }
         }, 3);
         return valid && result && trace == std::vector{100, 101, 201, 202, 203, 102, 103, 104};
+    }
+
+    /** @brief Reports one boundary around each complete same-time delivery group. */
+    bool reports_complete_time_groups_around_same_time_followups() {
+        constexpr std::array feed{
+                observation(opened, 100),
+                observation(opened, 102),
+                observation(opened + 1ms, 103),
+        };
+        std::vector<int> trace;
+        const auto prepare = [](const ReplayEvent &, const ReplayContext &) {
+            return Result<void, ReplayScheduleError>::success();
+        };
+        const auto notify = [&](const ReplayEvent &event, const ReplayContext &context) {
+            const auto price = static_cast<int>(
+                    std::get<MarketEvent>(event.payload()).price.scaled_units());
+            trace.push_back(price);
+            if (price == 100) {
+                return context.schedule(observation(opened, 101));
+            }
+            return Result<void, ReplayScheduleError>::success();
+        };
+        const auto validate = [](const ReplayEvent &) {
+            return Result<void, ReplayScheduleError>::success();
+        };
+        const auto boundary = [&](const detail::ReplayTimeGroupPhase phase,
+                                  const MarketTimestamp effective_at) {
+            const bool before = phase == detail::ReplayTimeGroupPhase::Before;
+            if (effective_at == opened) {
+                trace.push_back(before ? -1 : -2);
+            } else {
+                trace.push_back(before ? -3 : -4);
+            }
+            return Result<void, ReplayScheduleError>::success();
+        };
+
+        const auto result = detail::run_scheduled_replay<ReplayScheduleError>(
+                feed, prepare, notify, validate, 3, true, nullptr, nullptr, boundary);
+        return result && trace == std::vector{-1, 100, 101, 102, -2, -3, 103, -4};
+    }
+
+    /** @brief Stops before event delivery when opening a capture boundary fails. */
+    bool stops_when_time_group_boundary_fails() {
+        constexpr std::array feed{observation(opened, 100)};
+        std::size_t callbacks = 0;
+        const auto prepare = [](const ReplayEvent &, const ReplayContext &) {
+            return Result<void, ReplayScheduleError>::success();
+        };
+        const auto notify = [&](const ReplayEvent &, const ReplayContext &) {
+            ++callbacks;
+            return Result<void, ReplayScheduleError>::success();
+        };
+        const auto validate = [](const ReplayEvent &) {
+            return Result<void, ReplayScheduleError>::success();
+        };
+        const auto boundary = [](const detail::ReplayTimeGroupPhase phase,
+                                 const MarketTimestamp) {
+            return phase == detail::ReplayTimeGroupPhase::Before
+                           ? Result<void, ReplayScheduleError>::failure(
+                                     ReplayScheduleError::FeedMergeFailed)
+                           : Result<void, ReplayScheduleError>::success();
+        };
+        const auto result = detail::run_scheduled_replay<ReplayScheduleError>(
+                feed, prepare, notify, validate, 0, true, nullptr, nullptr, boundary);
+        return !result && result.error() == ReplayScheduleError::FeedMergeFailed && callbacks == 0;
+    }
+
+    /** @brief Captures exact interval checkpoints around replay time groups. */
+    bool captures_interval_checkpoints_during_scheduled_replay() {
+        constexpr auto cadence = 5ns;
+        constexpr auto end = opened + 20ns;
+        constexpr auto usd = static_cast<CurrencyId>(1);
+        const auto schedule = IntervalObservationSchedule::from_interval(cadence, opened);
+        if (!schedule) {
+            return false;
+        }
+        const RunMetadata metadata{
+                .schema_version = 1,
+                .run_id = "capture-interval",
+                .engine_version = "test",
+                .simulation_start = opened,
+                .simulation_end = end,
+                .reporting_currency = usd,
+                .strategy = {.name = "test-strategy", .version = "1", .configuration = ""},
+                .observation_schedule = schedule->descriptor(),
+                .policies = {},
+                .inputs = {},
+        };
+        constexpr std::array feed{
+                observation(opened + 8ns, 100),
+                observation(opened + 13ns, 101),
+        };
+        std::size_t processed_events = 0;
+        std::vector<std::pair<MarketTimestamp, std::size_t>> observed_at;
+        struct Provider {
+            std::vector<std::pair<MarketTimestamp, std::size_t>> *observed_at;
+            const std::size_t *processed_events;
+
+            [[nodiscard]] EquityObservation observe(const MarketTimestamp effective_at) const {
+                observed_at->emplace_back(effective_at, *processed_events);
+                return {.effective_at = effective_at,
+                        .status = EquityObservationStatus::Incomplete,
+                        .reporting_equity = std::nullopt,
+                        .components = {{.kind = EquityComponentKind::Cash,
+                                        .instrument_id = std::nullopt,
+                                        .source_currency = usd,
+                                        .source_value = std::nullopt,
+                                        .reporting_value = std::nullopt,
+                                        .mark = std::nullopt,
+                                        .conversion = std::nullopt,
+                                        .diagnostic = "no cash snapshot"}}};
+            }
+        };
+        std::size_t callbacks = 0;
+        auto captured = replay_scheduled_with_result_capture(
+                feed,
+                [&](const ReplayEvent &, const ReplayContext &) {
+                    ++callbacks;
+                    ++processed_events;
+                },
+                metadata, *schedule,
+                Provider{.observed_at = &observed_at, .processed_events = &processed_events}, 2);
+        const std::array expected{
+                std::pair{opened, std::size_t{0}},
+                std::pair{opened + 5ns, std::size_t{0}},
+                std::pair{opened + 10ns, std::size_t{1}},
+                std::pair{opened + 15ns, std::size_t{2}},
+                std::pair{opened + 20ns, std::size_t{2}},
+        };
+        if (!captured) {
+            return false;
+        }
+        const auto &outcome = captured.value();
+        if (outcome.result.completion != SimulationCompletion::Completed ||
+            outcome.replay_failure || callbacks != feed.size() ||
+            observed_at != std::vector(expected.begin(), expected.end())) {
+            return false;
+        }
+        return outcome.result.observations.size() == expected.size() &&
+               outcome.result.observations.at(2).effective_at == opened + 10ns;
+    }
+
+    /** @brief A callback exception returns an aborted result with prior samples. */
+    bool preserves_observation_prefix_when_callback_throws() {
+        constexpr auto usd = static_cast<CurrencyId>(1);
+        constexpr auto end = opened + 10ns;
+        const EveryEffectiveTimestampObservationSchedule schedule;
+        const RunMetadata metadata{
+                .schema_version = 1,
+                .run_id = "capture-aborted-prefix",
+                .engine_version = "test",
+                .simulation_start = opened,
+                .simulation_end = end,
+                .reporting_currency = usd,
+                .strategy = {.name = "test-strategy", .version = "1", .configuration = ""},
+                .observation_schedule = EveryEffectiveTimestampObservationSchedule::descriptor(),
+                .policies = {},
+                .inputs = {},
+        };
+        constexpr std::array feed{observation(opened, 100), observation(end, 101)};
+        std::vector<MarketTimestamp> observed_at;
+        struct Provider {
+            std::vector<MarketTimestamp> *observed_at;
+
+            [[nodiscard]] EquityObservation observe(const MarketTimestamp effective_at) const {
+                observed_at->push_back(effective_at);
+                return {.effective_at = effective_at,
+                        .status = EquityObservationStatus::Incomplete,
+                        .reporting_equity = std::nullopt,
+                        .components = {{.kind = EquityComponentKind::Cash,
+                                        .instrument_id = std::nullopt,
+                                        .source_currency = usd,
+                                        .source_value = std::nullopt,
+                                        .reporting_value = std::nullopt,
+                                        .mark = std::nullopt,
+                                        .conversion = std::nullopt,
+                                        .diagnostic = "no cash snapshot"}}};
+            }
+        };
+        std::size_t callbacks = 0;
+        const auto captured = replay_scheduled_with_result_capture(
+                feed,
+                [&](const ReplayEvent &, const ReplayContext &) {
+                    if (++callbacks == 2) {
+                        throw std::runtime_error("strategy failed");
+                    }
+                },
+                metadata, schedule, Provider{.observed_at = &observed_at});
+        if (!captured) {
+            return false;
+        }
+        const auto &outcome = captured.value();
+        return outcome.result.completion == SimulationCompletion::Aborted &&
+               outcome.result.has_consistent_completion() && !outcome.replay_failure &&
+               outcome.result.failure.has_value() &&
+               outcome.result.failure->effective_at == end &&
+               outcome.result.failure->callback == "event callback" &&
+               outcome.result.observations.size() == 1 &&
+               outcome.result.observations.at(0).effective_at == opened &&
+               observed_at == std::vector<MarketTimestamp>{opened};
+    }
+
+    /** @brief An out-of-order row is recorded as the aborted run's failure point. */
+    bool reports_the_rejected_historical_event_location() {
+        constexpr auto usd = static_cast<CurrencyId>(1);
+        constexpr auto end = opened + 20ns;
+        const FinalOnlyObservationSchedule schedule;
+        const RunMetadata metadata{
+                .schema_version = 1,
+                .run_id = "capture-out-of-order-feed",
+                .engine_version = "test",
+                .simulation_start = opened,
+                .simulation_end = end,
+                .reporting_currency = usd,
+                .strategy = {.name = "test-strategy", .version = "1", .configuration = ""},
+                .observation_schedule = FinalOnlyObservationSchedule::descriptor(),
+                .policies = {},
+                .inputs = {},
+        };
+        constexpr auto later = opened + 10ns;
+        constexpr auto earlier = opened + 9ns;
+        constexpr std::array feed{observation(later, 100), observation(earlier, 99)};
+        struct Provider {
+            CurrencyId currency;
+
+            [[nodiscard]] EquityObservation observe(const MarketTimestamp effective_at) const {
+                return {.effective_at = effective_at,
+                        .status = EquityObservationStatus::Incomplete,
+                        .reporting_equity = std::nullopt,
+                        .components = {{.kind = EquityComponentKind::Cash,
+                                        .source_currency = currency,
+                                        .diagnostic = "no cash snapshot"}}};
+            }
+        };
+        std::size_t callbacks = 0;
+        const auto captured = replay_scheduled_with_result_capture(
+                feed, [&](const ReplayEvent &, const ReplayContext &) { ++callbacks; }, metadata,
+                schedule, Provider{.currency = usd});
+        if (!captured) {
+            return false;
+        }
+        const auto &outcome = captured.value();
+        const auto *const failure = outcome.replay_failure.has_value()
+                                            ? std::get_if<ReplayScheduleError>(
+                                                      &*outcome.replay_failure)
+                                            : nullptr;
+        return callbacks == 1 && failure != nullptr &&
+               *failure == ReplayScheduleError::BeforeCurrentTime &&
+               outcome.result.completion == SimulationCompletion::Aborted &&
+               outcome.result.failure.has_value() &&
+               outcome.result.failure->event_index == 1 &&
+               outcome.result.failure->effective_at == earlier &&
+               outcome.result.failure->callback == "scheduled replay" &&
+               outcome.result.has_consistent_completion();
     }
 
     bool fills_at_adjacent_open(const bool include_opening) {
@@ -478,6 +734,17 @@ namespace {
 int main() {
     if (!interleaves_followups_and_preserves_ties()) {
         std::fputs("Scheduled replay broke generated-event ordering\n", stderr);
+        return 1;
+    }
+    if (!reports_complete_time_groups_around_same_time_followups() ||
+        !stops_when_time_group_boundary_fails()) {
+        std::fputs("Scheduled replay broke complete time-group boundaries\n", stderr);
+        return 1;
+    }
+    if (!captures_interval_checkpoints_during_scheduled_replay() ||
+        !preserves_observation_prefix_when_callback_throws() ||
+        !reports_the_rejected_historical_event_location()) {
+        std::fputs("Scheduled replay broke result capture boundaries\n", stderr);
         return 1;
     }
     if (!fills_at_adjacent_open(true) || !fills_at_adjacent_open(false)) {

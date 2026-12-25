@@ -141,7 +141,7 @@ namespace orvyquant {
     };
 
     /// One source-currency cash or position contribution at an observation time.
-    struct EquityComponent {
+    struct EquityObservationComponent {
         EquityComponentKind kind{EquityComponentKind::Cash}; ///< Cash or marked position.
         std::optional<InstrumentId> instrument_id;           ///< Empty for a cash component.
         CurrencyId source_currency{};                        ///< Currency of `source_value`, when available.
@@ -157,7 +157,7 @@ namespace orvyquant {
         MarketTimestamp effective_at;                                        ///< Time after which the observation is valid.
         EquityObservationStatus status{EquityObservationStatus::Incomplete}; ///< Complete or explicitly incomplete.
         std::optional<Money> reporting_equity;                               ///< Unset when any required component is unavailable.
-        std::vector<EquityComponent> components;                             ///< Known and unavailable components in deterministic order.
+        std::vector<EquityObservationComponent> components;                  ///< Known and unavailable components in deterministic order.
 
         /**
          * @brief Checks component identity, currency, timing, and completeness.
@@ -215,9 +215,11 @@ namespace orvyquant {
                 }
             }
             if (status == EquityObservationStatus::Incomplete) {
-                return !reporting_equity.has_value() && std::ranges::any_of(components, [](const EquityComponent &component) {
-                    return !component.source_value.has_value() || !component.reporting_value.has_value();
-                });
+                return !reporting_equity.has_value() &&
+                       std::ranges::any_of(components, [](const EquityObservationComponent &component) noexcept {
+                           return !component.source_value.has_value() ||
+                                  !component.reporting_value.has_value();
+                       });
             }
             if (status != EquityObservationStatus::Complete || !reporting_equity.has_value() ||
                 reporting_equity->currency_id() != reporting_currency) {
@@ -231,12 +233,12 @@ namespace orvyquant {
                 if (!component.source_value || !component.reporting_value) {
                     return false;
                 }
-                total = total->checked_add(component.reporting_value.value());
+                total = total->checked_add(*component.reporting_value);
                 if (!total) {
                     return false;
                 }
             }
-            return total.value() == reporting_equity.value();
+            return *total == *reporting_equity;
         }
     };
 
