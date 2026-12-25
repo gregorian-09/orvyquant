@@ -725,8 +725,8 @@ namespace orvyquant {
                  ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
                  FeeModel<std::remove_reference_t<Model>> &&
                  StrategyLifecycleHooks<Handler> &&
-                 std::invocable<Handler &, const ReplayEvent &,
-                                const ExecutionReplayContext &>
+                 StrategySubscriptionDeclaration<Handler> &&
+                 StrategyEventHandler<Handler>
     [[nodiscard]] Result<void, DepthAccountingReplayError>
     replay_with_depth_accounting(
             Events &&events,
@@ -772,7 +772,7 @@ namespace orvyquant {
             state.set_execution_capital_policy(capital_policy);
         }
         return detail::run_strategy_with_lifecycle<DepthAccountingReplayError>(
-                strategy, state, [&](auto &&start) {
+                strategy, state, [&](auto &&start, auto &callback) {
                     return detail::run_scheduled_replay<DepthAccountingReplayError>(
                             std::forward<Events>(events),
                             [&](const ReplayEvent &event, const ReplayContext &replay) {
@@ -782,7 +782,7 @@ namespace orvyquant {
                             },
                             [&](const ReplayEvent &event, const ReplayContext &replay) {
                                 return state.notify(event, replay, route, cash_model,
-                                                    fee_model, strategy, quote_quality);
+                                                    fee_model, callback, quote_quality);
                             },
                             [](const ReplayEvent &historical) -> Outcome {
                                 if (std::holds_alternative<Fill>(historical.payload())) {

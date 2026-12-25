@@ -39,6 +39,17 @@ namespace {
     using namespace std::chrono_literals;
     using test_support::must_have_value;
 
+    struct NonConstSubscriptionDeclaration {
+        StrategySubscriptions subscriptions();
+    };
+
+    struct NonVoidStrategyHandler {
+        int operator()(const ReplayEvent &, const ExecutionReplayContext &) const;
+    };
+
+    static_assert(!StrategySubscriptionDeclaration<NonConstSubscriptionDeclaration>);
+    static_assert(!StrategyEventHandler<NonVoidStrategyHandler>);
+
     constexpr OrderCancelRequestId cancel_request_id(
             const OrderSubmitterId submitter = {}) noexcept {
         return {.sequence = 1, .submitter = submitter};
@@ -179,17 +190,22 @@ namespace {
         }
     };
 
-    constexpr ReplayEvent close(MarketTimestamp end, std::int64_t closing_price) {
+    constexpr ReplayEvent close_for(InstrumentId instrument, MarketTimestamp end,
+                                    std::int64_t closing_price) {
         const auto interval = must_have_value(BarInterval::from_bounds(end - 1min, end));
         const auto value = price(closing_price);
         const auto bar = must_have_value(BarEvent::from_observation(
-                stock, interval, end,
+                instrument, interval, end,
                 OhlcBar{.open = value,
                         .high = value,
                         .low = value,
                         .close = value,
                         .volume = {}}));
         return must_have_value(ReplayEvent::from_payload(bar, end));
+    }
+
+    constexpr ReplayEvent close(MarketTimestamp end, std::int64_t closing_price) {
+        return close_for(stock, end, closing_price);
     }
 
     constexpr ReplayEvent ranged_bar(const MarketTimestamp end, const std::int64_t high,
@@ -2518,6 +2534,100 @@ namespace {
         return replayed.has_value() && called && valid;
     }
 
+    struct BarSubscriptionStrategy {
+        void on_start(const StrategyLifecycleContext &) noexcept { started = true; }
+
+        [[nodiscard]] StrategySubscriptions subscriptions() const {
+            ++subscription_queries;
+            if (!started) {
+                return StrategySubscriptions::none();
+            }
+            return StrategySubscriptions::only(
+                    {StrategyEventSubscription{StrategyEventKind::BarEvent, stock}});
+        }
+
+        void operator()(const ReplayEvent &event, const ExecutionReplayContext &context) {
+            ++callback_count;
+            const auto *bar = std::get_if<BarEvent>(&event.payload());
+            if (bar == nullptr || bar->instrument_id() != stock) {
+                valid = false;
+                return;
+            }
+            if (!order_id) {
+                const auto submitted = context.submit(close_signal, buy);
+                if (!submitted || !submitted.value().order_id) {
+                    valid = false;
+                    return;
+                }
+                order_id = submitted.value().order_id;
+                return;
+            }
+            const auto order = context.order(*order_id);
+            valid = valid && order && order->status() == OrderStatus::Filled;
+        }
+
+        std::optional<OrderId> order_id;
+        std::size_t callback_count{};
+        mutable std::size_t subscription_queries{};
+        bool started{};
+        bool valid{true};
+    };
+
+    /** @brief Filters strategy callbacks while hidden events still update order state. */
+    bool subscriptions_filter_callbacks_without_filtering_execution() {
+        const std::array input{
+                close_for(stock, open_time, 101),
+                close_for(other_stock, open_time + 10s, 102),
+                opening_at(close_time, price(103)),
+                close_for(stock, close_time + 1min, 104),
+        };
+        BarSubscriptionStrategy strategy;
+        const auto replayed = replay_with_execution(input, next_bar_open_fill, strategy);
+        return replayed && strategy.valid && strategy.order_id &&
+               strategy.callback_count == 2U && strategy.subscription_queries == 1U;
+    }
+
+    /** @brief Keeps direct and grouped order commands synchronous and ordered. */
+    bool direct_commands_and_batches_follow_callback_call_order() {
+        constexpr OrderSubmissionId direct_key{.sequence = 301,
+                                               .submitter = OrderSubmitterId{9}};
+        constexpr OrderSubmissionId batch_first{.sequence = 302,
+                                                .submitter = OrderSubmitterId{9}};
+        constexpr OrderSubmissionId batch_second{.sequence = 303,
+                                                 .submitter = OrderSubmitterId{9}};
+        constexpr IntentTimes timing{.known_at = open_time, .effective_at = open_time};
+        const std::array input{close(open_time, 101)};
+        const std::array intents{
+                DirectOrderIntent{.submission_id = batch_first,
+                                  .timing = timing,
+                                  .request = buy},
+                DirectOrderIntent{.submission_id = batch_second,
+                                  .timing = timing,
+                                  .request = buy},
+        };
+        bool called = false;
+        bool valid = true;
+        const auto replayed = replay_with_execution(
+                input, next_bar_open_fill,
+                [&](const ReplayEvent &event, const ExecutionReplayContext &context) {
+                    if (called || !std::holds_alternative<BarEvent>(event.payload())) {
+                        return;
+                    }
+                    called = true;
+                    const auto direct = context.submit(direct_key, buy);
+                    const auto batch = context.submit_intent_batch(intents, {}, {});
+                    valid = direct && direct.value().order_id == OrderId{1} && batch &&
+                            batch.value().submissions.size() == 2U &&
+                            batch.value().submissions.at(0).result &&
+                            batch.value().submissions.at(0).result.value().order_id ==
+                                    OrderId{2} &&
+                            batch.value().submissions.at(1).result &&
+                            batch.value().submissions.at(1).result.value().order_id ==
+                                    OrderId{3};
+                });
+        return replayed && called && valid;
+    }
+
     /** @brief Coalesced generated orders retain proposals and OCO admission attaches its reserve. */
     bool generated_order_paths_commit_reservations() {
         constexpr OrderSubmissionId alias_one{.sequence = 201, .submitter = OrderSubmitterId{9}};
@@ -2668,6 +2778,8 @@ int main() try {
     check("trade-print capacity and priority", trade_print_stops_at_capacity_and_keeps_order_priority());
     check("trade-print size states", trade_print_distinguishes_zero_from_unknown());
     check("callback intent batch arbitration", callback_intent_batch_coalesces_arbitrates_and_rechecks_risk());
+    check("callback subscriptions", subscriptions_filter_callbacks_without_filtering_execution());
+    check("direct and batch call order", direct_commands_and_batches_follow_callback_call_order());
     check("generated-order capital reservations", generated_order_paths_commit_reservations());
     return passed ? 0 : 1;
 } catch (...) {

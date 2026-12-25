@@ -46,6 +46,17 @@
 namespace orvyquant {
 
     class StrategyLifecycleContext;
+    class StrategySubscriptions;
+    class ReplayEvent;
+    class ExecutionReplayContext;
+
+    /// Accepts the `void` event callback shape used by strategy replay APIs.
+    template <typename Handler>
+    concept StrategyEventHandler = requires(
+            Handler &handler, const ReplayEvent &event,
+            const ExecutionReplayContext &context) {
+        { std::invoke(handler, event, context) } -> std::same_as<void>;
+    };
 
     /**
      * @brief Accepts optional structural strategy start and finish hooks.
@@ -54,18 +65,44 @@ namespace orvyquant {
      * borrowed `StrategyLifecycleContext` and returns `void`; exceptions follow
      * the replay callback exception contract.
      */
+    namespace detail {
+
+        template <typename Strategy>
+        concept OptionalStrategyStartHook =
+                (!requires(Strategy &strategy, const StrategyLifecycleContext &context) {
+                    strategy.on_start(context);
+                }) || requires(Strategy &strategy, const StrategyLifecycleContext &context) {
+                    { strategy.on_start(context) } -> std::same_as<void>;
+                };
+
+        template <typename Strategy>
+        concept OptionalStrategyFinishHook =
+                (!requires(Strategy &strategy, const StrategyLifecycleContext &context) {
+                    strategy.on_finish(context);
+                }) || requires(Strategy &strategy, const StrategyLifecycleContext &context) {
+                    { strategy.on_finish(context) } -> std::same_as<void>;
+                };
+
+    } // namespace detail
+
     template <typename Strategy>
-    concept StrategyLifecycleHooks =
-            (!requires(Strategy &strategy, const StrategyLifecycleContext &context) {
-                 strategy.on_start(context);
-             } || requires(Strategy &strategy, const StrategyLifecycleContext &context) {
-                 { strategy.on_start(context) } -> std::same_as<void>;
-             }) &&
-            (!requires(Strategy &strategy, const StrategyLifecycleContext &context) {
-                 strategy.on_finish(context);
-             } || requires(Strategy &strategy, const StrategyLifecycleContext &context) {
-                 { strategy.on_finish(context) } -> std::same_as<void>;
-             });
+    concept StrategyLifecycleHooks = detail::OptionalStrategyStartHook<Strategy> &&
+                                     detail::OptionalStrategyFinishHook<Strategy>;
+
+    /**
+     * @brief Accepts an optional strategy event-subscription declaration.
+     *
+     * A present `subscriptions()` member is queried once after `on_start` and
+     * must return an owned `StrategySubscriptions` value. Strategies without
+     * the member receive all public replay events.
+     */
+    template <typename Strategy>
+    concept StrategySubscriptionDeclaration =
+            (!requires(std::remove_reference_t<Strategy> &strategy) {
+                strategy.subscriptions();
+            }) || requires(const std::remove_reference_t<Strategy> &strategy) {
+                { strategy.subscriptions() } -> std::same_as<StrategySubscriptions>;
+            };
 
     /// Exposes deterministic stage durations and immutable profile metadata.
     template <typename Profile>

@@ -1471,6 +1471,64 @@ namespace {
         return passed;
     }
 
+    /** @brief Hidden fill and fee reports still update state before later selected callbacks. */
+    bool subscriptions_filter_accounting_reports_without_filtering_accounting() {
+        constexpr auto fee_amount = must_have_value(Money::from_scaled_units(usd, 100, 2));
+        constexpr auto expected_cash = must_have_value(Money::from_scaled_units(usd, 97'900, 2));
+        const std::array input{
+                observation(accepted_at, price),
+                observation(executed_at, price),
+                observation(second_fill_at, price),
+        };
+
+        struct MarketOnlyStrategy {
+            [[nodiscard]] StrategySubscriptions subscriptions() const {
+                return StrategySubscriptions::only(
+                        {StrategyEventSubscription{StrategyEventKind::MarketEvent, stock}});
+            }
+
+            void operator()(const ReplayEvent &event, const ExecutionReplayContext &context) {
+                const auto *market = std::get_if<MarketEvent>(&event.payload());
+                if (market == nullptr || market->instrument_id != stock) {
+                    valid = false;
+                    return;
+                }
+                ++callback_count;
+                if (market->timestamp == accepted_at) {
+                    submitted = context.submit(submission, request).has_value();
+                    return;
+                }
+                if (market->timestamp != second_fill_at) {
+                    return;
+                }
+                const auto order = context.order(OrderId{1});
+                const auto cash = context.cash(usd);
+                const auto position = context.position(stock);
+                state_visible = order && order->status() == OrderStatus::Filled && cash &&
+                                cash->scaled_units() == 97'900 && position &&
+                                position->quantity().scaled_units() == two_shares.scaled_units();
+            }
+
+            std::size_t callback_count{};
+            bool submitted{};
+            bool state_visible{};
+            bool valid{true};
+        } strategy;
+
+        const auto cash_model = [](const Fill &fill, const WorkingOrder &,
+                                   const WorkingOrder &) { return trade_cash(fill); };
+        PortfolioLedger ledger;
+        if (!ledger.open_cash_balance(opening_cash)) {
+            return false;
+        }
+        ObservedFeeModel fees{fee_amount};
+        const auto replayed = replay_with_accounting(input, fill_at_market, cash_model, fees,
+                                                     ledger, strategy);
+        return replayed && strategy.valid && strategy.submitted && strategy.state_visible &&
+               strategy.callback_count == 3U && fees.commits == 1U &&
+               has_cash(ledger, expected_cash);
+    }
+
 } // namespace
 
 int main() try {
@@ -1520,7 +1578,9 @@ int main() try {
         !check("target-to-capital accounting integration",
                target_risk_and_capital_reduction_commit_one_exact_fill()) ||
         !check("shared-capital batch integration",
-               shared_reserves_recover_after_cancellation_in_accounted_batch_replay())) {
+               shared_reserves_recover_after_cancellation_in_accounted_batch_replay()) ||
+        !check("subscriptions preserve accounting",
+               subscriptions_filter_accounting_reports_without_filtering_accounting())) {
         return 1;
     }
     return 0;

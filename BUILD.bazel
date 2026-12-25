@@ -113,6 +113,7 @@ cc_library(
             "orvyquant/engine/headers/instrument_lifecycle_model.hpp",
             "orvyquant/engine/headers/instrument_lifecycle_replay.hpp",
             "orvyquant/engine/headers/risk_admission.hpp",
+            "orvyquant/engine/headers/strategy/strategy_subscriptions.hpp",
             "orvyquant/engine/headers/lifecycle_models/built_in_instrument_lifecycle_model.hpp",
             "orvyquant/engine/headers/lifecycle_models/futures_lifecycle_model.hpp",
             "orvyquant/engine/headers/lifecycle_models/fx_lifecycle_model.hpp",
