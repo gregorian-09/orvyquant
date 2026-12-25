@@ -8,6 +8,7 @@ _MARKET_DATA_HEADERS = glob(["orvyquant/domain/headers/market_data/*.hpp"])
 _ORDERS_HEADERS = glob(["orvyquant/domain/headers/orders/*.hpp"])
 _PRICING_HEADERS = glob(["orvyquant/domain/headers/pricing/*.hpp"])
 _REPLAY_HEADERS = glob(["orvyquant/domain/headers/replay/*.hpp"])
+_RESULTS_HEADERS = glob(["orvyquant/domain/headers/results/*.hpp"])
 
 # Keep the flat public include paths available through Bazel.
 cc_library(
@@ -128,7 +129,8 @@ cc_library(
         _MARKET_DATA_HEADERS +
         _ORDERS_HEADERS +
         _PRICING_HEADERS +
-        _REPLAY_HEADERS
+        _REPLAY_HEADERS +
+        _RESULTS_HEADERS
     ),
     visibility = ["//visibility:public"],
     deps = [
@@ -307,6 +309,12 @@ cc_test(
         "orvyquant/domain/tests/test_support.hpp",
         "orvyquant/engine/tests/report_delivery_replay_test.cpp",
     ],
+    deps = [":engine"],
+)
+
+cc_test(
+    name = "run_result_contract_test",
+    srcs = ["orvyquant/domain/tests/results/run_result_test.cpp"],
     deps = [":engine"],
 )
 
