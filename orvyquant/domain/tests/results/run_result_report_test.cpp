@@ -181,7 +181,8 @@ namespace {
                first.find(R"("code":"metric-exception")") != std::string::npos &&
                first.find(R"("mark":{"source":"trade-mark")") != std::string::npos &&
                first.find(R"("route":"EUR-USD-direct")") != std::string::npos &&
-               first.find(R"("rate_decimal_places":3)") != std::string::npos &&
+               first.find(R"("rate":{"scaled_units":2020,"decimal_places":3})") !=
+                       std::string::npos &&
                first.find(R"("orientation":"unknown")") != std::string::npos &&
                first.find(R"("finish_hook_issue":"standard_exception")") != std::string::npos &&
                first.find(R"("content_id":"dataset-abc","capabilities":["bars","quotes"]},{"source":{"name":"secondary")") != std::string::npos &&

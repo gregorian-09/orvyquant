@@ -200,6 +200,51 @@ namespace orvyquant {
             }
         }
 
+        [[nodiscard]] inline std::string_view name(const OrderSide value) noexcept {
+            return enum_name(value, std::array<std::string_view, 2>{"buy", "sell"});
+        }
+
+        [[nodiscard]] inline std::string_view name(const OrderType value) noexcept {
+            return enum_name(value, std::array<std::string_view, 4>{"market", "limit", "stop_market", "stop_limit"});
+        }
+
+        [[nodiscard]] inline std::string_view name(const OrderStatus value) noexcept {
+            constexpr std::array<std::string_view, 10> names{
+                    "pending_acceptance", "working", "partially_filled", "filled", "canceled",
+                    "rejected", "expired", "triggered", "pending_cancel", "contingent"};
+            return enum_name(value, names);
+        }
+
+        [[nodiscard]] inline std::string_view name(const OrderClosureReason value) noexcept {
+            constexpr std::array<std::string_view, 11> names{
+                    "none", "user_request", "corporate_action", "time_in_force", "risk_policy",
+                    "venue_policy", "instrument_lifecycle", "run_ended", "oco_group", "replacement",
+                    "capital_policy"};
+            return enum_name(value, names);
+        }
+
+        [[nodiscard]] inline std::string_view name(const TimeInForce value) noexcept {
+            return enum_name(value, std::array<std::string_view, 6>{
+                                            "unresolved", "good_till_canceled", "good_till_date", "day",
+                                            "immediate_or_cancel", "fill_or_kill"});
+        }
+
+        [[nodiscard]] inline std::string_view name(const StopTriggerSource value) noexcept {
+            return enum_name(value, std::array<std::string_view, 4>{
+                                            "trade_price", "executable_quote", "completed_bar_range", "custom"});
+        }
+
+        [[nodiscard]] inline std::string_view name(const TrailingOffsetKind value) noexcept {
+            return enum_name(value, std::array<std::string_view, 3>{
+                                            "none", "absolute_price_units", "percentage"});
+        }
+
+        [[nodiscard]] inline std::string_view name(const OrderLifecycleFeeKind value) noexcept {
+            return enum_name(value, std::array<std::string_view, 8>{
+                                            "accepted", "rejected", "triggered", "cancellation_requested",
+                                            "cancellation_effective", "expired", "run_ended", "replaced"});
+        }
+
         inline void append_money(std::string &output, const Money &amount) {
             output.append("{\"currency_id\":");
             append_integer(output, underlying(amount.currency_id()));
@@ -210,15 +255,30 @@ namespace orvyquant {
             output.push_back('}');
         }
 
-        inline void append_price(std::string &output, const Price price) {
+        inline void append_price(std::string &output, const Price price,
+                                 const std::optional<PriceScale> scale = std::nullopt) {
             output.append("{\"scaled_units\":");
             append_integer(output, price.scaled_units());
+            output.append(",\"decimal_places\":");
+            if (scale) {
+                append_integer(output, scale->decimal_places());
+            } else {
+                output.append("null");
+            }
             output.push_back('}');
         }
 
-        inline void append_quantity(std::string &output, const Quantity quantity) {
+        inline void append_quantity(
+                std::string &output, const Quantity quantity,
+                const std::optional<std::uint8_t> decimal_places = std::nullopt) {
             output.append("{\"scaled_units\":");
             append_integer(output, quantity.scaled_units());
+            output.append(",\"decimal_places\":");
+            if (decimal_places) {
+                append_integer(output, *decimal_places);
+            } else {
+                output.append("null");
+            }
             output.push_back('}');
         }
 
@@ -306,9 +366,7 @@ namespace orvyquant {
             output.append(",\"available_at_ns\":");
             append_timestamp(output, mark.available_at);
             output.append(",\"price\":");
-            append_price(output, mark.price);
-            output.append(",\"price_decimal_places\":");
-            append_integer(output, mark.price_scale.decimal_places());
+            append_price(output, mark.price, mark.price_scale);
             output.push_back('}');
         }
 
@@ -328,9 +386,439 @@ namespace orvyquant {
             output.append(",\"available_at_ns\":");
             append_timestamp(output, conversion.available_at);
             output.append(",\"rate\":");
-            append_price(output, conversion.rate);
-            output.append(",\"rate_decimal_places\":");
-            append_integer(output, conversion.rate_scale.decimal_places());
+            append_price(output, conversion.rate, conversion.rate_scale);
+            output.push_back('}');
+        }
+
+        inline void append_order_submission_id(std::string &output, const OrderSubmissionId id) {
+            output.append("{\"sequence\":");
+            append_integer(output, id.sequence);
+            output.append(",\"submitter_id\":");
+            append_identifier(output, id.submitter);
+            output.push_back('}');
+        }
+
+        inline void append_cancel_request_id(std::string &output, const OrderCancelRequestId id) {
+            output.append("{\"sequence\":");
+            append_integer(output, id.sequence);
+            output.append(",\"submitter_id\":");
+            append_identifier(output, id.submitter);
+            output.push_back('}');
+        }
+
+        inline void append_lifecycle_fee_id(std::string &output, const OrderLifecycleFeeEventId &id) {
+            output.append("{\"kind\":");
+            append_string(output, name(id.kind));
+            output.append(",\"source\":");
+            std::visit(
+                    [&output]<typename Source>(const Source &source) {
+                        if constexpr (std::same_as<Source, OrderSubmissionId>) {
+                            output.append(R"({"kind":"submission","id":)");
+                            append_order_submission_id(output, source);
+                        } else {
+                            output.append(R"({"kind":"cancellation","id":)");
+                            append_cancel_request_id(output, source);
+                        }
+                        output.push_back('}');
+                    },
+                    id.source);
+            output.append(",\"order_id\":");
+            append_optional_identifier(output, id.order_id);
+            output.push_back('}');
+        }
+
+        inline void append_fill(std::string &output, const Fill &fill,
+                                const std::optional<PriceScale> price_scale,
+                                const std::optional<std::uint8_t> quantity_decimal_places) {
+            output.append("{\"execution_id\":");
+            append_identifier(output, fill.execution_id());
+            output.append(",\"order_id\":");
+            append_identifier(output, fill.order_id());
+            output.append(",\"instrument_id\":");
+            append_identifier(output, fill.instrument_id());
+            output.append(",\"side\":");
+            append_string(output, name(fill.side()));
+            output.append(",\"price\":");
+            append_price(output, fill.price(), price_scale);
+            output.append(",\"quantity\":");
+            append_quantity(output, fill.quantity(), quantity_decimal_places);
+            output.append(",\"executed_at_ns\":");
+            append_timestamp(output, fill.executed_at());
+            output.push_back('}');
+        }
+
+        inline void append_cash_posting(std::string &output, const CashPosting &posting) {
+            output.append("{\"amount\":");
+            append_money(output, posting.amount);
+            output.append(",\"source\":");
+            std::visit(
+                    [&output]<typename Source>(const Source &source) {
+                        if constexpr (std::same_as<Source, CashTransferId>) {
+                            output.append(R"({"kind":"cash_transfer","id":)");
+                        } else {
+                            output.append(R"({"kind":"execution","id":)");
+                        }
+                        append_identifier(output, source);
+                        output.push_back('}');
+                    },
+                    posting.source);
+            output.append(",\"posting_time_ns\":");
+            append_timestamp(output, posting.posting_time);
+            output.push_back('}');
+        }
+
+        inline void append_fee_posting(std::string &output, const FeePosting &posting) {
+            output.append("{\"amount\":");
+            append_money(output, posting.amount);
+            output.append(",\"posting_time_ns\":");
+            append_timestamp(output, posting.posting_time);
+            output.append(",\"attribution\":");
+            std::visit(
+                    [&output]<typename Attribution>(const Attribution &id) {
+                        if constexpr (std::same_as<Attribution, OrderId>) {
+                            output.append(R"({"kind":"order","id":)");
+                            append_identifier(output, id);
+                        } else {
+                            output.append(R"({"kind":"submission","id":)");
+                            append_order_submission_id(output, id);
+                        }
+                        output.push_back('}');
+                    },
+                    posting.attribution);
+            output.append(",\"category_id\":");
+            append_identifier(output, posting.category_id);
+            output.push_back('}');
+        }
+
+        inline void append_account_snapshot(std::string &output,
+                                            const std::optional<RunAccountSnapshot> &snapshot) {
+            if (!snapshot) {
+                output.append("null");
+                return;
+            }
+            output.append("{\"effective_at_ns\":");
+            append_timestamp(output, snapshot->effective_at);
+            output.append(",\"cash\":");
+            append_sequence(output, snapshot->cash, [](std::string &target, const RunCashBalance &balance) {
+                target.append("{\"currency_id\":");
+                append_identifier(target, balance.currency_id);
+                target.append(",\"amount\":");
+                append_money(target, balance.amount);
+                target.push_back('}');
+            });
+            output.append(",\"positions\":");
+            append_sequence(output, snapshot->positions, [](std::string &target, const RunPositionBalance &balance) {
+                target.append("{\"instrument_id\":");
+                append_identifier(target, balance.instrument_id);
+                target.append(",\"side\":");
+                append_string(target, name(balance.position.side()));
+                target.append(",\"quantity\":");
+                append_quantity(target, balance.position.quantity(),
+                                balance.quantity_decimal_places);
+                target.push_back('}');
+            });
+            output.push_back('}');
+        }
+
+        inline void append_order_request(
+                std::string &output, const OrderRequest &request,
+                const std::optional<PriceScale> price_scale = std::nullopt,
+                const std::optional<std::uint8_t> quantity_decimal_places = std::nullopt) {
+            const auto validity = request.validity();
+            const auto offset = request.trailing_offset();
+            output.append("{\"instrument_id\":");
+            append_identifier(output, request.instrument_id());
+            output.append(",\"side\":");
+            append_string(output, name(request.side()));
+            output.append(",\"quantity\":");
+            append_quantity(output, request.quantity(), quantity_decimal_places);
+            output.append(",\"type\":");
+            append_string(output, name(request.type()));
+            output.append(",\"limit_price\":");
+            append_optional(output, request.limit_price(), [&price_scale](std::string &target, const Price value) {
+                append_price(target, value, price_scale);
+            });
+            output.append(",\"stop_price\":");
+            append_optional(output, request.stop_price(), [&price_scale](std::string &target, const Price value) {
+                append_price(target, value, price_scale);
+            });
+            output.append(",\"stop_trigger_source\":");
+            append_optional(output, request.stop_trigger_source(), [](std::string &target, const StopTriggerSource source) {
+                append_string(target, name(source));
+            });
+            output.append(R"(,"trailing_offset":{"kind":)");
+            append_string(output, name(offset.kind()));
+            output.append(",\"numerator\":");
+            append_integer(output, offset.numerator());
+            output.append(",\"denominator\":");
+            append_integer(output, offset.denominator());
+            output.append("},\"time_in_force\":");
+            append_string(output, name(validity.time_in_force()));
+            output.append(",\"expires_at_ns\":");
+            append_optional(output, request.expires_at(), append_timestamp);
+            output.append(",\"reduce_only\":");
+            append_bool(output, request.reduce_only());
+            output.push_back('}');
+        }
+
+        inline void append_trigger_evidence(std::string &output,
+                                            const std::optional<StopTriggerEvidence> &evidence,
+                                            const std::optional<PriceScale> price_scale) {
+            if (!evidence) {
+                output.append("null");
+                return;
+            }
+            output.append("{\"triggered_at_ns\":");
+            append_timestamp(output, evidence->triggered_at);
+            output.append(",\"observed_price\":");
+            append_price(output, evidence->observed_price, price_scale);
+            output.append(",\"trigger_level\":");
+            append_price(output, evidence->trigger_level, price_scale);
+            output.append(",\"source\":");
+            append_string(output, name(evidence->source));
+            output.push_back('}');
+        }
+
+        inline void append_working_order(
+                std::string &output, const WorkingOrder &order,
+                const std::optional<PriceScale> price_scale = std::nullopt,
+                const std::optional<std::uint8_t> quantity_decimal_places = std::nullopt) {
+            output.append("{\"id\":");
+            append_identifier(output, order.id());
+            output.append(",\"request\":");
+            append_order_request(output, order.request(), price_scale, quantity_decimal_places);
+            output.append(",\"status\":");
+            append_string(output, name(order.status()));
+            output.append(",\"closure_reason\":");
+            append_string(output, name(order.closure_reason()));
+            output.append(",\"triggered\":");
+            append_bool(output, order.is_triggered());
+            output.append(",\"trigger_evidence\":");
+            append_trigger_evidence(output, order.trigger_evidence(), price_scale);
+            output.append(",\"trailing_reference_price\":");
+            append_optional(output, order.trailing_reference_price(), [&price_scale](std::string &target, const Price value) {
+                append_price(target, value, price_scale);
+            });
+            output.append(",\"filled_quantity\":");
+            append_quantity(output, order.filled_quantity(), quantity_decimal_places);
+            output.append(",\"open_quantity\":");
+            append_quantity(output, order.open_quantity(), quantity_decimal_places);
+            output.push_back('}');
+        }
+
+        inline void append_order_record(std::string &output, const RunOrderRecord &record) {
+            output.append("{\"submission_id\":");
+            append_order_submission_id(output, record.submission_id);
+            output.append(",\"order\":");
+            append_working_order(output, record.order, record.price_scale,
+                                 record.quantity_decimal_places);
+            output.push_back('}');
+        }
+
+        inline void append_execution_record(std::string &output, const RunExecutionRecord &record) {
+            output.append("{\"fill\":");
+            append_fill(output, record.fill, record.price_scale,
+                        record.quantity_decimal_places);
+            output.append(",\"cash_posting\":");
+            append_cash_posting(output, record.cash_posting);
+            output.append(",\"fees\":");
+            append_sequence(output, record.fees, append_fee_posting);
+            output.push_back('}');
+        }
+
+        inline void append_lifecycle_fee_record(std::string &output,
+                                                const RunLifecycleFeeRecord &record) {
+            output.append("{\"id\":");
+            append_lifecycle_fee_id(output, record.id);
+            output.append(",\"effective_at_ns\":");
+            append_timestamp(output, record.effective_at);
+            output.append(",\"fees\":");
+            append_sequence(output, record.fees, append_fee_posting);
+            output.push_back('}');
+        }
+
+        inline void append_lifecycle_key(std::string &output, const LifecycleEventKey &key) {
+            output.append("{\"source_namespace\":");
+            append_string(output, key.source_namespace);
+            output.append(",\"source\":");
+            append_string(output, key.source);
+            output.append(",\"event_id\":");
+            append_string(output, key.event_id);
+            output.append(",\"revision\":");
+            append_integer(output, key.revision);
+            output.push_back('}');
+        }
+
+        inline void append_lifecycle_signed_quantity(std::string &output,
+                                                     const LifecycleSignedQuantity &quantity) {
+            output.append("{\"scaled_units\":");
+            append_integer(output, quantity.scaled_units);
+            output.append(",\"decimal_places\":");
+            append_integer(output, quantity.decimal_places);
+            output.append(",\"negative\":");
+            append_bool(output, quantity.negative);
+            output.push_back('}');
+        }
+
+        inline void append_lifecycle_leg(std::string &output, const LifecycleSettlementLeg &leg) {
+            std::visit(
+                    [&output]<typename Leg>(const Leg &value) {
+                        if constexpr (std::same_as<Leg, LifecycleAssetLeg>) {
+                            output.append(R"({"kind":"asset","instrument_id":)");
+                            append_identifier(output, value.instrument_id);
+                            output.append(",\"quantity\":");
+                            append_lifecycle_signed_quantity(output, value.quantity);
+                        } else {
+                            output.append(R"({"kind":"cash","amount":)");
+                            append_money(output, value.amount);
+                        }
+                        output.push_back('}');
+                    },
+                    leg);
+        }
+
+        inline void append_lifecycle_legs(std::string &output,
+                                          const std::vector<LifecycleSettlementLeg> &legs) {
+            append_sequence(output, legs, append_lifecycle_leg);
+        }
+
+        inline void append_lifecycle_cash_leg(std::string &output, const LifecycleCashLeg &leg) {
+            append_money(output, leg.amount);
+        }
+
+        inline void append_lifecycle_cash_legs(std::string &output,
+                                               const std::vector<LifecycleCashLeg> &legs) {
+            append_sequence(output, legs, append_lifecycle_cash_leg);
+        }
+
+        inline std::string_view lifecycle_payload_name(const InstrumentLifecyclePayload &payload) {
+            // Keep this schema-v1 table in the same order as InstrumentLifecyclePayload.
+            static constexpr std::array<std::string_view, 15> names{
+                    "stock_split", "cash_distribution_entitlement", "cash_distribution_payment",
+                    "futures_settlement", "physical_delivery_cutoff", "option_exercise",
+                    "option_assignment", "option_expiration", "obligation_settlement",
+                    "fx_deliverable_spot_trade", "fx_tom_next_rollover", "fx_ndf_fixing",
+                    "fx_ndf_settlement", "lifecycle_cancellation", "custom"};
+            static_assert(names.size() == std::variant_size_v<InstrumentLifecyclePayload>);
+            return names.at(payload.index());
+        }
+
+        inline void append_lifecycle_payload(std::string &output,
+                                             const InstrumentLifecyclePayload &payload) {
+            output.append("{\"kind\":");
+            append_string(output, lifecycle_payload_name(payload));
+            output.append(",\"data\":");
+            std::visit(
+                    [&output]<typename Payload>(const Payload &value) {
+                        output.push_back('{');
+                        if constexpr (std::same_as<Payload, StockSplitEvent>) {
+                            output.append(R"("new_units_numerator":)");
+                            append_integer(output, value.new_units_numerator);
+                            output.append(",\"old_units_denominator\":");
+                            append_integer(output, value.old_units_denominator);
+                            output.append(",\"cash_in_lieu_price_per_whole_unit\":");
+                            append_optional(output, value.cash_in_lieu_price_per_whole_unit, append_money);
+                            output.append(",\"cash_in_lieu_rounding\":");
+                            append_string(output, enum_name(value.cash_in_lieu_rounding,
+                                                            std::array<std::string_view, 4>{"toward_zero", "away_from_zero", "half_up", "half_even"}));
+                        } else if constexpr (std::same_as<Payload, CashDistributionEntitlementEvent>) {
+                            output.append(R"("eligible_position":)");
+                            append_lifecycle_signed_quantity(output, value.eligible_position);
+                            output.append(",\"amount_per_whole_unit\":");
+                            append_money(output, value.amount_per_whole_unit);
+                            output.append(",\"quantity_decimal_places\":");
+                            append_integer(output, value.quantity_decimal_places);
+                            output.append(",\"ex_at_ns\":");
+                            append_timestamp(output, value.ex_at);
+                            output.append(",\"record_at_ns\":");
+                            append_timestamp(output, value.record_at);
+                            output.append(",\"payable_at_ns\":");
+                            append_timestamp(output, value.payable_at);
+                            output.append(",\"rounding\":");
+                            append_string(output, enum_name(value.rounding,
+                                                            std::array<std::string_view, 4>{"toward_zero", "away_from_zero", "half_up", "half_even"}));
+                        } else if constexpr (std::same_as<Payload, CashDistributionPaymentEvent>) {
+                            output.append(R"("entitlement":)");
+                            append_lifecycle_key(output, value.entitlement);
+                        } else if constexpr (std::same_as<Payload, FuturesSettlementEvent>) {
+                            output.append(R"("official_settlement":)");
+                            append_price(output, value.official_settlement);
+                            output.append(",\"final_settlement\":");
+                            append_bool(output, value.final_settlement);
+                            output.append(",\"authoritative_variation\":");
+                            append_optional(output, value.authoritative_variation, append_money);
+                        } else if constexpr (std::same_as<Payload, PhysicalDeliveryCutoffEvent>) {
+                            output.append(R"("cutoff_at_ns":)");
+                            append_timestamp(output, value.cutoff_at);
+                        } else if constexpr (std::same_as<Payload, OptionExerciseEvent> ||
+                                             std::same_as<Payload, OptionAssignmentEvent>) {
+                            output.append(R"("contracts":)");
+                            append_quantity(output, value.contracts);
+                            output.append(",\"settlement_at_ns\":");
+                            append_timestamp(output, value.settlement_at);
+                            output.append(",\"due_legs\":");
+                            append_lifecycle_legs(output, value.due_legs);
+                        } else if constexpr (std::same_as<Payload, OptionExpirationEvent>) {
+                            output.append(R"("outcome":)");
+                            append_string(output, enum_name(value.outcome,
+                                                            std::array<std::string_view, 5>{"worthless", "exercised", "assigned", "cash_settled", "unresolved"}));
+                            output.append(",\"contracts\":");
+                            append_quantity(output, value.contracts);
+                            output.append(",\"settlement_at_ns\":");
+                            append_timestamp(output, value.settlement_at);
+                            output.append(",\"due_legs\":");
+                            append_lifecycle_legs(output, value.due_legs);
+                        } else if constexpr (std::same_as<Payload, LifecycleObligationSettlementEvent>) {
+                            output.append(R"("obligation":)");
+                            append_lifecycle_key(output, value.obligation);
+                        } else if constexpr (std::same_as<Payload, FxDeliverableSpotTradeEvent>) {
+                            output.append(R"("execution_id":)");
+                            append_identifier(output, value.execution_id);
+                            output.append(",\"value_at_ns\":");
+                            append_timestamp(output, value.value_at);
+                            output.append(",\"legs\":");
+                            append_lifecycle_cash_legs(output, value.legs);
+                        } else if constexpr (std::same_as<Payload, FxTomNextRolloverEvent>) {
+                            output.append(R"("obligation":)");
+                            append_lifecycle_key(output, value.obligation);
+                            output.append(",\"previous_value_date_ns\":");
+                            append_timestamp(output, value.previous_value_date);
+                            output.append(",\"next_value_date_ns\":");
+                            append_timestamp(output, value.next_value_date);
+                            output.append(",\"adjustment_legs\":");
+                            append_lifecycle_cash_legs(output, value.adjustment_legs);
+                        } else if constexpr (std::same_as<Payload, FxNdfFixingEvent>) {
+                            output.append(R"("fixing_rate":)");
+                            append_price(output, value.fixing_rate);
+                            output.append(",\"fixing_at_ns\":");
+                            append_timestamp(output, value.fixing_at);
+                        } else if constexpr (std::same_as<Payload, FxNdfSettlementEvent>) {
+                            output.append(R"("authoritative_amount":)");
+                            append_optional(output, value.authoritative_amount, append_money);
+                            output.append(",\"fixing\":");
+                            append_lifecycle_key(output, value.fixing);
+                        } else if constexpr (std::same_as<Payload, LifecycleCancellationEvent>) {
+                            output.append(R"("target":)");
+                            append_lifecycle_key(output, value.target);
+                        } else {
+                            static_assert(std::same_as<Payload, CustomLifecycleEvent>);
+                            output.append(R"("family_key":)");
+                            append_string(output, value.family_key);
+                            output.append(",\"normalized_payload\":");
+                            append_string(output, value.normalized_payload);
+                        }
+                        output.push_back('}');
+                    },
+                    payload);
+            output.push_back('}');
+        }
+
+        inline void append_common_accounting_facts(std::string &output,
+                                                   const RunCommittedFacts &facts) {
+            output.append("{\"orders\":");
+            append_sequence(output, facts.orders, append_order_record);
+            output.append(",\"executions\":");
+            append_sequence(output, facts.executions, append_execution_record);
             output.push_back('}');
         }
 
@@ -694,6 +1182,12 @@ namespace orvyquant {
         append_optional(output, view.initial_equity(), append_equity);
         output.append(",\"observations\":");
         append_sequence(output, view.observations(), append_equity);
+        output.append(R"(},"accounting":{"initial_account":)");
+        append_account_snapshot(output, view.initial_account());
+        output.append(",\"final_account\":");
+        append_account_snapshot(output, view.final_account());
+        output.append(",\"facts\":");
+        append_common_accounting_facts(output, view.committed_facts());
         output.append(R"(},"activity":{"accepted_orders":)");
         append_integer(output, view.committed_facts().orders.size());
         output.append(",\"executions\":");
@@ -811,7 +1305,8 @@ namespace orvyquant {
                 output.append(" side=");
                 append_string(output, name(position.position.side()));
                 output.append(" quantity=");
-                append_quantity(output, position.position.quantity());
+                append_quantity(output, position.position.quantity(),
+                                position.quantity_decimal_places);
                 output.push_back('\n');
             }
         }
