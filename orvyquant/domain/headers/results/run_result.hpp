@@ -6,6 +6,7 @@
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/instruments/instrument.hpp"
 #include "orvyquant/domain/headers/pricing/price.hpp"
+#include "orvyquant/domain/headers/results/run_result_facts.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -78,6 +79,40 @@ namespace orvyquant {
         Aborted,   ///< Replay stopped before completion and has a committed prefix.
     };
 
+    /// Availability of authoritative account and committed-fact snapshots.
+    enum class RunAccountingCaptureStatus : std::uint8_t {
+        NotProvided, ///< The replay used an equity-only observation provider.
+        Complete,    ///< Initial/final account snapshots and committed facts were captured.
+        Incomplete,  ///< Account or committed-fact capture failed; retained snapshots remain valid.
+    };
+
+    /// Whether the result recorder retained all requested observations and details.
+    enum class RunCaptureStatus : std::uint8_t {
+        Complete,   ///< Capture reached its boundary without provider or sink failure.
+        Incomplete, ///< A capture-side failure stopped new detail collection; retained records remain valid.
+    };
+
+    /// Stable fixed-size capture diagnostic; it does not change simulation completion.
+    enum class RunCaptureIssue : std::uint8_t {
+        None,
+        ScheduleFailed,
+        InvalidObservation,
+        ObservationProviderThrew,
+        InvalidAccountSnapshot,
+        AccountProviderThrew,
+        CommittedFactsProviderThrew,
+    };
+
+    /// Delivery state for the optional finalized-result sink.
+    enum class RunSinkDeliveryStatus : std::uint8_t { NotRequested,
+                                                      Delivered,
+                                                      Failed };
+
+    /// Fixed-size reason for a failed result-sink write.
+    enum class RunSinkIssue : std::uint8_t { None,
+                                             Rejected,
+                                             Threw };
+
     /// Outcome of the optional strategy finish hook, separate from replay completion.
     enum class FinishHookOutcome : std::uint8_t {
         NotConfigured, ///< The strategy has no finish hook.
@@ -85,6 +120,11 @@ namespace orvyquant {
         Succeeded,     ///< The finish hook returned normally.
         Failed,        ///< The finish hook threw; completed run facts remain valid.
     };
+
+    /// Typed reason a configured finish hook failed.
+    enum class FinishHookIssue : std::uint8_t { None,
+                                                StandardException,
+                                                NonStandardException };
 
     /// Location and explanation for an aborted simulation.
     struct RunFailure {
@@ -245,13 +285,22 @@ namespace orvyquant {
     /// Canonical owned result for one run, with an optional compile-time metric bundle.
     template <typename MetricBundle = std::tuple<>>
     struct RunResult {
-        RunMetadata metadata{};                                           ///< Run identity, interval, inputs, and assumptions.
-        SimulationCompletion completion{SimulationCompletion::Completed}; ///< Simulation outcome, independent of finish-hook outcome.
-        FinishHookOutcome finish_hook{FinishHookOutcome::NotConfigured};  ///< Hook outcome; failure does not erase completed facts.
-        std::optional<RunFailure> failure;                                ///< Required for an aborted simulation; absent for a completed one.
-        std::vector<EquityObservation> observations;                      ///< Selected samples; no market-event trace is implied.
-        std::vector<RunDiagnostic> diagnostics;                           ///< Run-level diagnostics, including finish-hook failures.
-        MetricBundle metrics{};                                           ///< Typed results; use a tuple for heterogeneous custom metric value shapes.
+        RunMetadata metadata{};                                                                 ///< Run identity, interval, inputs, and assumptions.
+        SimulationCompletion completion{SimulationCompletion::Completed};                       ///< Simulation outcome, independent of finish-hook outcome.
+        FinishHookOutcome finish_hook{FinishHookOutcome::NotConfigured};                        ///< Hook outcome; failure does not erase completed facts.
+        FinishHookIssue finish_hook_issue{FinishHookIssue::None};                               ///< Fixed-size finish-hook diagnostic.
+        std::optional<RunFailure> failure;                                                      ///< Required for an aborted simulation; absent for a completed one.
+        std::vector<EquityObservation> observations;                                            ///< Selected samples; no market-event trace is implied.
+        std::vector<RunDiagnostic> diagnostics;                                                 ///< Run-level diagnostics, including finish-hook failures.
+        RunCaptureStatus capture_status{RunCaptureStatus::Complete};                            ///< Capture completeness, separate from simulation completion.
+        RunCaptureIssue capture_issue{RunCaptureIssue::None};                                   ///< Safe fixed-size capture-side diagnostic.
+        RunSinkDeliveryStatus sink_delivery{RunSinkDeliveryStatus::NotRequested};               ///< Final result sink outcome.
+        RunSinkIssue sink_issue{RunSinkIssue::None};                                            ///< Stable sink failure detail.
+        RunAccountingCaptureStatus accounting_capture{RunAccountingCaptureStatus::NotProvided}; ///< Availability of account and audit facts.
+        std::optional<RunAccountSnapshot> initial_account;                                      ///< Authoritative opening account state, when provided.
+        std::optional<RunAccountSnapshot> final_account;                                        ///< Last committed account state, including an aborted prefix.
+        RunCommittedFacts committed_facts;                                                      ///< Accepted orders and posted accounting/lifecycle facts retained once.
+        MetricBundle metrics{};                                                                 ///< Typed results; use a tuple for heterogeneous custom metric value shapes.
 
         /// Checks the completion/failure relationship without changing the result.
         [[nodiscard]] bool has_consistent_completion() const noexcept {
@@ -288,6 +337,10 @@ namespace orvyquant {
         [[nodiscard]] const std::optional<RunFailure> &failure() const noexcept { return result_.get().failure; }
         /// Returns the finish-hook outcome independently of replay completion.
         [[nodiscard]] FinishHookOutcome finish_hook() const noexcept { return result_.get().finish_hook; }
+        /// Returns the typed reason for a finish-hook failure.
+        [[nodiscard]] FinishHookIssue finish_hook_issue() const noexcept {
+            return result_.get().finish_hook_issue;
+        }
         /// Returns the selected equity observations in capture order.
         [[nodiscard]] std::span<const EquityObservation> observations() const noexcept {
             return result_.get().observations;
@@ -295,6 +348,38 @@ namespace orvyquant {
         /// Returns immutable run diagnostics.
         [[nodiscard]] std::span<const RunDiagnostic> diagnostics() const noexcept {
             return result_.get().diagnostics;
+        }
+        /// Returns whether observation and detail capture completed.
+        [[nodiscard]] RunCaptureStatus capture_status() const noexcept {
+            return result_.get().capture_status;
+        }
+        /// Returns the stable capture-side issue code, if capture is incomplete.
+        [[nodiscard]] RunCaptureIssue capture_issue() const noexcept {
+            return result_.get().capture_issue;
+        }
+        /// Returns whether authoritative account state and committed facts were captured.
+        [[nodiscard]] RunAccountingCaptureStatus accounting_capture() const noexcept {
+            return result_.get().accounting_capture;
+        }
+        /// Returns the opening account snapshot, when the provider supplied one.
+        [[nodiscard]] const std::optional<RunAccountSnapshot> &initial_account() const noexcept {
+            return result_.get().initial_account;
+        }
+        /// Returns the latest committed account snapshot retained by the run.
+        [[nodiscard]] const std::optional<RunAccountSnapshot> &final_account() const noexcept {
+            return result_.get().final_account;
+        }
+        /// Returns immutable accepted orders and committed accounting facts.
+        [[nodiscard]] const RunCommittedFacts &committed_facts() const noexcept {
+            return result_.get().committed_facts;
+        }
+        /// Returns the independent result-sink delivery status.
+        [[nodiscard]] RunSinkDeliveryStatus sink_delivery() const noexcept {
+            return result_.get().sink_delivery;
+        }
+        /// Returns the stable failure reason for a requested sink write.
+        [[nodiscard]] RunSinkIssue sink_issue() const noexcept {
+            return result_.get().sink_issue;
         }
         /// Returns the immutable compile-time metric bundle.
         [[nodiscard]] const MetricBundle &metrics() const noexcept { return result_.get().metrics; }
