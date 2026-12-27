@@ -28,6 +28,7 @@ namespace orvyquant {
         BeforeCurrentTime,  ///< The event would precede the last delivered event.
         MutationInProgress, ///< A scheduler mutation is already active on the run thread.
         FeedMergeFailed,    ///< An input feed merge stopped; inspect its merge diagnostic.
+        OutsideRunInterval, ///< Captured replay attempted work after the explicit run end.
     };
 
     /**
