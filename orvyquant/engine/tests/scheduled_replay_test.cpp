@@ -215,6 +215,63 @@ namespace {
                outcome.result.observations.at(2).effective_at == opened + 10ns;
     }
 
+    /** @brief Aborts before delivering a historical event beyond run end. */
+    bool stops_result_capture_at_the_run_end() {
+        constexpr auto usd = static_cast<CurrencyId>(1);
+        constexpr auto end = opened + 10ns;
+        constexpr auto after_end = end + 1ns;
+        const EveryEffectiveTimestampObservationSchedule schedule;
+        const RunMetadata metadata{
+                .schema_version = 1,
+                .run_id = "capture-run-end-boundary",
+                .engine_version = "test",
+                .simulation_start = opened,
+                .simulation_end = end,
+                .reporting_currency = usd,
+                .strategy = {.name = "test-strategy", .version = "1", .configuration = ""},
+                .observation_schedule = EveryEffectiveTimestampObservationSchedule::descriptor(),
+                .policies = {},
+                .inputs = {},
+        };
+        constexpr std::array feed{observation(opened + 5ns, 100),
+                                  observation(after_end, 101)};
+        struct Provider {
+            CurrencyId currency;
+
+            [[nodiscard]] EquityObservation observe(const MarketTimestamp effective_at) const {
+                return {.effective_at = effective_at,
+                        .status = EquityObservationStatus::Incomplete,
+                        .reporting_equity = std::nullopt,
+                        .components = {{.kind = EquityComponentKind::Cash,
+                                        .instrument_id = std::nullopt,
+                                        .source_currency = currency,
+                                        .source_value = std::nullopt,
+                                        .reporting_value = std::nullopt,
+                                        .mark = std::nullopt,
+                                        .conversion = std::nullopt,
+                                        .diagnostic = "no account snapshot"}}};
+            }
+        };
+        std::size_t callbacks = 0;
+        const auto captured = replay_scheduled_with_result_capture(
+                feed, [&](const ReplayEvent &, const ReplayContext &) { ++callbacks; }, metadata,
+                schedule, Provider{usd});
+        if (!captured) {
+            return false;
+        }
+        const auto &outcome = captured.value();
+        const auto *const failure = outcome.replay_failure.has_value()
+                                            ? std::get_if<ReplayScheduleError>(
+                                                      &*outcome.replay_failure)
+                                            : nullptr;
+        return callbacks == 1 && failure != nullptr &&
+               *failure == ReplayScheduleError::OutsideRunInterval &&
+               outcome.result.completion == SimulationCompletion::Aborted &&
+               outcome.result.failure && outcome.result.failure->effective_at == after_end &&
+               outcome.result.observations.size() == 1 &&
+               outcome.result.observations.at(0).effective_at == opened + 5ns;
+    }
+
     /** @brief A callback exception returns an aborted result with prior samples. */
     bool preserves_observation_prefix_when_callback_throws() {
         constexpr auto usd = static_cast<CurrencyId>(1);
@@ -303,7 +360,12 @@ namespace {
                         .status = EquityObservationStatus::Incomplete,
                         .reporting_equity = std::nullopt,
                         .components = {{.kind = EquityComponentKind::Cash,
+                                        .instrument_id = std::nullopt,
                                         .source_currency = currency,
+                                        .source_value = std::nullopt,
+                                        .reporting_value = std::nullopt,
+                                        .mark = std::nullopt,
+                                        .conversion = std::nullopt,
                                         .diagnostic = "no cash snapshot"}}};
             }
         };
@@ -742,6 +804,7 @@ int main() {
         return 1;
     }
     if (!captures_interval_checkpoints_during_scheduled_replay() ||
+        !stops_result_capture_at_the_run_end() ||
         !preserves_observation_prefix_when_callback_throws() ||
         !reports_the_rejected_historical_event_location()) {
         std::fputs("Scheduled replay broke result capture boundaries\n", stderr);
