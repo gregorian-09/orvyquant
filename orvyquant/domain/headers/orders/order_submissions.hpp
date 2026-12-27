@@ -750,6 +750,22 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Visits every accepted order in order-ID sequence.
+         * @tparam Visitor Non-mutating callable receiving submission key and order state.
+         * @param visitor Called for live and terminal orders in acceptance order.
+         *
+         * The visitor must not mutate this registry. A result snapshot owns
+         * copies if it needs them after the callback returns.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const OrderSubmissionId &, const WorkingOrder &>
+        void visit_orders(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
+            for (std::size_t index = 0; index < orders_.size(); ++index) {
+                std::invoke(visitor, order_submission_ids_.at(index), orders_.at(index));
+            }
+        }
+
+        /**
          * @brief Visits live orders in acceptance order without scanning closed history.
          * @tparam Visitor Non-mutating callable receiving submission identity and order.
          * @param visitor Called once for each nonterminal order.
