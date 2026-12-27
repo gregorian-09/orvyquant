@@ -813,12 +813,186 @@ namespace orvyquant {
             output.push_back('}');
         }
 
+        inline void append_lifecycle_event(std::string &output, const InstrumentLifecycleEvent &event) {
+            output.append("{\"key\":");
+            append_lifecycle_key(output, event.envelope.key);
+            output.append(",\"terms_instrument_id\":");
+            append_identifier(output, event.envelope.terms_instrument_id);
+            output.append(",\"revision_action\":");
+            append_string(output, enum_name(event.envelope.action,
+                                            std::array<std::string_view, 4>{"original", "correction", "cancellation", "superseding"}));
+            output.append(",\"affected_instruments\":");
+            append_sequence(output, event.envelope.affected_instruments,
+                            [](std::string &target, const InstrumentId id) {
+                                append_identifier(target, id);
+                            });
+            output.append(",\"known_at_ns\":");
+            append_timestamp(output, event.envelope.known_at);
+            output.append(",\"effective_at_ns\":");
+            append_timestamp(output, event.envelope.effective_at);
+            output.append(",\"supersedes\":");
+            append_optional(output, event.envelope.supersedes, append_lifecycle_key);
+            output.append(",\"payload\":");
+            append_lifecycle_payload(output, event.payload);
+            output.push_back('}');
+        }
+
+        inline void append_lifecycle_position_adjustment(std::string &output,
+                                                         const LifecyclePositionAdjustment &adjustment) {
+            output.append("{\"instrument_id\":");
+            append_identifier(output, adjustment.instrument_id);
+            output.append(",\"direction\":");
+            append_string(output, name(adjustment.direction));
+            output.append(",\"quantity\":");
+            append_quantity(output, adjustment.quantity);
+            output.push_back('}');
+        }
+
+        inline void append_lifecycle_cash_adjustment(std::string &output,
+                                                     const LifecycleCashAdjustment &adjustment) {
+            append_money(output, adjustment.amount);
+        }
+
+        inline void append_receivable_mutation(std::string &output,
+                                               const LifecycleReceivableMutation &mutation) {
+            std::visit(
+                    [&output]<typename Mutation>(const Mutation &value) {
+                        output.push_back('{');
+                        if constexpr (std::same_as<Mutation, CreateLifecycleReceivable>) {
+                            output.append(R"("kind":"create","id":)");
+                            append_lifecycle_key(output, value.id);
+                            output.append(",\"amount\":");
+                            append_money(output, value.amount);
+                            output.append(",\"due_at_ns\":");
+                            append_timestamp(output, value.due_at);
+                        } else if constexpr (std::same_as<Mutation, AdjustLifecycleReceivable>) {
+                            output.append(R"("kind":"adjust","id":)");
+                            append_lifecycle_key(output, value.id);
+                            output.append(",\"delta\":");
+                            append_money(output, value.delta);
+                        } else {
+                            output.append(std::same_as<Mutation, CancelLifecycleReceivable>
+                                                  ? R"("kind":"cancel","id":)"
+                                                  : R"("kind":"pay","id":)");
+                            append_lifecycle_key(output, value.id);
+                        }
+                        output.push_back('}');
+                    },
+                    mutation);
+        }
+
+        inline void append_due_obligation(std::string &output, const LifecycleDueObligation &obligation) {
+            output.append("{\"due_at_ns\":");
+            append_timestamp(output, obligation.due_at);
+            output.append(",\"legs\":");
+            append_lifecycle_legs(output, obligation.legs);
+            output.push_back('}');
+        }
+
+        inline void append_due_obligation(std::string &output, const MarketTimestamp due_at,
+                                          const std::vector<LifecycleSettlementLeg> &legs) {
+            output.append("{\"due_at_ns\":");
+            append_timestamp(output, due_at);
+            output.append(",\"legs\":");
+            append_lifecycle_legs(output, legs);
+            output.push_back('}');
+        }
+
+        inline void append_obligation_mutation(std::string &output,
+                                               const LifecycleObligationMutation &mutation) {
+            std::visit(
+                    [&output]<typename Mutation>(const Mutation &value) {
+                        output.push_back('{');
+                        if constexpr (std::same_as<Mutation, CreateLifecycleObligation>) {
+                            output.append(R"("kind":"create","id":)");
+                            append_lifecycle_key(output, value.id);
+                            output.append(",\"balance\":");
+                            append_due_obligation(output, value.due_at, value.legs);
+                        } else if constexpr (std::same_as<Mutation, SettleLifecycleObligation>) {
+                            output.append(R"("kind":"settle","id":)");
+                            append_lifecycle_key(output, value.id);
+                        } else if constexpr (std::same_as<Mutation, RollLifecycleObligation>) {
+                            output.append(R"("kind":"roll","id":)");
+                            append_lifecycle_key(output, value.id);
+                            output.append(",\"previous_due_at_ns\":");
+                            append_timestamp(output, value.previous_due_at);
+                            output.append(",\"next_due_at_ns\":");
+                            append_timestamp(output, value.next_due_at);
+                        } else {
+                            output.append(R"("kind":"amend","id":)");
+                            append_lifecycle_key(output, value.id);
+                            output.append(",\"expected_due_at_ns\":");
+                            append_timestamp(output, value.expected_due_at);
+                            output.append(",\"replacement\":");
+                            append_optional(output, value.replacement,
+                                            [](std::string &target,
+                                               const LifecycleDueObligation &replacement) {
+                                                append_due_obligation(target, replacement);
+                                            });
+                        }
+                        output.push_back('}');
+                    },
+                    mutation);
+        }
+
+        inline void append_lifecycle_plan(std::string &output, const LifecyclePostingPlan &plan) {
+            output.append("{\"positions\":");
+            append_sequence(output, plan.positions, append_lifecycle_position_adjustment);
+            output.append(",\"cash\":");
+            append_sequence(output, plan.cash, append_lifecycle_cash_adjustment);
+            output.append(",\"receivables\":");
+            append_sequence(output, plan.receivables, append_receivable_mutation);
+            output.append(",\"obligations\":");
+            append_sequence(output, plan.obligations, append_obligation_mutation);
+            output.push_back('}');
+        }
+
+        inline void append_lifecycle_record(std::string &output, const RunLifecycleRecord &record) {
+            output.append("{\"event\":");
+            append_lifecycle_event(output, record.event);
+            output.append(",\"applied_at_ns\":");
+            append_timestamp(output, record.applied_at);
+            output.append(",\"plan\":");
+            append_lifecycle_plan(output, record.plan);
+            output.push_back('}');
+        }
+
+        inline void append_outstanding_receivable(std::string &output,
+                                                  const RunOutstandingReceivable &receivable) {
+            output.append("{\"id\":");
+            append_lifecycle_key(output, receivable.id);
+            output.append(",\"amount\":");
+            append_money(output, receivable.balance.amount);
+            output.append(",\"due_at_ns\":");
+            append_timestamp(output, receivable.balance.due_at);
+            output.push_back('}');
+        }
+
+        inline void append_outstanding_obligation(std::string &output,
+                                                  const RunOutstandingObligation &obligation) {
+            output.append("{\"id\":");
+            append_lifecycle_key(output, obligation.id);
+            output.append(",\"balance\":");
+            append_due_obligation(output, obligation.balance);
+            output.push_back('}');
+        }
+
         inline void append_common_accounting_facts(std::string &output,
                                                    const RunCommittedFacts &facts) {
             output.append("{\"orders\":");
             append_sequence(output, facts.orders, append_order_record);
             output.append(",\"executions\":");
             append_sequence(output, facts.executions, append_execution_record);
+            output.append(",\"lifecycle_fees\":");
+            append_sequence(output, facts.lifecycle_fees, append_lifecycle_fee_record);
+            output.append(",\"cash_transfers\":");
+            append_sequence(output, facts.cash_transfers, append_cash_posting);
+            output.append(",\"lifecycle_events\":");
+            append_sequence(output, facts.lifecycle_events, append_lifecycle_record);
+            output.append(",\"open_receivables\":");
+            append_sequence(output, facts.open_receivables, append_outstanding_receivable);
+            output.append(",\"open_obligations\":");
+            append_sequence(output, facts.open_obligations, append_outstanding_obligation);
             output.push_back('}');
         }
 
