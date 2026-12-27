@@ -67,6 +67,33 @@ namespace orvyquant {
         return cash_.try_emplace(opening.currency_id(), opening).second;
     }
 
+    Result<CashTransferPostingStatus, TradePostingError>
+    PortfolioLedger::apply_cash_transfer(const CashPosting &posting) {
+        using Outcome = Result<CashTransferPostingStatus, TradePostingError>;
+        if (std::this_thread::get_id() != owner_) {
+            return Outcome::failure(LedgerError::WrongThread);
+        }
+        if (mutation_active_) {
+            return Outcome::failure(LedgerError::MutationInProgress);
+        }
+        const MutationGuard guard{mutation_active_};
+        const auto *const transfer_id = std::get_if<CashTransferId>(&posting.source);
+        if (transfer_id == nullptr || static_cast<std::uint64_t>(*transfer_id) == 0) {
+            return Outcome::failure(LedgerError::InvalidCashTransferIdentity);
+        }
+        const auto balance = cash_.find(posting.amount.currency_id());
+        if (balance == cash_.end()) {
+            return Outcome::failure(LedgerError::CashBalanceMissing);
+        }
+        auto updated = balance->second;
+        if (const auto applied = updated.apply_posting(posting); !applied) {
+            return Outcome::failure(applied.error());
+        }
+        cash_transfers_.push_back(posting);
+        balance->second = updated;
+        return Outcome::success(CashTransferPostingStatus::Applied);
+    }
+
     std::optional<Money> PortfolioLedger::cash(const CurrencyId currency_id) const noexcept {
         if (std::this_thread::get_id() != owner_) {
             return std::nullopt;
@@ -496,7 +523,8 @@ namespace orvyquant {
         }
 
         std::map<LifecycleEventKey, PostedLifecycleEvent> staged_history;
-        staged_history.emplace(key, PostedLifecycleEvent{.event = event, .plan = plan});
+        staged_history.emplace(key, PostedLifecycleEvent{
+                .event = event, .applied_at = applied_at, .plan = plan});
 
         for (const auto &[currency, balance] : staged_cash) {
             cash_.find(currency)->second = balance;
