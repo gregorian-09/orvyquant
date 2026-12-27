@@ -2,6 +2,7 @@
 #define ORVYQUANT_DOMAIN_REPLAY_EVENT_HPP
 
 #include "orvyquant/domain/headers/accounting/fee_posting.hpp"
+#include "orvyquant/domain/headers/accounting/cash_posting.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/market_data/bar_event.hpp"
@@ -20,7 +21,7 @@
 namespace orvyquant {
 
     /// Payloads carried by replay envelopes; internal controls are not strategy callbacks.
-    using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate,
+    using ReplayPayload = std::variant<MarketEvent, BarEvent, Fill, OrderUpdate, CashPosting,
                                        BarOpenEvent, FeePosting, QuoteEvent, TradePrintEvent,
                                        DepthFrame, LifecycleReplayEvent, OrderCancelReport,
                                        ReplayControlEvent>;
@@ -118,6 +119,10 @@ namespace orvyquant {
         }
 
         static constexpr MarketTimestamp earliest_delivery(const FeePosting& event) noexcept {
+            return event.posting_time;
+        }
+
+        static constexpr MarketTimestamp earliest_delivery(const CashPosting& event) noexcept {
             return event.posting_time;
         }
 
