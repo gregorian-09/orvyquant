@@ -277,7 +277,15 @@ namespace {
                 std::pair{"missing conversion retained", result.observations.at(1).status == EquityObservationStatus::Incomplete &&
                                                                  !result.observations.at(1).reporting_equity},
                 std::pair{"order fact", result.committed_facts.orders.size() == 1},
+                std::pair{"order unit scales", result.committed_facts.orders.size() == 1 &&
+                                                       result.committed_facts.orders.at(0).price_scale &&
+                                                       result.committed_facts.orders.at(0).price_scale->decimal_places() == 2 &&
+                                                       result.committed_facts.orders.at(0).quantity_decimal_places == 0},
                 std::pair{"execution fact", result.committed_facts.executions.size() == 1},
+                std::pair{"execution unit scales", result.committed_facts.executions.size() == 1 &&
+                                                           result.committed_facts.executions.at(0).price_scale &&
+                                                           result.committed_facts.executions.at(0).price_scale->decimal_places() == 2 &&
+                                                           result.committed_facts.executions.at(0).quantity_decimal_places == 0},
                 std::pair{"fee fact", result.committed_facts.executions.size() == 1 &&
                                               result.committed_facts.executions.at(0).fees.size() == 1},
                 std::pair{"lifecycle fact", result.committed_facts.lifecycle_events.size() == 1 &&
@@ -292,7 +300,8 @@ namespace {
                                                final_jpy->amount.scaled_units() == 700},
                 std::pair{"final position", result.final_account &&
                                                     final_position != result.final_account->positions.end() &&
-                                                    final_position->position.quantity().scaled_units() == 2},
+                                                    final_position->position.quantity().scaled_units() == 2 &&
+                                                    final_position->quantity_decimal_places == 0},
                 std::pair{"sink saw result", sink_observations == result.observations.size() && sink_orders == 1},
                 std::pair{"capture complete", result.capture_status == RunCaptureStatus::Complete},
                 std::pair{"sink rejection retained", result.sink_delivery == RunSinkDeliveryStatus::Failed &&

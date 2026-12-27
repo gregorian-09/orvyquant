@@ -8,12 +8,16 @@
 #include "orvyquant/domain/headers/accounting/position.hpp"
 #include "orvyquant/domain/headers/common/currency_id.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
+#include "orvyquant/domain/headers/common/quantity.hpp"
 #include "orvyquant/domain/headers/execution/fill.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_lifecycle.hpp"
 #include "orvyquant/domain/headers/orders/order_submission_id.hpp"
 #include "orvyquant/domain/headers/orders/working_order.hpp"
+#include "orvyquant/domain/headers/pricing/price.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <ranges>
 #include <vector>
 
@@ -27,8 +31,9 @@ namespace orvyquant {
 
     /// One net position in an authoritative account snapshot.
     struct RunPositionBalance {
-        InstrumentId instrument_id; ///< Catalog identity of the position.
-        Position position;          ///< Direction and quantity in adapter-supplied units.
+        InstrumentId instrument_id;                          ///< Catalog identity of the position.
+        Position position;                                   ///< Direction and quantity in adapter-supplied units.
+        std::optional<std::uint8_t> quantity_decimal_places; ///< Scale used by the active instrument terms.
     };
 
     /// Authoritative settled cash and positions at one simulation boundary.
@@ -55,6 +60,8 @@ namespace orvyquant {
                 const auto side = entry.position.side();
                 const auto quantity = entry.position.quantity().scaled_units();
                 if (entry.position.instrument_id() != entry.instrument_id ||
+                    (entry.quantity_decimal_places &&
+                     *entry.quantity_decimal_places > max_quantity_decimal_places) ||
                     (quantity == 0 && side != PositionSide::Flat) ||
                     (quantity != 0 && side != PositionSide::Long &&
                      side != PositionSide::Short) ||
@@ -68,15 +75,19 @@ namespace orvyquant {
 
     /// Final accepted-order state retained for run audit and reporting.
     struct RunOrderRecord {
-        OrderSubmissionId submission_id{}; ///< Idempotency identity that created the order.
-        WorkingOrder order;                ///< Final accepted order state, including terminal status.
+        OrderSubmissionId submission_id{};                   ///< Idempotency identity that created the order.
+        WorkingOrder order;                                  ///< Final accepted order state, including terminal status.
+        std::optional<PriceScale> price_scale;               ///< Price scale active when the order was accepted.
+        std::optional<std::uint8_t> quantity_decimal_places; ///< Quantity scale active when the order was accepted.
     };
 
     /// One committed execution with its trade cash and execution-time fees.
     struct RunExecutionRecord {
-        Fill fill;                    ///< Accepted execution identity and payload.
-        CashPosting cash_posting;     ///< Signed trade cash committed with the fill.
-        std::vector<FeePosting> fees; ///< Fees and rebates committed with the fill.
+        Fill fill;                                           ///< Accepted execution identity and payload.
+        CashPosting cash_posting;                            ///< Signed trade cash committed with the fill.
+        std::vector<FeePosting> fees;                        ///< Fees and rebates committed with the fill.
+        std::optional<PriceScale> price_scale;               ///< Price scale active at execution time.
+        std::optional<std::uint8_t> quantity_decimal_places; ///< Quantity scale active at execution time.
     };
 
     /// One committed instrument-lifecycle transition and its applied posting plan.

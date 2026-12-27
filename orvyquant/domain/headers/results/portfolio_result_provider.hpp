@@ -3,6 +3,7 @@
 
 #include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
 #include "orvyquant/domain/headers/orders/order_submissions.hpp"
+#include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 #include "orvyquant/domain/headers/results/run_result_facts.hpp"
 #include "orvyquant/domain/headers/results/run_result.hpp"
 
@@ -31,11 +32,14 @@ namespace orvyquant {
      * @param ledger Authoritative account ledger owned by the replay thread.
      * @param orders Accepted-order registry owned by the replay thread.
      * @param valuation_provider Caller-selected mark and conversion provider.
+     * @param include_external_orders Whether committed facts include `orders`.
+     * @param terms Optional point-in-time terms used to capture instrument scales.
      *
-     * The referenced ledger and order registry must outlive this provider and
-     * be accessed on their owning run thread. Returned snapshots own their
-     * values. Provider methods may throw allocation errors; a wrong-thread
-     * visit throws std::logic_error.
+     * The referenced ledger, order registry, and optional terms catalog must
+     * outlive this provider. The ledger and registry are accessed on their
+     * owning run thread. Returned snapshots own their values. Provider methods
+     * may throw allocation errors; a wrong-thread ledger visit throws
+     * std::logic_error.
      */
     template <typename ValuationProvider>
         requires std::move_constructible<ValuationProvider> &&
@@ -50,13 +54,15 @@ namespace orvyquant {
          * @param orders Caller-owned order registry included when requested.
          * @param valuation_provider Read-only marks and conversion policy.
          * @param include_external_orders Whether committed facts include `orders`.
+         * @param terms Optional point-in-time catalog used to capture instrument scales.
          */
         PortfolioRunResultProvider(const PortfolioLedger &ledger, const OrderSubmissions &orders,
                                    ValuationProvider valuation_provider,
-                                   const bool include_external_orders = true)
+                                   const bool include_external_orders = true,
+                                   const InstrumentTermsCatalog *terms = nullptr)
             : ledger_{std::cref(ledger)}, orders_{std::cref(orders)},
               valuation_provider_{std::move(valuation_provider)},
-              include_external_orders_{include_external_orders} {}
+              include_external_orders_{include_external_orders}, terms_{terms} {}
 
         /// Returns the caller-selected equity observation for this exact time.
         [[nodiscard]] EquityObservation observe(const MarketTimestamp effective_at) const {
@@ -76,7 +82,7 @@ namespace orvyquant {
             const bool positions_visited = ledger_.get().visit_positions(
                     [&](const InstrumentId instrument_id, const Position &position) {
                         snapshot.positions.push_back(RunPositionBalance{
-                                .instrument_id = instrument_id, .position = position});
+                                .instrument_id = instrument_id, .position = position, .quantity_decimal_places = quantity_scale(instrument_id, effective_at)});
                     });
             if (!cash_visited || !positions_visited) {
                 throw std::logic_error("portfolio snapshot requested outside the ledger owner thread");
@@ -88,19 +94,29 @@ namespace orvyquant {
         [[nodiscard]] RunCommittedFacts committed_facts() const {
             RunCommittedFacts facts;
             if (include_external_orders_) {
-                orders_.get().visit_orders(
-                        [&](const OrderSubmissionId &submission_id, const WorkingOrder &order) {
+                orders_.get().visit_orders_with_acceptance(
+                        [&](const OrderSubmissionId &submission_id, const WorkingOrder &order,
+                            const std::optional<MarketTimestamp> &accepted_at) {
+                            const auto scales = accepted_at
+                                                        ? instrument_scales(order.request().instrument_id(), *accepted_at)
+                                                        : std::nullopt;
                             facts.orders.push_back(RunOrderRecord{
-                                    .submission_id = submission_id, .order = order});
+                                    .submission_id = submission_id, .order = order, .price_scale = scales ? std::optional<PriceScale>{scales->price_scale} : std::nullopt, .quantity_decimal_places = scales ? std::optional<std::uint8_t>{scales->quantity_decimal_places} : std::nullopt});
                         });
             }
             if (!ledger_.get().visit_posted_trades(
                         [&](const Fill &fill, const CashPosting &posting,
                             const std::span<const FeePosting> fees) {
+                            const auto scales = instrument_scales(fill.instrument_id(), fill.executed_at());
                             facts.executions.push_back(RunExecutionRecord{
                                     .fill = fill,
                                     .cash_posting = posting,
-                                    .fees = std::vector<FeePosting>(fees.begin(), fees.end())});
+                                    .fees = std::vector<FeePosting>(fees.begin(), fees.end()),
+                                    .price_scale = scales ? std::optional<PriceScale>{scales->price_scale}
+                                                          : std::nullopt,
+                                    .quantity_decimal_places = scales
+                                                                       ? std::optional<std::uint8_t>{scales->quantity_decimal_places}
+                                                                       : std::nullopt});
                         })) {
                 throw std::logic_error("trade history requested outside the ledger owner thread");
             }
@@ -148,10 +164,37 @@ namespace orvyquant {
         }
 
     private:
+        struct InstrumentScales {
+            PriceScale price_scale;
+            std::uint8_t quantity_decimal_places;
+        };
+
+        [[nodiscard]] std::optional<InstrumentScales> instrument_scales(
+                const InstrumentId instrument_id, const MarketTimestamp at) const {
+            if (terms_ == nullptr) {
+                return std::nullopt;
+            }
+            const auto selected = terms_->find(instrument_id, at, at);
+            if (!selected) {
+                return std::nullopt;
+            }
+            const auto &common = selected.value()->terms;
+            return InstrumentScales{.price_scale = common.price_scale,
+                                    .quantity_decimal_places = common.quantity_decimal_places};
+        }
+
+        [[nodiscard]] std::optional<std::uint8_t> quantity_scale(
+                const InstrumentId instrument_id, const MarketTimestamp at) const {
+            const auto scales = instrument_scales(instrument_id, at);
+            return scales ? std::optional<std::uint8_t>{scales->quantity_decimal_places}
+                          : std::nullopt;
+        }
+
         std::reference_wrapper<const PortfolioLedger> ledger_;
         std::reference_wrapper<const OrderSubmissions> orders_;
         ValuationProvider valuation_provider_;
         bool include_external_orders_;
+        const InstrumentTermsCatalog *terms_{};
     };
 
 } // namespace orvyquant

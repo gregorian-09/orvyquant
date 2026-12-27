@@ -395,7 +395,7 @@ namespace orvyquant {
             }
 
             const auto entry = submissions_.emplace_hint(position, id,
-                                                         Submission{.request = request, .original_request = source_request, .order_id = std::nullopt, .rejection_error = std::nullopt});
+                                                         Submission{.request = request, .original_request = source_request, .order_id = std::nullopt, .rejection_error = std::nullopt, .accepted_at = std::nullopt});
             auto &submission = entry->second;
             active_key_ = id;
             try {
@@ -432,6 +432,7 @@ namespace orvyquant {
                         throw;
                     }
                     submission.order_id = next_id;
+                    submission.accepted_at = accepted_at;
                 }
                 active_key_.reset();
                 return Outcome::success({submission.order_id, true});
@@ -475,7 +476,8 @@ namespace orvyquant {
                                                    Submission{.request = request,
                                                               .original_request = source_request,
                                                               .order_id = std::nullopt,
-                                                              .rejection_error = std::nullopt});
+                                                              .rejection_error = std::nullopt,
+                                                              .accepted_at = std::nullopt});
             entry->second.rejection_error = reason;
             return Outcome::failure(reason);
         }
@@ -766,6 +768,25 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Visits accepted orders with their recorded acceptance time.
+         * @tparam Visitor Non-mutating callable receiving key, order, and optional acceptance time.
+         * @param visitor Called once per accepted order in acceptance order.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const OrderSubmissionId &, const WorkingOrder &,
+                                    const std::optional<MarketTimestamp> &>
+        void visit_orders_with_acceptance(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
+            for (std::size_t index = 0; index < orders_.size(); ++index) {
+                const auto &submission_id = order_submission_ids_.at(index);
+                const auto submission = submissions_.find(submission_id);
+                if (submission == submissions_.end()) {
+                    continue;
+                }
+                std::invoke(visitor, submission_id, orders_.at(index), submission->second.accepted_at);
+            }
+        }
+
+        /**
          * @brief Visits live orders in acceptance order without scanning closed history.
          * @tparam Visitor Non-mutating callable receiving submission identity and order.
          * @param visitor Called once for each nonterminal order.
@@ -971,6 +992,7 @@ namespace orvyquant {
             OrderRequest original_request;
             std::optional<OrderId> order_id;
             std::optional<OrderSubmissionError> rejection_error;
+            std::optional<MarketTimestamp> accepted_at;
         };
 
         [[nodiscard]] static bool same_request(const OrderRequest &left,

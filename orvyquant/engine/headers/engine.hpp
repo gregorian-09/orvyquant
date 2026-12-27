@@ -6325,7 +6325,7 @@ namespace orvyquant {
         const auto run_end = metadata.simulation_end;
         std::vector<RunOrderRecord> replay_order_records;
         bool replay_orders_captured = false;
-        auto provider = Provider{ledger, orders, std::move(valuation_provider), false};
+        auto provider = Provider{ledger, orders, std::move(valuation_provider), false, &terms};
         auto created = Capture::create(std::move(metadata), std::move(schedule),
                                        std::move(provider));
         if (!created) {
@@ -6363,15 +6363,26 @@ namespace orvyquant {
 
         std::optional<AccountingReplayError> replay_failure;
         std::optional<RunFailure> callback_failure;
-        const auto capture_replay_orders = [&replay_order_records, &replay_orders_captured](
+        const auto capture_replay_orders = [&replay_order_records, &replay_orders_captured, &terms](
                                                    const OrderSubmissions &replay_orders) {
             replay_orders_captured = true;
             replay_order_records.clear();
-            replay_orders.visit_orders(
-                    [&replay_order_records](const OrderSubmissionId &submission_id,
-                                            const WorkingOrder &order) {
+            replay_orders.visit_orders_with_acceptance(
+                    [&replay_order_records, &terms](const OrderSubmissionId &submission_id,
+                                                    const WorkingOrder &order,
+                                                    const std::optional<MarketTimestamp> &accepted_at) {
+                        std::optional<PriceScale> price_scale;
+                        std::optional<std::uint8_t> quantity_scale;
+                        if (accepted_at) {
+                            const auto selected = terms.find(order.request().instrument_id(),
+                                                             *accepted_at, *accepted_at);
+                            if (selected) {
+                                price_scale = selected.value()->terms.price_scale;
+                                quantity_scale = selected.value()->terms.quantity_decimal_places;
+                            }
+                        }
                         replay_order_records.push_back(RunOrderRecord{
-                                .submission_id = submission_id, .order = order});
+                                .submission_id = submission_id, .order = order, .price_scale = price_scale, .quantity_decimal_places = quantity_scale});
                     });
         };
         try {
