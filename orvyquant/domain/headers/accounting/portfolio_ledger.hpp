@@ -38,6 +38,9 @@ namespace orvyquant {
     enum class OrderLifecycleFeePostingStatus : std::uint8_t { Applied,
                                                                AlreadyApplied };
 
+    /// Result of recording one external deposit or withdrawal posting.
+    enum class CashTransferPostingStatus : std::uint8_t { Applied };
+
     /// Fees prepared for one lifecycle event within a larger atomic transition.
     struct OrderLifecycleFeePostingBatch {
         OrderLifecycleFeeEventId id;  ///< Stable identity for this lifecycle event.
@@ -56,6 +59,7 @@ namespace orvyquant {
         FeeOrderMismatch,                  ///< A fee posting identifies a different order than the fill.
         FeePostingTimeMismatch,            ///< The fee is not posted at its declared effective time.
         CashBalanceMissing,                ///< The ledger has no balance in the posting currency.
+        InvalidCashTransferIdentity,       ///< An external cash posting lacks a nonzero transfer identity.
         ConflictingLifecycleRevision,      ///< A lifecycle identity was reused with different event or postings.
         ConflictingOrderLifecycleFeeEvent, ///< A fee event identity was reused with different postings.
         FeeAttributionMismatch,            ///< A fee posting does not identify its lifecycle event's order or submission.
@@ -131,6 +135,144 @@ namespace orvyquant {
             }
             return true;
         }
+
+        /**
+         * @brief Visits committed trades and their execution-time cash and fees.
+         * @tparam Visitor Callable receiving a fill, cash posting, and fee span.
+         * @param visitor Read-only callback invoked in execution-ID order.
+         * @return False when called outside the ledger owner thread.
+         *
+         * The visitor must not mutate this ledger. The fee span is borrowed and
+         * valid only for the duration of the callback.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const Fill &, const CashPosting &,
+                                    std::span<const FeePosting>>
+        [[nodiscard]] bool visit_posted_trades(Visitor &&visitor) const {
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &[execution_id, trade] : trades_) {
+                static_cast<void>(execution_id);
+                std::invoke(visitor, trade.fill, trade.posting,
+                            std::span<const FeePosting>{trade.fees});
+            }
+            return true;
+        }
+
+        /**
+         * @brief Visits committed lifecycle revisions and their posting plans.
+         * @tparam Visitor Callable receiving the source event, applied time, and plan.
+         * @param visitor Read-only callback invoked in lifecycle-key order.
+         * @return False when called outside the ledger owner thread.
+         * @note The visitor must not mutate this ledger.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const InstrumentLifecycleEvent &,
+                                    const MarketTimestamp &, const LifecyclePostingPlan &>
+        [[nodiscard]] bool visit_lifecycle_history(Visitor &&visitor) const {
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &[key, record] : lifecycle_history_) {
+                static_cast<void>(key);
+                std::invoke(visitor, record.event, record.applied_at, record.plan);
+            }
+            return true;
+        }
+
+        /**
+         * @brief Visits committed fees for accepted and rejected order lifecycle events.
+         * @tparam Visitor Callable receiving identity, effective time, and borrowed fees.
+         * @param visitor Read-only callback invoked in event-ID order.
+         * @return False when called outside the ledger owner thread.
+         * @note The visitor must not mutate this ledger.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const OrderLifecycleFeeEventId &,
+                                    const MarketTimestamp &, std::span<const FeePosting>>
+        [[nodiscard]] bool visit_order_lifecycle_fee_history(Visitor &&visitor) const {
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &[id, record] : order_lifecycle_fee_history_) {
+                std::invoke(visitor, id, record.effective_at,
+                            std::span<const FeePosting>{record.fees});
+            }
+            return true;
+        }
+
+        /**
+         * @brief Visits committed external deposits and withdrawals.
+         * @tparam Visitor Callable receiving the immutable cash posting.
+         * @param visitor Read-only callback invoked in transfer-ID order.
+         * @return False when called outside the ledger owner thread.
+         * @note The visitor must not mutate this ledger.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const CashPosting &>
+        [[nodiscard]] bool visit_cash_transfers(Visitor &&visitor) const {
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &posting : cash_transfers_) {
+                std::invoke(visitor, posting);
+            }
+            return true;
+        }
+
+        /**
+         * @brief Visits unsettled lifecycle receivables retained by the ledger.
+         * @tparam Visitor Callable receiving lifecycle identity and balance.
+         * @param visitor Read-only callback invoked in lifecycle-key order.
+         * @return False when called outside the ledger owner thread.
+         * @note The visitor must not mutate this ledger.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const LifecycleEventKey &,
+                                    const LifecycleReceivableBalance &>
+        [[nodiscard]] bool visit_open_receivables(Visitor &&visitor) const {
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &[id, balance] : receivables_) {
+                std::invoke(visitor, id, balance);
+            }
+            return true;
+        }
+
+        /**
+         * @brief Visits unsettled delivery and currency obligations.
+         * @tparam Visitor Callable receiving lifecycle identity and remaining legs.
+         * @param visitor Read-only callback invoked in lifecycle-key order.
+         * @return False when called outside the ledger owner thread.
+         * @note The visitor must not mutate this ledger.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const LifecycleEventKey &,
+                                    const LifecycleDueObligation &>
+        [[nodiscard]] bool visit_open_obligations(Visitor &&visitor) const {
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &[id, balance] : obligations_) {
+                std::invoke(visitor, id, balance);
+            }
+            return true;
+        }
+
+        /**
+         * @brief Atomically applies an identified external deposit or withdrawal.
+         * @param posting Cash movement whose source is a nonzero CashTransferId.
+         * @return Applied or a typed validation error.
+         * @throws std::bad_alloc If transfer history cannot be allocated.
+         *
+         * This updates ordinary pooled cash and retains each posting. One
+         * transfer identity may have multiple postings, including different
+         * currency legs; the caller supplies each posting exactly once.
+         */
+        [[nodiscard]] Result<CashTransferPostingStatus, TradePostingError>
+        apply_cash_transfer(const CashPosting &posting);
 
         /// Borrows a committed fill by execution ID, or returns empty outside the owner thread.
         [[nodiscard]] const Fill *execution_fill(ExecutionId id) const & noexcept;
@@ -402,6 +544,7 @@ namespace orvyquant {
 
         struct PostedLifecycleEvent {
             InstrumentLifecycleEvent event;
+            MarketTimestamp applied_at;
             LifecyclePostingPlan plan;
         };
 
@@ -435,6 +578,7 @@ namespace orvyquant {
 
         const std::thread::id owner_{std::this_thread::get_id()};
         std::map<CurrencyId, CashBalance> cash_;
+        std::vector<CashPosting> cash_transfers_;
         std::map<InstrumentId, Position> positions_;
         std::map<ExecutionId, PostedTrade> trades_;
         std::map<LifecycleEventKey, LifecycleReceivableBalance> receivables_;
