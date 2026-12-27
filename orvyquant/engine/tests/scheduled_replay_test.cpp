@@ -197,6 +197,7 @@ namespace {
                 Provider{.observed_at = &observed_at, .processed_events = &processed_events}, 2);
         const std::array expected{
                 std::pair{opened, std::size_t{0}},
+                std::pair{opened, std::size_t{0}},
                 std::pair{opened + 5ns, std::size_t{0}},
                 std::pair{opened + 10ns, std::size_t{1}},
                 std::pair{opened + 15ns, std::size_t{2}},
@@ -208,11 +209,67 @@ namespace {
         const auto &outcome = captured.value();
         if (outcome.result.completion != SimulationCompletion::Completed ||
             outcome.replay_failure || callbacks != feed.size() ||
+            !outcome.result.initial_equity.has_value() ||
             observed_at != std::vector(expected.begin(), expected.end())) {
             return false;
         }
-        return outcome.result.observations.size() == expected.size() &&
+        return outcome.result.observations.size() == expected.size() - 1 &&
                outcome.result.observations.at(2).effective_at == opened + 10ns;
+    }
+
+    /** @brief An invalid opening valuation disables all later observation calls. */
+    bool stops_observation_scheduling_after_opening_capture_failure() {
+        constexpr auto usd = static_cast<CurrencyId>(1);
+        constexpr auto end = opened + 10ns;
+        const auto schedule = IntervalObservationSchedule::from_interval(1ns, opened);
+        if (!schedule) {
+            return false;
+        }
+        const RunMetadata metadata{
+                .schema_version = 1,
+                .run_id = "capture-invalid-opening",
+                .engine_version = "test",
+                .simulation_start = opened,
+                .simulation_end = end,
+                .reporting_currency = usd,
+                .strategy = {.name = "test-strategy", .version = "1", .configuration = ""},
+                .observation_schedule = schedule->descriptor(),
+                .policies = {},
+                .inputs = {},
+        };
+        constexpr std::array feed{observation(opened + 5ns, 100)};
+        struct Provider {
+            std::size_t *calls;
+
+            [[nodiscard]] EquityObservation observe(const MarketTimestamp effective_at) const {
+                ++*calls;
+                const auto returned_at = *calls == 1 ? effective_at + 1ns : effective_at;
+                return {.effective_at = returned_at,
+                        .status = EquityObservationStatus::Incomplete,
+                        .reporting_equity = std::nullopt,
+                        .components = {{.kind = EquityComponentKind::Cash,
+                                        .instrument_id = std::nullopt,
+                                        .source_currency = usd,
+                                        .source_value = std::nullopt,
+                                        .reporting_value = std::nullopt,
+                                        .mark = std::nullopt,
+                                        .conversion = std::nullopt,
+                                        .diagnostic = "unavailable account snapshot"}}};
+            }
+        };
+        std::size_t calls = 0;
+        std::size_t callbacks = 0;
+        const auto captured = replay_scheduled_with_result_capture(
+                feed, [&](const ReplayEvent &, const ReplayContext &) { ++callbacks; }, metadata,
+                *schedule, Provider{.calls = &calls});
+        if (!captured) {
+            return false;
+        }
+        const auto &result = captured.value().result;
+        return callbacks == feed.size() && calls == 1 &&
+               result.capture_status == RunCaptureStatus::Incomplete &&
+               result.capture_issue == RunCaptureIssue::InvalidObservation &&
+               !result.initial_equity && result.observations.empty();
     }
 
     /** @brief Aborts before delivering a historical event beyond run end. */
@@ -329,7 +386,8 @@ namespace {
                outcome.result.failure->callback == "event callback" &&
                outcome.result.observations.size() == 1 &&
                outcome.result.observations.at(0).effective_at == opened &&
-               observed_at == std::vector<MarketTimestamp>{opened};
+               outcome.result.initial_equity.has_value() &&
+               observed_at == std::vector<MarketTimestamp>{opened, opened};
     }
 
     /** @brief An out-of-order row is recorded as the aborted run's failure point. */
@@ -804,6 +862,7 @@ int main() {
         return 1;
     }
     if (!captures_interval_checkpoints_during_scheduled_replay() ||
+        !stops_observation_scheduling_after_opening_capture_failure() ||
         !stops_result_capture_at_the_run_end() ||
         !preserves_observation_prefix_when_callback_throws() ||
         !reports_the_rejected_historical_event_location()) {

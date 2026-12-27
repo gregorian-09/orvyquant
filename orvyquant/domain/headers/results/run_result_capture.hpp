@@ -29,15 +29,15 @@ namespace orvyquant {
 
     /// Failures while constructing or completing an in-memory run result.
     enum class RunResultCaptureFailure : std::uint8_t {
-        InvalidMetadata,    ///< Required run identity or interval metadata is invalid.
-        ScheduleMismatch,   ///< Metadata does not identify the supplied schedule.
-        InvalidObservation, ///< The provider returned a different time or inconsistent evidence.
-        ObservationProviderThrew, ///< The observation provider threw before producing a sample.
-        InvalidAccountSnapshot, ///< The accounting provider returned mismatched or invalid state.
-        AccountProviderThrew, ///< The account provider threw while producing an account snapshot.
+        InvalidMetadata,             ///< Required run identity or interval metadata is invalid.
+        ScheduleMismatch,            ///< Metadata does not identify the supplied schedule.
+        InvalidObservation,          ///< The provider returned a different time or inconsistent evidence.
+        ObservationProviderThrew,    ///< The observation provider threw before producing a sample.
+        InvalidAccountSnapshot,      ///< The accounting provider returned mismatched or invalid state.
+        AccountProviderThrew,        ///< The account provider threw while producing an account snapshot.
         CommittedFactsProviderThrew, ///< The account provider threw while copying committed facts.
-        NotFinalized,       ///< The caller requested the result before its run-end checkpoint.
-        AlreadyReleased,    ///< The completed or aborted result was already transferred.
+        NotFinalized,                ///< The caller requested the result before its run-end checkpoint.
+        AlreadyReleased,             ///< The completed or aborted result was already transferred.
     };
 
     /// Schedule or capture failure returned by the in-memory result recorder.
@@ -81,6 +81,7 @@ namespace orvyquant {
             }
             RunResultCapture recorder{std::move(metadata), std::move(*cursor),
                                       std::move(provider)};
+            recorder.capture_initial_observation();
             if constexpr (RunAccountingCaptureProvider<Provider>) {
                 recorder.capture_initial_state();
             }
@@ -137,9 +138,13 @@ namespace orvyquant {
             return completed;
         }
 
-        /** @brief Ends capture without adding checkpoints and preserves its prefix.
+        /**
+         * @brief Ends capture without adding checkpoints and preserves its prefix.
          * @param failure Replay location and diagnostic for the committed prefix.
-         * @return Success, or an error when capture already ended or was released. */
+         * @param committed_at Optional timestamp for the final state snapshot,
+         *         defaulting to the last committed timestamp.
+         * @return Success, or an error when capture already ended or was released.
+         */
         [[nodiscard]] Result<void, RunResultCaptureError> abort(
                 RunFailure failure,
                 const std::optional<MarketTimestamp> committed_at = std::nullopt) {
@@ -242,9 +247,9 @@ namespace orvyquant {
     private:
         RunResultCapture(RunMetadata metadata, ObservationScheduleCursor<Schedule> cursor,
                          Provider provider)
-            : cursor_{std::move(cursor)}, provider_{std::move(provider)} {
+            : cursor_{std::move(cursor)}, provider_{std::move(provider)},
+              last_committed_at_{metadata.simulation_start} {
             result_.metadata = std::move(metadata);
-            last_committed_at_ = result_.metadata.simulation_start;
         }
 
         void capture_initial_state() {
@@ -265,6 +270,30 @@ namespace orvyquant {
                     throw;
                 } catch (...) {
                     set_account_capture_failure(RunCaptureIssue::AccountProviderThrew);
+                }
+            }
+        }
+
+        void capture_initial_observation() {
+            if constexpr (requires(const Provider &provider,
+                                   const MarketTimestamp effective_at) {
+                              { provider.observe(effective_at) } -> std::same_as<EquityObservation>;
+                          }) {
+                const auto effective_at = result_.metadata.simulation_start;
+                try {
+                    auto observation = provider_.observe(effective_at);
+                    if (observation.effective_at != effective_at ||
+                        !observation.is_consistent(result_.metadata.reporting_currency)) {
+                        set_initial_observation_failure(RunCaptureIssue::InvalidObservation);
+                        return;
+                    }
+                    result_.initial_equity = std::move(observation);
+                } catch (const std::bad_alloc &) {
+                    throw;
+                } catch (const std::length_error &) {
+                    throw;
+                } catch (...) {
+                    set_initial_observation_failure(RunCaptureIssue::ObservationProviderThrew);
                 }
             }
         }
@@ -310,6 +339,13 @@ namespace orvyquant {
             result_.capture_status = RunCaptureStatus::Incomplete;
             result_.capture_issue = issue;
             result_.accounting_capture = RunAccountingCaptureStatus::Incomplete;
+        }
+
+        void set_initial_observation_failure(const RunCaptureIssue issue) noexcept {
+            result_.capture_status = RunCaptureStatus::Incomplete;
+            result_.capture_issue = issue;
+            capture_stopped_ = true;
+            cursor_.cancel();
         }
 
         template <typename Advance>

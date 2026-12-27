@@ -68,8 +68,8 @@ namespace orvyquant {
 
     /// Final accepted-order state retained for run audit and reporting.
     struct RunOrderRecord {
-        OrderSubmissionId submission_id; ///< Idempotency identity that created the order.
-        WorkingOrder order;              ///< Final accepted order state, including terminal status.
+        OrderSubmissionId submission_id{}; ///< Idempotency identity that created the order.
+        WorkingOrder order;                ///< Final accepted order state, including terminal status.
     };
 
     /// One committed execution with its trade cash and execution-time fees.

@@ -297,6 +297,7 @@ namespace orvyquant {
         RunSinkDeliveryStatus sink_delivery{RunSinkDeliveryStatus::NotRequested};               ///< Final result sink outcome.
         RunSinkIssue sink_issue{RunSinkIssue::None};                                            ///< Stable sink failure detail.
         RunAccountingCaptureStatus accounting_capture{RunAccountingCaptureStatus::NotProvided}; ///< Availability of account and audit facts.
+        std::optional<EquityObservation> initial_equity;                                        ///< Opening valuation at simulation start, before replay events.
         std::optional<RunAccountSnapshot> initial_account;                                      ///< Authoritative opening account state, when provided.
         std::optional<RunAccountSnapshot> final_account;                                        ///< Last committed account state, including an aborted prefix.
         RunCommittedFacts committed_facts;                                                      ///< Accepted orders and posted accounting/lifecycle facts retained once.
@@ -326,8 +327,8 @@ namespace orvyquant {
         /// Borrows immutable result data; the source result must outlive this view.
         explicit RunResultView(const RunResult<MetricBundle> &result) noexcept
             : result_{std::cref(result)} {}
-        RunResultView(RunResult<MetricBundle> &&) = delete;
-        RunResultView(const RunResult<MetricBundle> &&) = delete;
+        explicit RunResultView(RunResult<MetricBundle> &&) = delete;
+        explicit RunResultView(const RunResult<MetricBundle> &&) = delete;
 
         /// Returns immutable run metadata.
         [[nodiscard]] const RunMetadata &metadata() const noexcept { return result_.get().metadata; }
@@ -360,6 +361,10 @@ namespace orvyquant {
         /// Returns whether authoritative account state and committed facts were captured.
         [[nodiscard]] RunAccountingCaptureStatus accounting_capture() const noexcept {
             return result_.get().accounting_capture;
+        }
+        /// Returns the pre-replay opening valuation at the simulation start.
+        [[nodiscard]] const std::optional<EquityObservation> &initial_equity() const noexcept {
+            return result_.get().initial_equity;
         }
         /// Returns the opening account snapshot, when the provider supplied one.
         [[nodiscard]] const std::optional<RunAccountSnapshot> &initial_account() const noexcept {
