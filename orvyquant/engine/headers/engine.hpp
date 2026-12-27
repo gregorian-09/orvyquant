@@ -23,6 +23,7 @@
 #include "orvyquant/domain/headers/replay/report_delivery.hpp"
 #include "orvyquant/domain/headers/replay/replay_scheduler.hpp"
 #include "orvyquant/domain/headers/results/run_result_capture.hpp"
+#include "orvyquant/domain/headers/results/run_result_sink.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_replay.hpp"
 #include "orvyquant/engine/headers/risk_admission.hpp"
@@ -158,7 +159,8 @@ namespace orvyquant {
         template <typename Error, ReplayEventRange Events, typename Prepare,
                   typename Notify, typename ValidateHistorical,
                   typename Finish = std::nullptr_t, typename Start = std::nullptr_t,
-                  typename Boundary = std::nullptr_t>
+                  typename Boundary = std::nullptr_t,
+                  typename HistoricalInputObserver = std::nullptr_t>
         [[nodiscard]] Result<void, Error> run_scheduled_replay(
                 Events &&events,         // NOLINT(cppcoreguidelines-missing-std-forward):
                                          // range is traversed in place.
@@ -180,6 +182,9 @@ namespace orvyquant {
                 nullptr,
                 Boundary &&boundary = // NOLINT(cppcoreguidelines-missing-std-forward):
                                       // boundary observer is reused for each time group.
+                nullptr,
+                HistoricalInputObserver &&historical_input_observer = // NOLINT(cppcoreguidelines-missing-std-forward):
+                                                                      // observer is reused for each input row.
                 nullptr) {
             using Outcome = Result<void, Error>;
             ReplayScheduler scheduler;
@@ -241,6 +246,15 @@ namespace orvyquant {
                     return Outcome::success();
                 } else {
                     return std::invoke(boundary, phase, effective_at);
+                }
+            };
+            const auto notify_historical_input = [&](const ReplayEvent &event) -> Outcome {
+                if constexpr (std::same_as<std::remove_cvref_t<HistoricalInputObserver>,
+                                           std::nullptr_t>) {
+                    static_cast<void>(event);
+                    return Outcome::success();
+                } else {
+                    return std::invoke(historical_input_observer, event);
                 }
             };
 
@@ -416,11 +430,38 @@ namespace orvyquant {
                     row_sequence_exhausted = historical_row_exhausted;
                 }
                 const ReplayEvent &historical = std::forward<decltype(entry)>(entry);
+                const auto historical_time = historical.available_at();
+                if (const auto observed = notify_historical_input(historical); !observed) {
+                    if constexpr (!std::same_as<std::remove_cvref_t<HistoricalInputObserver>,
+                                                std::nullptr_t>) {
+                        if (previous_historical_time) {
+                            if (const auto completed =
+                                        deliver_through(*previous_historical_time);
+                                !completed) {
+                                return completed;
+                            }
+                        }
+                        return notify_historical_input(historical);
+                    }
+                    return observed;
+                }
                 if (const auto valid = std::invoke(validate_historical, historical);
                     !valid) {
+                    if constexpr (!std::same_as<std::remove_cvref_t<HistoricalInputObserver>,
+                                                std::nullptr_t>) {
+                        if (previous_historical_time) {
+                            if (const auto completed =
+                                        deliver_through(*previous_historical_time);
+                                !completed) {
+                                return completed;
+                            }
+                        }
+                        if (const auto restored = notify_historical_input(historical); !restored) {
+                            return restored;
+                        }
+                    }
                     return valid;
                 }
-                const auto historical_time = historical.available_at();
                 if (const auto now = scheduler.now(); now && historical_time < *now) {
                     return Outcome::failure(Error{ReplayScheduleError::BeforeCurrentTime});
                 }
@@ -613,6 +654,7 @@ namespace orvyquant {
         using Outcome = Result<ReplayCaptureOutcome, RunResultCaptureError>;
 
         const auto run_start = metadata.simulation_start;
+        const auto run_end = metadata.simulation_end;
         auto created = Capture::create(std::move(metadata), std::move(schedule),
                                        std::move(provider));
         if (!created) {
@@ -626,11 +668,24 @@ namespace orvyquant {
         const auto boundary = [&](const detail::ReplayTimeGroupPhase phase,
                                   const MarketTimestamp effective_at) -> InternalOutcome {
             current_effective_at = effective_at;
+            if (phase == detail::ReplayTimeGroupPhase::Before && effective_at > run_end) {
+                return InternalOutcome::failure(
+                        InternalError{ReplayScheduleError::OutsideRunInterval});
+            }
             const auto observed = phase == detail::ReplayTimeGroupPhase::Before
                                           ? capture.before_effective_time(effective_at)
                                           : capture.after_effective_time(effective_at);
             if (!observed) {
-                return InternalOutcome::failure(InternalError{observed.error()});
+                capture.stop_after_capture_error(observed.error(), effective_at);
+            }
+            return InternalOutcome::success();
+        };
+        const auto historical_input = [&](const ReplayEvent &event) -> InternalOutcome {
+            current_effective_at = event.available_at();
+            current_event_index = next_event_index;
+            if (event.available_at() > run_end) {
+                return InternalOutcome::failure(
+                        InternalError{ReplayScheduleError::OutsideRunInterval});
             }
             return InternalOutcome::success();
         };
@@ -669,14 +724,16 @@ namespace orvyquant {
 
         const auto replayed = detail::run_scheduled_replay<InternalError>(
                 std::forward<Events>(events), prepare, notify, validate, pending_capacity, true,
-                nullptr, nullptr, boundary);
+                nullptr, nullptr, boundary, historical_input);
         if (!replayed) {
             const auto &error = replayed.error();
             if (const auto *capture_error = std::get_if<RunResultCaptureError>(&error)) {
                 return Outcome::failure(*capture_error);
             }
             if (const auto *callback_failure = std::get_if<RunFailure>(&error)) {
-                if (const auto aborted = capture.abort(*callback_failure); !aborted) {
+                if (const auto aborted =
+                            capture.abort(*callback_failure, callback_failure->effective_at);
+                    !aborted) {
                     return Outcome::failure(aborted.error());
                 }
                 auto released = std::move(capture).release();
@@ -716,7 +773,10 @@ namespace orvyquant {
         }
 
         if (const auto finished = capture.finish(); !finished) {
-            return Outcome::failure(finished.error());
+            capture.stop_after_capture_error(finished.error(), run_end);
+            if (const auto finalized = capture.finish(); !finalized) {
+                return Outcome::failure(finalized.error());
+            }
         }
         auto released = std::move(capture).release();
         if (!released) {
@@ -2089,6 +2149,10 @@ namespace orvyquant {
                 return StrategyLifecycleContext{*this, phase};
             }
 
+            [[nodiscard]] const OrderSubmissions &order_submissions() const noexcept {
+                return orders_;
+            }
+
             [[nodiscard]] RiskSubmissionResult
             submit(OrderSubmissionId key, const OrderRequest &request,
                    MarketTimestamp now, const ReplayContext &replay,
@@ -2277,6 +2341,9 @@ namespace orvyquant {
                                         cash_model, fee_model, cancel_reason);
                             },
                             [this, &event, &replay, &before_strategy] {
+                                if (auto transfer = apply_cash_transfer_event(event); !transfer) {
+                                    return transfer;
+                                }
                                 if (auto fee = apply_fee_event(event); !fee) {
                                     return fee;
                                 }
@@ -2446,6 +2513,46 @@ namespace orvyquant {
                         }
                     }
                 }
+            }
+
+            void update_cash_transfer_visibility(const CashPosting &posting) noexcept {
+                const auto apply_transfer = [&posting](Money &amount) noexcept {
+                    CashBalance projected{amount};
+                    if (projected.apply_cash(posting.amount)) {
+                        amount = projected.amount();
+                    }
+                };
+                if (auto visible = visible_cash_.find(posting.amount.currency_id());
+                    visible != visible_cash_.end()) {
+                    apply_transfer(visible->second.state);
+                }
+                for (auto &[execution, pending] : pending_visibility_) {
+                    static_cast<void>(execution);
+                    const auto target = std::ranges::find(
+                            pending.cash_after, posting.amount.currency_id(),
+                            [](const auto &entry) { return entry.first; });
+                    if (target != pending.cash_after.end()) {
+                        apply_transfer(target->second);
+                    }
+                }
+            }
+
+            [[nodiscard]] Result<void, AccountingReplayError>
+            apply_cash_transfer_event(const ReplayEvent &event) {
+                using Outcome = Result<void, AccountingReplayError>;
+                const auto *posting = std::get_if<CashPosting>(&event.payload());
+                if (posting == nullptr) {
+                    return Outcome::success();
+                }
+                if (event.available_at() != posting->posting_time) {
+                    return Outcome::failure(LedgerError::CashPostingTimeMismatch);
+                }
+                const auto applied = ledger_->apply_cash_transfer(*posting);
+                if (!applied) {
+                    return Outcome::failure(applied.error());
+                }
+                update_cash_transfer_visibility(*posting);
+                return Outcome::success();
             }
 
             [[nodiscard]] Result<void, AccountingReplayError>
@@ -5845,6 +5952,14 @@ namespace orvyquant {
      * by the strategy; zero latency remains the default.
      * @param report_delivery Selects report delay, optional ordered stream, route,
      * and profile attribution. The immediate policy is the default.
+     * @param result_boundary Optional observer before and after each completed
+     * effective-time group, used by result capture to sample exact boundaries.
+     * @param order_snapshot Optional observer of the replay-owned order registry
+     * after stateful replay traversal returns or throws, used to capture
+     * accepted-order facts.
+     * @param historical_input_observer Optional observer called before historical
+     * event validation and after flushing the preceding group on rejection. It
+     * can stop input outside a result run's interval and preserve failure time.
      * @return Success or the first replay, execution, accounting, or lifecycle
      * failure.
      *
@@ -5860,7 +5975,10 @@ namespace orvyquant {
               typename ValidationPolicy = DefaultOrderValidationPolicy,
               typename HardRiskGateType = detail::NoHardRiskGate,
               typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
-              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy>
+              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy,
+              typename Boundary = std::nullptr_t,
+              typename OrderSnapshot = std::nullptr_t,
+              typename HistoricalInputObserver = std::nullptr_t>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
@@ -5869,6 +5987,17 @@ namespace orvyquant {
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<FeeModelType>> &&
                  std::invocable<Observer &, const InstrumentLifecycleEvent &> &&
+                 (std::same_as<Boundary, std::nullptr_t> ||
+                  requires(Boundary &boundary, const detail::ReplayTimeGroupPhase phase,
+                           const MarketTimestamp effective_at) {
+                      { boundary(phase, effective_at) } -> std::same_as<Result<void, AccountingReplayError>>;
+                  }) &&
+                 (std::same_as<OrderSnapshot, std::nullptr_t> ||
+                  std::invocable<OrderSnapshot &, const OrderSubmissions &>) &&
+                 (std::same_as<std::remove_cvref_t<HistoricalInputObserver>, std::nullptr_t> ||
+                  requires(HistoricalInputObserver &observer, const ReplayEvent &event) {
+                      { std::invoke(observer, event) } -> std::same_as<Result<void, AccountingReplayError>>;
+                  }) &&
                  StrategyLifecycleHooks<Handler> &&
                  StrategySubscriptionDeclaration<Handler> &&
                  StrategyInputRequirementDeclaration<Handler> &&
@@ -5900,7 +6029,12 @@ namespace orvyquant {
             {},
             const HardRiskGateType &hard_risk_gate = {},
             const OrderEligibilityPolicyType &order_eligibility = {},
-            const ReportDeliveryPolicyType &report_delivery = {}) {
+            const ReportDeliveryPolicyType &report_delivery = {},
+            Boundary &&result_boundary = nullptr,
+            OrderSnapshot &&order_snapshot = nullptr,
+            HistoricalInputObserver &&historical_input_observer = // NOLINT(cppcoreguidelines-missing-std-forward):
+                                                                  // observer is borrowed across input rows.
+            nullptr) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -5922,59 +6056,393 @@ namespace orvyquant {
         state.set_report_delivery_policy(report_delivery);
         state.set_order_validation(&terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
-        return detail::run_strategy_with_lifecycle<AccountingReplayError>(
-                strategy, state, input_capabilities, [&](auto &&start, auto &callback) {
-                    return detail::run_scheduled_replay<AccountingReplayError>(
-                            std::forward<Events>(events),
-                            [&](const ReplayEvent &event, const ReplayContext &replay) {
-                                const auto apply_lifecycle =
-                                        [&](const ReplayEvent &delivered,
-                                            const ReplayContext &context) {
-                                            using Outcome =
-                                                    Result<void, AccountingReplayError>;
-                                            const auto *lifecycle =
-                                                    std::get_if<LifecycleReplayEvent>(
-                                                            &delivered.payload());
-                                            if (!lifecycle) {
-                                                return Outcome::success();
-                                            }
-                                            const auto applied =
-                                                    dispatch_instrument_lifecycle(
-                                                            *lifecycle, event_store, terms,
-                                                            lifecycle_model, ledger, orders,
-                                                            context, observe);
-                                            if (!applied) {
-                                                return Outcome::failure(
-                                                        AccountingReplayError{
-                                                                std::move(applied).error()});
-                                            }
-                                            return Outcome::success();
-                                        };
-                                return state.prepare_accounted(
-                                        event, policy, quote_quality, replay, cash_model,
-                                        fee_model, apply_lifecycle);
-                            },
-                            [&](const ReplayEvent &event, const ReplayContext &replay) {
-                                return state.notify_accounted(event, replay, policy,
-                                                              callback, cash_model,
-                                                              fee_model);
-                            },
-                            [](const ReplayEvent &historical) {
-                                using Outcome = Result<void, AccountingReplayError>;
-                                if (std::holds_alternative<Fill>(historical.payload())) {
-                                    return Outcome::failure(
-                                            ExecutionReplayFailure::HistoricalFill);
-                                }
-                                return Outcome::success();
-                            },
-                            pending_capacity, true,
-                            [&](const std::optional<MarketTimestamp> run_ended_at,
-                                const ReplayContext &replay) {
-                                return state.finish_at_run_end<AccountingReplayError>(
-                                        run_ended_at, replay);
-                            },
-                            std::forward<decltype(start)>(start));
-                });
+        auto replay_result = [&] {
+            try {
+                return detail::run_strategy_with_lifecycle<AccountingReplayError>(
+                        strategy, state, input_capabilities, [&](auto &&start, auto &callback) {
+                            return detail::run_scheduled_replay<AccountingReplayError>(
+                                    std::forward<Events>(events),
+                                    [&](const ReplayEvent &event, const ReplayContext &replay) {
+                                        const auto apply_lifecycle =
+                                                [&](const ReplayEvent &delivered,
+                                                    const ReplayContext &context) {
+                                                    using Outcome =
+                                                            Result<void, AccountingReplayError>;
+                                                    const auto *lifecycle =
+                                                            std::get_if<LifecycleReplayEvent>(
+                                                                    &delivered.payload());
+                                                    if (!lifecycle) {
+                                                        return Outcome::success();
+                                                    }
+                                                    const auto applied =
+                                                            dispatch_instrument_lifecycle(
+                                                                    *lifecycle, event_store, terms,
+                                                                    lifecycle_model, ledger, orders,
+                                                                    context, observe);
+                                                    if (!applied) {
+                                                        return Outcome::failure(
+                                                                AccountingReplayError{
+                                                                        std::move(applied).error()});
+                                                    }
+                                                    return Outcome::success();
+                                                };
+                                        return state.prepare_accounted(
+                                                event, policy, quote_quality, replay, cash_model,
+                                                fee_model, apply_lifecycle);
+                                    },
+                                    [&](const ReplayEvent &event, const ReplayContext &replay) {
+                                        return state.notify_accounted(event, replay, policy,
+                                                                      callback, cash_model,
+                                                                      fee_model);
+                                    },
+                                    [](const ReplayEvent &historical) {
+                                        using Outcome = Result<void, AccountingReplayError>;
+                                        if (std::holds_alternative<Fill>(historical.payload())) {
+                                            return Outcome::failure(
+                                                    ExecutionReplayFailure::HistoricalFill);
+                                        }
+                                        return Outcome::success();
+                                    },
+                                    pending_capacity, true,
+                                    [&](const std::optional<MarketTimestamp> run_ended_at,
+                                        const ReplayContext &replay) {
+                                        return state.finish_at_run_end<AccountingReplayError>(
+                                                run_ended_at, replay);
+                                    },
+                                    std::forward<decltype(start)>(start), result_boundary,
+                                    historical_input_observer);
+                        });
+            } catch (...) {
+                if constexpr (!std::same_as<OrderSnapshot, std::nullptr_t>) {
+                    std::invoke(order_snapshot, state.order_submissions());
+                }
+                throw;
+            }
+        }();
+        if constexpr (!std::same_as<OrderSnapshot, std::nullptr_t>) {
+            std::invoke(order_snapshot, state.order_submissions());
+        }
+        return replay_result;
+    }
+
+    /// Canonical account result plus an optional typed accounting-replay failure.
+    struct AccountingReplayCaptureOutcome {
+        RunResult<> result;                                  ///< Completed or aborted run with retained account and valuation facts.
+        std::optional<AccountingReplayError> replay_failure; ///< Present when replay returned a typed failure.
+    };
+
+    namespace detail {
+
+        struct StrategyResultCaptureAbort {
+            RunFailure failure;
+        };
+
+        template <typename Strategy, typename Capture>
+        class ResultCapturingStrategy {
+        public:
+            ResultCapturingStrategy(Strategy &strategy, Capture &capture,
+                                    const MarketTimestamp run_start) noexcept
+                : strategy_{strategy}, capture_{capture}, run_start_{run_start} {
+                if constexpr (requires(Strategy &candidate,
+                                       const StrategyLifecycleContext &context) {
+                                  { candidate.on_finish(context) } -> std::same_as<void>;
+                              }) {
+                    capture_.get().mark_finish_hook_not_run();
+                }
+            }
+
+            void operator()(const ReplayEvent &event,
+                            const ExecutionReplayContext &context) {
+                try {
+                    std::invoke(strategy_, event, context);
+                } catch (const std::exception &) {
+                    throw StrategyResultCaptureAbort{RunFailure{
+                            .event_index = context.metadata().processing_sequence,
+                            .effective_at = event.available_at(),
+                            .callback = "strategy event callback",
+                            .diagnostic = "strategy event callback threw"}};
+                } catch (...) {
+                    throw StrategyResultCaptureAbort{RunFailure{
+                            .event_index = context.metadata().processing_sequence,
+                            .effective_at = event.available_at(),
+                            .callback = "strategy event callback",
+                            .diagnostic = "strategy event callback threw a non-standard exception"}};
+                }
+            }
+
+            void on_start(const StrategyLifecycleContext &context) {
+                if constexpr (requires(Strategy &candidate,
+                                       const StrategyLifecycleContext &hook_context) {
+                                  { candidate.on_start(hook_context) } -> std::same_as<void>;
+                              }) {
+                    try {
+                        strategy_.get().on_start(context);
+                    } catch (const std::exception &) {
+                        throw StrategyResultCaptureAbort{RunFailure{
+                                .event_index = 0,
+                                .effective_at = run_start_,
+                                .callback = "strategy on_start",
+                                .diagnostic = "strategy on_start threw"}};
+                    } catch (...) {
+                        throw StrategyResultCaptureAbort{RunFailure{
+                                .event_index = 0,
+                                .effective_at = run_start_,
+                                .callback = "strategy on_start",
+                                .diagnostic = "strategy on_start threw a non-standard exception"}};
+                    }
+                }
+            }
+
+            [[nodiscard]] StrategySubscriptions subscriptions() const {
+                if constexpr (requires(const Strategy &candidate) {
+                                  { candidate.subscriptions() } ->
+                                          std::same_as<StrategySubscriptions>;
+                              }) {
+                    return std::as_const(strategy_.get()).subscriptions();
+                } else {
+                    return StrategySubscriptions::all();
+                }
+            }
+
+            [[nodiscard]] StrategyInputRequirements required_input_capabilities() const {
+                if constexpr (requires(const Strategy &candidate) {
+                                  { candidate.required_input_capabilities() } ->
+                                          std::same_as<StrategyInputRequirements>;
+                              }) {
+                    return std::as_const(strategy_.get()).required_input_capabilities();
+                } else {
+                    return StrategyInputRequirements::none();
+                }
+            }
+
+            void on_finish(const StrategyLifecycleContext &context) noexcept {
+                if constexpr (requires(Strategy &candidate,
+                                       const StrategyLifecycleContext &hook_context) {
+                                  { candidate.on_finish(hook_context) } -> std::same_as<void>;
+                              }) {
+                    try {
+                        strategy_.get().on_finish(context);
+                        capture_.get().record_finish_hook_success();
+                    } catch (const std::exception &) {
+                        capture_.get().record_finish_hook_failure(
+                                FinishHookIssue::StandardException);
+                    } catch (...) {
+                        capture_.get().record_finish_hook_failure(
+                                FinishHookIssue::NonStandardException);
+                    }
+                }
+            }
+
+        private:
+            std::reference_wrapper<Strategy> strategy_;
+            std::reference_wrapper<Capture> capture_;
+            MarketTimestamp run_start_;
+        };
+
+    } // namespace detail
+
+    /** @brief Runs accounting replay and captures the canonical portfolio result.
+     * @tparam Events Ordered historical replay range.
+     * @tparam Schedule Named observation cadence selected for the run.
+     * @tparam ValuationProvider Read-only source of marks, conversions, and equity components.
+     * @tparam Sink Optional finalized-result sink; sink failures are independent of replay.
+     * @param events Historical market, lifecycle, cash-transfer, and report events.
+     * @param policy Selected execution policy.
+     * @param cash_model Trade cash calculation model.
+     * @param fee_model Fill and lifecycle fee model.
+     * @param lifecycle_model Instrument-specific settlement model.
+     * @param event_store Storage referenced by lifecycle replay events.
+     * @param terms Point-in-time instrument terms catalog.
+     * @param ledger Owner-thread cash, positions, and committed accounting history.
+     * @param orders Accepted and terminal order history.
+     * @param observe Lifecycle announcement observer.
+     * @param strategy User strategy, including its optional lifecycle hooks.
+     * @param metadata Stable run identity and simulation interval.
+     * @param schedule Owned observation schedule whose descriptor matches metadata.
+     * @param valuation_provider Caller-selected mark and conversion policy.
+     * @param pending_capacity Initial reservation for generated replay events.
+     * @param quote_quality Quote validation and stale-observation policy.
+     * @param input_capabilities Feed-declared observation capabilities.
+     * @param session_calendar Borrowed calendar used for DAY order expiry.
+     * @param order_validation Request validation policy.
+     * @param hard_risk_gate Synchronous pre-admission risk gate.
+     * @param order_eligibility Order-path latency policy.
+     * @param report_delivery Report visibility policy.
+     * @param sink Optional sink receiving the finalized immutable result.
+     * @return Completed or aborted account result, or a capture setup failure.
+     *
+     * Account and committed facts are snapshotted at the opening and after the
+     * run-end hook. Observation boundaries bracket complete effective-time
+     * groups. A finish-hook exception is recorded as a typed hook outcome and
+     * does not change simulation completion. A sink failure does not change
+     * replay or the retained in-memory result.
+     */
+    template <ReplayEventRange Events, typename Policy, typename CashModel,
+              typename FeeModelType, InstrumentLifecycleModel LifecycleModel,
+              typename Observer, typename Strategy, EquityObservationSchedule Schedule,
+              typename ValuationProvider, typename ValidationPolicy = DefaultOrderValidationPolicy,
+              typename HardRiskGateType = detail::NoHardRiskGate,
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
+              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy,
+              typename Sink = NoRunResultSink>
+        requires ReplayExecutionPolicy<Policy> &&
+                 OrderRequestValidationPolicy<ValidationPolicy> &&
+                 ReplayHardRiskGate<HardRiskGateType> &&
+                 OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
+                 ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
+                 CashPostingModel<std::remove_reference_t<CashModel>> &&
+                 FeeModel<std::remove_reference_t<FeeModelType>> &&
+                 InstrumentLifecycleModel<LifecycleModel> &&
+                 std::invocable<Observer &, const InstrumentLifecycleEvent &> &&
+                 StrategyLifecycleHooks<Strategy> &&
+                 StrategySubscriptionDeclaration<Strategy> &&
+                 StrategyInputRequirementDeclaration<Strategy> &&
+                 StrategyEventHandler<Strategy> &&
+                 EquityObservationSchedule<Schedule> &&
+                 EquityObservationProvider<ValuationProvider> &&
+                 std::move_constructible<ValuationProvider> &&
+                 (std::same_as<Sink, NoRunResultSink> || RunResultSink<Sink>)
+    [[nodiscard]] Result<AccountingReplayCaptureOutcome, RunResultCaptureError>
+    replay_with_accounting_and_instrument_lifecycle_capture(
+            Events &&events, Policy &&policy, CashModel &&cash_model,
+            FeeModelType &&fee_model, LifecycleModel &lifecycle_model,
+            InstrumentLifecycleEventStore &event_store, const InstrumentTermsCatalog &terms,
+            PortfolioLedger &ledger, OrderSubmissions &orders, Observer &&observe,
+            Strategy &&strategy, RunMetadata metadata, Schedule schedule,
+            ValuationProvider valuation_provider, const std::size_t pending_capacity = 0,
+            const QuoteQualityPolicy quote_quality = {},
+            const ReplayInputCapabilities input_capabilities = {},
+            const OrderSessionCalendar session_calendar = {},
+            ValidationPolicy &&order_validation = {},
+            const HardRiskGateType &hard_risk_gate = {},
+            const OrderEligibilityPolicyType &order_eligibility = {},
+            const ReportDeliveryPolicyType &report_delivery = {}, Sink sink = {}) {
+        using Provider = PortfolioRunResultProvider<ValuationProvider>;
+        using Capture = RunResultCapture<Schedule, Provider>;
+        using Outcome = Result<AccountingReplayCaptureOutcome, RunResultCaptureError>;
+
+        const auto run_start = metadata.simulation_start;
+        const auto run_end = metadata.simulation_end;
+        std::vector<RunOrderRecord> replay_order_records;
+        bool replay_orders_captured = false;
+        auto provider = Provider{ledger, orders, std::move(valuation_provider), false};
+        auto created = Capture::create(std::move(metadata), std::move(schedule),
+                                       std::move(provider));
+        if (!created) {
+            return Outcome::failure(created.error());
+        }
+        auto capture = std::move(created).value();
+        using StrategyValue = std::remove_reference_t<Strategy>;
+        detail::ResultCapturingStrategy<StrategyValue, Capture> captured_strategy{
+                strategy, capture, run_start};
+
+        auto effective_at = run_start;
+        const auto boundary = [&](const detail::ReplayTimeGroupPhase phase,
+                                  const MarketTimestamp group_time) {
+            using ReplayOutcome = Result<void, AccountingReplayError>;
+            effective_at = group_time;
+            if (phase == detail::ReplayTimeGroupPhase::Before && group_time > run_end) {
+                return ReplayOutcome::failure(ReplayScheduleError::OutsideRunInterval);
+            }
+            const auto advanced = phase == detail::ReplayTimeGroupPhase::Before
+                                          ? capture.before_effective_time(group_time)
+                                          : capture.after_effective_time(group_time);
+            if (!advanced) {
+                capture.stop_after_capture_error(advanced.error(), group_time);
+            }
+            return ReplayOutcome::success();
+        };
+        const auto historical_input = [&](const ReplayEvent &event) {
+            using ReplayOutcome = Result<void, AccountingReplayError>;
+            effective_at = event.available_at();
+            if (event.available_at() > run_end) {
+                return ReplayOutcome::failure(ReplayScheduleError::OutsideRunInterval);
+            }
+            return ReplayOutcome::success();
+        };
+
+        std::optional<AccountingReplayError> replay_failure;
+        std::optional<RunFailure> callback_failure;
+        const auto capture_replay_orders = [&replay_order_records, &replay_orders_captured](
+                                                   const OrderSubmissions &replay_orders) {
+            replay_orders_captured = true;
+            replay_order_records.clear();
+            replay_orders.visit_orders(
+                    [&replay_order_records](const OrderSubmissionId &submission_id,
+                                            const WorkingOrder &order) {
+                        replay_order_records.push_back(RunOrderRecord{
+                                .submission_id = submission_id, .order = order});
+                    });
+        };
+        try {
+            auto replayed = replay_with_accounting_and_instrument_lifecycle(
+                    std::forward<Events>(events), policy, cash_model, fee_model,
+                    lifecycle_model, event_store, terms, ledger, orders, observe,
+                    captured_strategy, pending_capacity, quote_quality, input_capabilities,
+                    session_calendar, order_validation, hard_risk_gate, order_eligibility,
+                    report_delivery, boundary, capture_replay_orders, historical_input);
+            if (!replayed) {
+                replay_failure.emplace(std::move(replayed).error());
+            }
+        } catch (const detail::StrategyResultCaptureAbort &abort) {
+            callback_failure = abort.failure;
+        } catch (const std::bad_alloc &) {
+            throw;
+        } catch (const std::length_error &) {
+            throw;
+        } catch (const std::exception &) {
+            callback_failure = RunFailure{
+                    .event_index = 0,
+                    .effective_at = effective_at,
+                    .callback = "replay processing",
+                    .diagnostic = "replay processing threw"};
+        } catch (...) {
+            callback_failure = RunFailure{
+                    .event_index = 0,
+                    .effective_at = effective_at,
+                    .callback = "replay processing",
+                    .diagnostic = "replay processing threw a non-standard exception"};
+        }
+
+        if (callback_failure || replay_failure) {
+            const auto failure = callback_failure.value_or(RunFailure{
+                    .event_index = 0,
+                    .effective_at = effective_at,
+                    .callback = "accounting replay",
+                    .diagnostic = "accounting replay returned a typed failure"});
+            const auto snapshot_at = failure.effective_at > run_end
+                                             ? run_end
+                                             : failure.effective_at;
+            auto aborted = capture.abort(failure, snapshot_at);
+            if (!aborted) {
+                capture.stop_after_capture_error(aborted.error(), failure.effective_at);
+                aborted = capture.abort(failure, snapshot_at);
+            }
+            if (!aborted) {
+                return Outcome::failure(aborted.error());
+            }
+        } else if (const auto finished = capture.finish(); !finished) {
+            capture.stop_after_capture_error(finished.error(), effective_at);
+            if (const auto finalized = capture.finish(); !finalized) {
+                return Outcome::failure(finalized.error());
+            }
+        }
+
+        auto released = std::move(capture).release();
+        if (!released) {
+            return Outcome::failure(released.error());
+        }
+        auto result = std::move(released).value();
+        if (replay_orders_captured) {
+            result.committed_facts.orders = std::move(replay_order_records);
+        }
+        if constexpr (std::same_as<Sink, NoRunResultSink>) {
+            deliver_run_result(result, sink);
+        } else {
+            deliver_run_result(result, sink);
+        }
+        return Outcome::success(AccountingReplayCaptureOutcome{
+                .result = std::move(result), .replay_failure = std::move(replay_failure)});
     }
 
 } // namespace orvyquant
