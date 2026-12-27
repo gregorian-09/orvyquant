@@ -8,6 +8,7 @@
 #include "orvyquant/domain/headers/results/run_result.hpp"
 #include "orvyquant/domain/headers/results/run_result_capture.hpp"
 #include "orvyquant/domain/headers/results/run_result_facts.hpp"
+#include "orvyquant/domain/headers/results/run_result_report.hpp"
 #include "orvyquant/domain/headers/results/run_result_sink.hpp"
 
 #endif

@@ -337,6 +337,12 @@ cc_test(
 )
 
 cc_test(
+    name = "run_result_report_test",
+    srcs = ["orvyquant/domain/tests/results/run_result_report_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "run_result_accounting_capture_test",
     srcs = [
         "orvyquant/domain/tests/test_support.hpp",
