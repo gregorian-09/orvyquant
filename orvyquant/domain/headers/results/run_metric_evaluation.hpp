@@ -97,4 +97,21 @@ namespace orvyquant {
 
 } // namespace orvyquant
 
+#include "orvyquant/domain/headers/results/run_metric_builtin_equity.hpp"
+#include "orvyquant/domain/headers/results/run_metric_builtin_accounting.hpp"
+
+namespace orvyquant {
+
+    /// Calculates the built-in metrics from one validated equity path.
+    [[nodiscard]] inline BuiltInRunMetrics calculate_run_metrics(
+            const RunResultView<> &view, const PeriodicMetricInputs &periodic = {}) {
+        auto output = BuiltInRunMetrics{};
+        const auto path = run_metric_detail::make_path(view);
+        run_metric_detail::calculate_equity_metrics(view, periodic, path, output);
+        run_metric_detail::calculate_accounting_metrics(view, path, output);
+        return output;
+    }
+
+} // namespace orvyquant
+
 #endif
