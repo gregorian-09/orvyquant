@@ -29,6 +29,7 @@ namespace orvyquant {
         FeePosting,
         OrderCancelReport,
         InstrumentLifecycle,
+        CashTransfer,
     };
 
     /// Selects one replay payload family, optionally for one instrument.
@@ -132,6 +133,9 @@ namespace orvyquant {
                                                      .instrument_id = value.instrument_id()};
                             } else if constexpr (std::same_as<Event, FeePosting>) {
                                 return EventIdentity{.kind = StrategyEventKind::FeePosting,
+                                                     .instrument_id = std::nullopt};
+                            } else if constexpr (std::same_as<Event, CashPosting>) {
+                                return EventIdentity{.kind = StrategyEventKind::CashTransfer,
                                                      .instrument_id = std::nullopt};
                             } else if constexpr (std::same_as<Event, OrderCancelReport>) {
                                 return EventIdentity{
