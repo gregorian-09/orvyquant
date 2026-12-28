@@ -376,6 +376,12 @@ cc_test(
 )
 
 cc_test(
+    name = "experiment_result_test",
+    srcs = ["orvyquant/domain/tests/results/experiment_result_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "trade_outcome_pipeline_test",
     srcs = ["orvyquant/domain/tests/results/trade_outcome_pipeline_test.cpp"],
     deps = [":engine"],
