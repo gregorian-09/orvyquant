@@ -364,6 +364,12 @@ cc_test(
 )
 
 cc_test(
+    name = "cscv_pbo_test",
+    srcs = ["orvyquant/domain/tests/results/cscv_pbo_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "order_validity_replay_test",
     srcs = [
         "orvyquant/domain/tests/test_support.hpp",
