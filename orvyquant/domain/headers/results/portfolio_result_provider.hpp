@@ -106,7 +106,8 @@ namespace orvyquant {
             }
             if (!ledger_.get().visit_posted_trades(
                         [&](const Fill &fill, const CashPosting &posting,
-                            const std::span<const FeePosting> fees) {
+                            const std::span<const FeePosting> fees,
+                            const std::uint64_t accounting_sequence) {
                             const auto scales = instrument_scales(fill.instrument_id(), fill.executed_at());
                             facts.executions.push_back(RunExecutionRecord{
                                     .fill = fill,
@@ -116,17 +117,37 @@ namespace orvyquant {
                                                           : std::nullopt,
                                     .quantity_decimal_places = scales
                                                                        ? std::optional<std::uint8_t>{scales->quantity_decimal_places}
-                                                                       : std::nullopt});
+                                                                       : std::nullopt,
+                                    .accounting_sequence = accounting_sequence});
                         })) {
                 throw std::logic_error("trade history requested outside the ledger owner thread");
             }
             if (!ledger_.get().visit_lifecycle_history(
                         [&](const InstrumentLifecycleEvent &event,
-                            const MarketTimestamp &applied_at, const LifecyclePostingPlan &plan) {
+                            const MarketTimestamp &applied_at, const LifecyclePostingPlan &plan,
+                            const std::uint64_t accounting_sequence) {
                             facts.lifecycle_events.push_back(RunLifecycleRecord{
-                                    .event = event, .applied_at = applied_at, .plan = plan});
+                                    .event = event,
+                                    .applied_at = applied_at,
+                                    .plan = plan,
+                                    .accounting_sequence = accounting_sequence});
                         })) {
                 throw std::logic_error("lifecycle history requested outside the ledger owner thread");
+            }
+            if (!ledger_.get().visit_position_transitions(
+                        [&](const PositionAccountingTransition &transition) {
+                            facts.position_transitions.push_back(RunPositionTransition{
+                                    .accounting_sequence = transition.accounting_sequence,
+                                    .instrument_id = transition.instrument_id,
+                                    .before = transition.before,
+                                    .after = transition.after,
+                                    .effective_at = transition.effective_at,
+                                    .applied_at = transition.applied_at,
+                                    .source_kind = transition.source_kind,
+                                    .quantity_decimal_places = quantity_scale(
+                                            transition.instrument_id, transition.effective_at)});
+                        })) {
+                throw std::logic_error("position history requested outside the ledger owner thread");
             }
             if (!ledger_.get().visit_order_lifecycle_fee_history(
                         [&](const OrderLifecycleFeeEventId &id,

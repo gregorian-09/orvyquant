@@ -8,7 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
-#include <cstdio>
+#include <iostream>
 #include <optional>
 #include <ranges>
 #include <stdexcept>
@@ -70,14 +70,20 @@ namespace {
     ReplayEvent split_event(InstrumentLifecycleEventStore &event_store) {
         InstrumentLifecycleEvent split{
                 .envelope = LifecycleEventEnvelope{
-                        .key = LifecycleEventKey{"capture-test", "split", "split-2-for-1", 1},
+                        .key = LifecycleEventKey{.source_namespace = "capture-test",
+                                                 .source = "split",
+                                                 .event_id = "split-2-for-1",
+                                                 .revision = 1},
                         .terms_instrument_id = instrument,
                         .action = LifecycleRevisionAction::Original,
                         .affected_instruments = {instrument},
                         .known_at = run_start + 6ns,
                         .effective_at = run_start + 6ns,
                         .supersedes = std::nullopt},
-                .payload = StockSplitEvent{2, 1, std::nullopt, RoundingMode::HalfEven}};
+                .payload = StockSplitEvent{.new_units_numerator = 2,
+                                           .old_units_denominator = 1,
+                                           .cash_in_lieu_price_per_whole_unit = std::nullopt,
+                                           .cash_in_lieu_rounding = RoundingMode::HalfEven}};
         const auto receipt = must_have_value(event_store.insert(std::move(split)));
         const auto effective = must_have_value(event_store.effective(receipt.handle));
         return must_have_value(ReplayEvent::from_payload(
@@ -141,7 +147,7 @@ namespace {
             }
         }
 
-        void on_finish(const StrategyLifecycleContext &) {
+        static void on_finish([[maybe_unused]] const StrategyLifecycleContext &context) {
             throw std::runtime_error("finish hook failure");
         }
     };
@@ -160,7 +166,8 @@ namespace {
     };
 
     struct ThrowingSink {
-        [[nodiscard]] Result<void, RunResultSinkFailure> write(const RunResult<> &) const {
+        [[nodiscard]] static Result<void, RunResultSinkFailure> write(
+                [[maybe_unused]] const RunResult<> &result) {
             throw std::runtime_error("sink failure");
         }
     };
@@ -183,8 +190,10 @@ namespace {
         return terms.insert(InstrumentTermsRevision{
                                     .terms = std::move(common),
                                     .family_terms = StockInstrumentTerms{
-                                            StockTerms::from_share_decimal_places(usd, 0).value(),
-                                            ListingId{1}, VenueId{1}},
+                                            .shares = must_have_value(
+                                                    StockTerms::from_share_decimal_places(usd, 0)),
+                                            .listing_id = ListingId{1},
+                                            .venue_id = VenueId{1}},
                                     .version = 1,
                                     .known_at = run_start,
                                     .effective_at = run_start,
@@ -278,18 +287,31 @@ namespace {
                                                                  !result.observations.at(1).reporting_equity},
                 std::pair{"order fact", result.committed_facts.orders.size() == 1},
                 std::pair{"order unit scales", result.committed_facts.orders.size() == 1 &&
-                                                       result.committed_facts.orders.at(0).price_scale &&
-                                                       result.committed_facts.orders.at(0).price_scale->decimal_places() == 2 &&
+                                                       result.committed_facts.orders.at(0).price_scale ==
+                                                               PriceScale::from_decimal_places(2) &&
                                                        result.committed_facts.orders.at(0).quantity_decimal_places == 0},
                 std::pair{"execution fact", result.committed_facts.executions.size() == 1},
                 std::pair{"execution unit scales", result.committed_facts.executions.size() == 1 &&
-                                                           result.committed_facts.executions.at(0).price_scale &&
-                                                           result.committed_facts.executions.at(0).price_scale->decimal_places() == 2 &&
+                                                           result.committed_facts.executions.at(0).price_scale ==
+                                                                   PriceScale::from_decimal_places(2) &&
                                                            result.committed_facts.executions.at(0).quantity_decimal_places == 0},
                 std::pair{"fee fact", result.committed_facts.executions.size() == 1 &&
                                               result.committed_facts.executions.at(0).fees.size() == 1},
                 std::pair{"lifecycle fact", result.committed_facts.lifecycle_events.size() == 1 &&
                                                     result.committed_facts.lifecycle_events.at(0).plan.positions.size() == 1},
+                std::pair{"position transition ordering", result.committed_facts.position_transitions.size() == 2 &&
+                                                                  result.committed_facts.executions.at(0).accounting_sequence == 1 &&
+                                                                  result.committed_facts.lifecycle_events.at(0).accounting_sequence == 2 &&
+                                                                  result.committed_facts.position_transitions.at(0).accounting_sequence == 1 &&
+                                                                  result.committed_facts.position_transitions.at(1).accounting_sequence == 2},
+                std::pair{"position transition snapshots", result.committed_facts.position_transitions.size() == 2 &&
+                                                                   result.committed_facts.position_transitions.at(0).before.side() == PositionSide::Flat &&
+                                                                   result.committed_facts.position_transitions.at(0).after.quantity().scaled_units() == 1 &&
+                                                                   result.committed_facts.position_transitions.at(1).before.quantity().scaled_units() == 1 &&
+                                                                   result.committed_facts.position_transitions.at(1).after.quantity().scaled_units() == 2 &&
+                                                                   result.committed_facts.position_transitions.at(0).quantity_decimal_places == 0 &&
+                                                                   result.committed_facts.position_transitions.at(0).is_consistent() &&
+                                                                   result.committed_facts.position_transitions.at(1).is_consistent()},
                 std::pair{"cash transfer facts", result.committed_facts.cash_transfers.size() == 2},
                 std::pair{"shared transfer identity", result.committed_facts.cash_transfers.size() == 2 &&
                                                               std::get<CashTransferId>(result.committed_facts.cash_transfers.at(0).source) ==
@@ -310,7 +332,7 @@ namespace {
         bool valid = true;
         for (const auto &[name, passed] : checks) {
             if (!passed) {
-                std::fprintf(stderr, "failed check: %s\n", name);
+                std::cerr << "failed check: " << name << '\n';
                 valid = false;
             }
         }
@@ -369,7 +391,7 @@ namespace {
                            result.committed_facts.cash_transfers.size() == 1 &&
                            result.capture_status == RunCaptureStatus::Complete;
         if (!valid) {
-            std::fprintf(stderr, "aborted-prefix result did not match expected state\n");
+            std::cerr << "aborted-prefix result did not match expected state\n";
         }
         return valid;
     }
@@ -447,7 +469,7 @@ namespace {
                            final_jpy->amount.scaled_units() == 0 &&
                            result.committed_facts.cash_transfers.size() == 1;
         if (!valid) {
-            std::fprintf(stderr, "post-run event affected the captured result\n");
+            std::cerr << "post-run event affected the captured result\n";
         }
         return valid;
     }
@@ -514,22 +536,24 @@ namespace {
                            final_usd->amount.scaled_units() == 10'500 &&
                            result.committed_facts.cash_transfers.size() == 1;
         if (!valid) {
-            std::fprintf(stderr, "typed replay failure has a stale time or account snapshot\n");
+            std::cerr << "typed replay failure has a stale time or account snapshot\n";
         }
         return valid;
     }
 
 } // namespace
 
-int main() {
+int main() try {
     const bool complete = captures_account_history_and_keeps_sink_failure_separate();
     const bool aborted = preserves_committed_prefix_when_strategy_callback_throws();
     const bool sink_exception = records_sink_exception_without_changing_completion();
     const bool bounded = excludes_events_after_the_run_end();
     const bool typed_failure = records_the_time_of_a_typed_historical_failure();
     if (!complete || !aborted || !sink_exception || !bounded || !typed_failure) {
-        std::fprintf(stderr, "accounting result capture integration failed\n");
+        std::cerr << "accounting result capture integration failed\n";
         return 1;
     }
     return 0;
+} catch (...) {
+    return 99;
 }

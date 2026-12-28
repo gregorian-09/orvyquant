@@ -155,7 +155,12 @@ namespace {
                 .attribution = order_id,
                 .category_id = static_cast<FeeCategoryId>(1)};
         result.committed_facts.executions.push_back(
-                {.fill = fill, .cash_posting = trade_cash, .fees = {execution_fee}, .price_scale = price_scale, .quantity_decimal_places = 3});
+                {.fill = fill,
+                 .cash_posting = trade_cash,
+                 .fees = {execution_fee},
+                 .price_scale = price_scale,
+                 .quantity_decimal_places = 3,
+                 .accounting_sequence = 4});
         result.committed_facts.lifecycle_fees.push_back(
                 {.id = {.kind = OrderLifecycleFeeKind::Accepted,
                         .source = OrderSubmissionId{.sequence = 3,
@@ -183,21 +188,48 @@ namespace {
                                                 .normalized_payload = "distribution"}};
         const auto lifecycle_amount = money(eur, 125);
         const auto lifecycle_due = MarketTimestamp{std::chrono::nanoseconds{20}};
+        const auto lifecycle_plan = LifecyclePostingPlan{
+                .positions = {{.instrument_id = instrument,
+                               .direction = PositionSide::Long,
+                               .quantity = required(Quantity::from_scaled_units(500))}},
+                .cash = {{.amount = cash(50)}},
+                .receivables = {CreateLifecycleReceivable{
+                        .id = lifecycle_key,
+                        .amount = lifecycle_amount,
+                        .due_at = lifecycle_due}},
+                .obligations = {CreateLifecycleObligation{
+                        .id = lifecycle_key,
+                        .due_at = lifecycle_due,
+                        .legs = {LifecycleCashLeg{.amount = money(eur, -200)}}}}};
         result.committed_facts.lifecycle_events.push_back(
                 {.event = lifecycle_event,
                  .applied_at = MarketTimestamp{std::chrono::nanoseconds{15}},
-                 .plan = {.positions = {{.instrument_id = instrument,
-                                         .direction = PositionSide::Long,
-                                         .quantity = required(Quantity::from_scaled_units(500))}},
-                          .cash = {{.amount = cash(50)}},
-                          .receivables = {CreateLifecycleReceivable{
-                                  .id = lifecycle_key,
-                                  .amount = lifecycle_amount,
-                                  .due_at = lifecycle_due}},
-                          .obligations = {CreateLifecycleObligation{
-                                  .id = lifecycle_key,
-                                  .due_at = lifecycle_due,
-                                  .legs = {LifecycleCashLeg{.amount = money(eur, -200)}}}}}});
+                 .plan = lifecycle_plan,
+                 .accounting_sequence = 5});
+        auto position_before_fill = Position{instrument};
+        auto position_after_fill = position_before_fill;
+        static_cast<void>(position_after_fill.apply_fill(fill));
+        auto position_after_lifecycle = position_after_fill;
+        static_cast<void>(position_after_lifecycle.apply_adjustment(
+                PositionSide::Long, required(Quantity::from_scaled_units(500))));
+        result.committed_facts.position_transitions = {
+                {.accounting_sequence = 4,
+                 .instrument_id = instrument,
+                 .before = position_before_fill,
+                 .after = position_after_fill,
+                 .effective_at = fill.executed_at(),
+                 .applied_at = trade_cash.posting_time,
+                 .source_kind = PositionAccountingSourceKind::Execution,
+                 .quantity_decimal_places = 3},
+                {.accounting_sequence = 5,
+                 .instrument_id = instrument,
+                 .before = position_after_fill,
+                 .after = position_after_lifecycle,
+                 .effective_at = lifecycle_event.envelope.effective_at,
+                 .applied_at = MarketTimestamp{std::chrono::nanoseconds{15}},
+                 .source_kind = PositionAccountingSourceKind::Lifecycle,
+                 .quantity_decimal_places = 3},
+        };
         result.committed_facts.open_receivables.push_back(
                 {.id = lifecycle_key,
                  .balance = {.amount = lifecycle_amount, .due_at = lifecycle_due}});
@@ -374,6 +406,8 @@ namespace {
                 first.find(R"("quantity":{"scaled_units":12000,"decimal_places":3},"type":"limit","limit_price":{"scaled_units":1250,"decimal_places":2})") != std::string::npos,
                 first.find(R"("time_in_force":"day","expires_at_ns":19)") != std::string::npos,
                 first.find(R"("executions":[{"fill":{"execution_id":9,"order_id":1)") != std::string::npos,
+                first.find(R"("accounting_sequence":4,"source_kind":"execution","instrument_id":8)") != std::string::npos,
+                first.find(R"("position_transitions":[{"accounting_sequence":4,"source_kind":"execution")") != std::string::npos,
                 first.find(R"("price":{"scaled_units":1250,"decimal_places":2},"quantity":{"scaled_units":5000,"decimal_places":3})") != std::string::npos,
                 first.find(R"("instrument_id":8,"side":"long","quantity":{"scaled_units":500,"decimal_places":3})") != std::string::npos,
                 first.find(R"("attribution":{"kind":"order","id":1},"category_id":1)") != std::string::npos,

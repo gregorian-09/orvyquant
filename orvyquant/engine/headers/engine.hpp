@@ -431,7 +431,7 @@ namespace orvyquant {
                 }
                 const ReplayEvent &historical = std::forward<decltype(entry)>(entry);
                 const auto historical_time = historical.available_at();
-                if (const auto observed = notify_historical_input(historical); !observed) {
+                if (auto observed = notify_historical_input(historical); !observed) {
                     if constexpr (!std::same_as<std::remove_cvref_t<HistoricalInputObserver>,
                                                 std::nullptr_t>) {
                         if (previous_historical_time) {
@@ -445,7 +445,7 @@ namespace orvyquant {
                     }
                     return observed;
                 }
-                if (const auto valid = std::invoke(validate_historical, historical);
+                if (auto valid = std::invoke(validate_historical, historical);
                     !valid) {
                     if constexpr (!std::same_as<std::remove_cvref_t<HistoricalInputObserver>,
                                                 std::nullptr_t>) {
@@ -6030,8 +6030,10 @@ namespace orvyquant {
             const HardRiskGateType &hard_risk_gate = {},
             const OrderEligibilityPolicyType &order_eligibility = {},
             const ReportDeliveryPolicyType &report_delivery = {},
-            Boundary &&result_boundary = nullptr,
-            OrderSnapshot &&order_snapshot = nullptr,
+            Boundary &&result_boundary = nullptr, // NOLINT(cppcoreguidelines-missing-std-forward): forwarded once to scheduled replay.
+            OrderSnapshot &&order_snapshot = // NOLINT(cppcoreguidelines-missing-std-forward):
+                                             // this observer is invoked more than once.
+            nullptr,
             HistoricalInputObserver &&historical_input_observer = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                                   // observer is borrowed across input rows.
             nullptr) {
@@ -6109,7 +6111,8 @@ namespace orvyquant {
                                         return state.finish_at_run_end<AccountingReplayError>(
                                                 run_ended_at, replay);
                                     },
-                                    std::forward<decltype(start)>(start), result_boundary,
+                                    std::forward<decltype(start)>(start),
+                                    std::forward<Boundary>(result_boundary),
                                     historical_input_observer);
                         });
             } catch (...) {
@@ -6307,8 +6310,12 @@ namespace orvyquant {
             Events &&events, Policy &&policy, CashModel &&cash_model,
             FeeModelType &&fee_model, LifecycleModel &lifecycle_model,
             InstrumentLifecycleEventStore &event_store, const InstrumentTermsCatalog &terms,
-            PortfolioLedger &ledger, OrderSubmissions &orders, Observer &&observe,
-            Strategy &&strategy, RunMetadata metadata, Schedule schedule,
+            PortfolioLedger &ledger, OrderSubmissions &orders,
+            Observer &&observe, // NOLINT(cppcoreguidelines-missing-std-forward):
+                                // observer is borrowed by the run-scoped pipeline.
+            Strategy &&strategy, // NOLINT(cppcoreguidelines-missing-std-forward):
+                                 // strategy is retained by reference in the capture wrapper.
+            RunMetadata metadata, Schedule schedule,
             ValuationProvider valuation_provider, const std::size_t pending_capacity = 0,
             const QuoteQualityPolicy quote_quality = {},
             const ReplayInputCapabilities input_capabilities = {},
@@ -6387,10 +6394,12 @@ namespace orvyquant {
         };
         try {
             auto replayed = replay_with_accounting_and_instrument_lifecycle(
-                    std::forward<Events>(events), policy, cash_model, fee_model,
+                    std::forward<Events>(events), std::forward<Policy>(policy),
+                    std::forward<CashModel>(cash_model), std::forward<FeeModelType>(fee_model),
                     lifecycle_model, event_store, terms, ledger, orders, observe,
                     captured_strategy, pending_capacity, quote_quality, input_capabilities,
-                    session_calendar, order_validation, hard_risk_gate, order_eligibility,
+                    session_calendar, std::forward<ValidationPolicy>(order_validation),
+                    hard_risk_gate, order_eligibility,
                     report_delivery, boundary, capture_replay_orders, historical_input);
             if (!replayed) {
                 replay_failure.emplace(std::move(replayed).error());
@@ -6447,11 +6456,7 @@ namespace orvyquant {
         if (replay_orders_captured) {
             result.committed_facts.orders = std::move(replay_order_records);
         }
-        if constexpr (std::same_as<Sink, NoRunResultSink>) {
-            deliver_run_result(result, sink);
-        } else {
-            deliver_run_result(result, sink);
-        }
+        deliver_run_result(result, sink);
         return Outcome::success(AccountingReplayCaptureOutcome{
                 .result = std::move(result), .replay_failure = std::move(replay_failure)});
     }

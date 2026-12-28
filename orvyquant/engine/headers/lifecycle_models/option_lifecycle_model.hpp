@@ -23,7 +23,7 @@ namespace orvyquant {
             using Outcome = Result<Proposal, LifecycleDiagnostic>;
             const auto instrument = one_instrument(event);
             const auto* option = std::get_if<OptionInstrumentTerms>(&terms.family_terms);
-            if (!instrument || *instrument != terms.terms.instrument_id || !option ||
+            if (!instrument || *instrument != terms.terms.instrument_id || option == nullptr ||
                 terms.terms.asset_class != AssetClass::Option) {
                 return fail(event, instrument, LifecyclePreparationIssue::WrongInstrumentFamily);
             }
@@ -76,7 +76,7 @@ namespace orvyquant {
         }
 
         /// This built-in model has no private state to commit.
-        static void commit(Proposal&&) noexcept {}
+        static void commit([[maybe_unused]] const Proposal &proposal) noexcept {}
 
     private:
         [[nodiscard]] static std::optional<InstrumentId> one_instrument(
@@ -93,7 +93,9 @@ namespace orvyquant {
             const InstrumentLifecycleEvent& event, const std::optional<InstrumentId> instrument,
             const LifecyclePreparationIssue issue) {
             return Result<Proposal, LifecycleDiagnostic>::failure(
-                LifecycleDiagnostic{event.envelope.key, instrument, issue});
+                LifecycleDiagnostic{.event = event.envelope.key,
+                                    .instrument_id = instrument,
+                                    .issue = issue});
         }
 
         [[nodiscard]] static Result<LifecyclePositionAdjustment, LifecycleDiagnostic> reduce_position(
@@ -102,7 +104,9 @@ namespace orvyquant {
             const PositionSide expected_side, const std::uint8_t quantity_scale) {
             using Outcome = Result<LifecyclePositionAdjustment, LifecycleDiagnostic>;
             const auto fail_adjustment = [&](const LifecyclePreparationIssue issue) {
-                return Outcome::failure(LifecycleDiagnostic{event.envelope.key, instrument, issue});
+                return Outcome::failure(LifecycleDiagnostic{.event = event.envelope.key,
+                                                           .instrument_id = instrument,
+                                                           .issue = issue});
             };
             if (contracts.scaled_units() == 0 || quantity_scale > max_quantity_decimal_places) {
                 return fail_adjustment(LifecyclePreparationIssue::InvalidEventData);
@@ -126,8 +130,9 @@ namespace orvyquant {
                           const Quantity contracts, const bool invert) {
             using Outcome = Result<std::vector<LifecycleSettlementLeg>, LifecycleDiagnostic>;
             if (contracts.scaled_units() == 0) {
-                return Outcome::failure({event.envelope.key, instrument,
-                    LifecyclePreparationIssue::InvalidEventData});
+                return Outcome::failure({.event = event.envelope.key,
+                                         .instrument_id = instrument,
+                                         .issue = LifecyclePreparationIssue::InvalidEventData});
             }
             std::uint64_t contract_scale = 1;
             for (std::uint8_t place = 0; place < common.quantity_decimal_places; ++place) {
@@ -144,8 +149,9 @@ namespace orvyquant {
                         if (!converted || converted->remainder != 0 ||
                             leg.quantity_decimal_places > max_quantity_decimal_places) {
                             return Result<LifecycleSettlementLeg, LifecycleDiagnostic>::failure(
-                                {event.envelope.key, instrument,
-                                 LifecyclePreparationIssue::ArithmeticOutOfRange});
+                                {.event = event.envelope.key,
+                                 .instrument_id = instrument,
+                                 .issue = LifecyclePreparationIssue::ArithmeticOutOfRange});
                         }
                         LifecycleAssetLeg output{leg.instrument_id,
                             {converted->quotient, leg.quantity_decimal_places, leg.negative != invert}};
@@ -156,15 +162,17 @@ namespace orvyquant {
                             common.quantity_decimal_places, invert, terms.settlement_rounding);
                         if (!amount_units) {
                             return Result<LifecycleSettlementLeg, LifecycleDiagnostic>::failure(
-                                {event.envelope.key, instrument,
-                                 LifecyclePreparationIssue::ArithmeticOutOfRange});
+                                {.event = event.envelope.key,
+                                 .instrument_id = instrument,
+                                 .issue = LifecyclePreparationIssue::ArithmeticOutOfRange});
                         }
                         const auto amount = Money::from_scaled_units(leg.amount.currency_id(),
                             *amount_units, leg.amount.decimal_places());
                         if (!amount) {
                             return Result<LifecycleSettlementLeg, LifecycleDiagnostic>::failure(
-                                {event.envelope.key, instrument,
-                                 LifecyclePreparationIssue::ArithmeticOutOfRange});
+                                {.event = event.envelope.key,
+                                 .instrument_id = instrument,
+                                 .issue = LifecyclePreparationIssue::ArithmeticOutOfRange});
                         }
                         return Result<LifecycleSettlementLeg, LifecycleDiagnostic>::success(
                             LifecycleCashLeg{*amount});
@@ -226,7 +234,7 @@ namespace orvyquant {
             plan.positions.push_back(std::move(reduction).value());
             if (!legs.empty()) {
                 plan.obligations.emplace_back(CreateLifecycleObligation{
-                    event.envelope.key, settlement_at, std::move(legs)});
+                    .id = event.envelope.key, .due_at = settlement_at, .legs = std::move(legs)});
             }
             return Outcome::success(Proposal{std::move(plan)});
         }
@@ -297,7 +305,7 @@ namespace orvyquant {
             });
             if (!legs.empty()) {
                 plan.obligations.emplace_back(CreateLifecycleObligation{
-                    event.envelope.key, expiry.settlement_at, std::move(legs)});
+                    .id = event.envelope.key, .due_at = expiry.settlement_at, .legs = std::move(legs)});
             }
             return Outcome::success(Proposal{std::move(plan)});
         }

@@ -40,7 +40,7 @@ namespace orvyquant {
             }
             if (const auto* payment = std::get_if<CashDistributionPaymentEvent>(&event.payload)) {
                 const auto* entitlement = ledger.lifecycle_event(payment->entitlement);
-                if (!entitlement || entitlement->envelope.terms_instrument_id != *instrument ||
+                if (entitlement == nullptr || entitlement->envelope.terms_instrument_id != *instrument ||
                     !std::holds_alternative<CashDistributionEntitlementEvent>(entitlement->payload) ||
                     !ledger.receivable(payment->entitlement)) {
                     return failure(event, instrument, LifecyclePreparationIssue::MissingLifecycleReference);
@@ -53,7 +53,7 @@ namespace orvyquant {
         }
 
         /// This built-in model has no private state to commit.
-        static void commit(Proposal&&) noexcept {}
+        static void commit([[maybe_unused]] const Proposal &proposal) noexcept {}
 
     private:
         [[nodiscard]] static std::optional<InstrumentId> single_instrument(
@@ -70,7 +70,9 @@ namespace orvyquant {
             const InstrumentLifecycleEvent& event, const std::optional<InstrumentId> instrument,
             const LifecyclePreparationIssue issue) {
             return Result<Proposal, LifecycleDiagnostic>::failure(
-                LifecycleDiagnostic{event.envelope.key, instrument, issue});
+                LifecycleDiagnostic{.event = event.envelope.key,
+                                    .instrument_id = instrument,
+                                    .issue = issue});
         }
 
         [[nodiscard]] static Result<Proposal, LifecycleDiagnostic> prepare_split(
@@ -132,8 +134,12 @@ namespace orvyquant {
                     const auto delta = current < transformed->quotient
                         ? transformed->quotient - current : current - transformed->quotient;
                     const bool grows = current < transformed->quotient;
-                    const auto direction = grows ? position->side()
-                        : (position->side() == PositionSide::Long ? PositionSide::Short : PositionSide::Long);
+                    auto direction = position->side();
+                    if (!grows) {
+                        direction = position->side() == PositionSide::Long
+                                            ? PositionSide::Short
+                                            : PositionSide::Long;
+                    }
                     const auto quantity = Quantity::from_scaled_units(delta);
                     if (!quantity || direction == PositionSide::Flat) {
                         return failure(event, instrument, LifecyclePreparationIssue::ArithmeticOutOfRange);
@@ -170,7 +176,9 @@ namespace orvyquant {
             }
             LifecyclePostingPlan plan;
             plan.receivables.emplace_back(CreateLifecycleReceivable{
-                event.envelope.key, *amount, entitlement.payable_at});
+                .id = event.envelope.key,
+                .amount = *amount,
+                .due_at = entitlement.payable_at});
             return Outcome::success(Proposal{std::move(plan)});
         }
     };

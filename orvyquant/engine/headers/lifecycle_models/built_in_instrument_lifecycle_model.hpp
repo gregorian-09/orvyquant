@@ -30,14 +30,15 @@ namespace orvyquant {
                     return FxLifecycleModel::prepare(event, terms, ledger);
                 } else {
                     return Result<Proposal, LifecycleDiagnostic>::failure(
-                        {event.envelope.key, terms.terms.instrument_id,
-                         LifecyclePreparationIssue::UnsupportedPayload});
+                        {.event = event.envelope.key,
+                         .instrument_id = terms.terms.instrument_id,
+                         .issue = LifecyclePreparationIssue::UnsupportedPayload});
                 }
             }, terms.family_terms);
         }
 
         /// The built-in family models retain no staged state.
-        static void commit(Proposal&&) noexcept {}
+        static void commit([[maybe_unused]] const Proposal &proposal) noexcept {}
     };
 
 }  // namespace orvyquant

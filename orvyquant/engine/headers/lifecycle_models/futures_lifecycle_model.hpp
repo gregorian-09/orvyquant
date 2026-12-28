@@ -23,7 +23,7 @@ namespace orvyquant {
             using Outcome = Result<Proposal, LifecycleDiagnostic>;
             const auto instrument = one_instrument(event);
             const auto* future = std::get_if<FuturesInstrumentTerms>(&terms.family_terms);
-            if (!instrument || *instrument != terms.terms.instrument_id || !future ||
+            if (!instrument || *instrument != terms.terms.instrument_id || future == nullptr ||
                 terms.terms.asset_class != AssetClass::Future) {
                 return fail(event, instrument, LifecyclePreparationIssue::WrongInstrumentFamily);
             }
@@ -57,7 +57,7 @@ namespace orvyquant {
                         current->quantity()});
                 }
                 Proposal proposal{std::move(plan), settlement->final_settlement
-                    ? std::optional<InstrumentId>{*instrument} : std::nullopt};
+                    ? instrument : std::nullopt};
                 if (settlement->final_settlement) {
                     proposal.close_instrument_at(*instrument, event.envelope.effective_at);
                 }
@@ -73,7 +73,7 @@ namespace orvyquant {
                     current->quantity().scaled_units() != 0) {
                     return fail(event, instrument, LifecyclePreparationIssue::UnresolvedDeliveryExposure);
                 }
-                Proposal proposal{LifecyclePostingPlan{}, *instrument};
+                Proposal proposal{LifecyclePostingPlan{}, instrument};
                 proposal.close_instrument_at(*instrument, event.envelope.effective_at);
                 return Outcome::success(std::move(proposal));
             }
@@ -90,7 +90,7 @@ namespace orvyquant {
         }
 
         /// This built-in model has no private state to commit.
-        static void commit(Proposal&&) noexcept {}
+        static void commit([[maybe_unused]] const Proposal &proposal) noexcept {}
 
     private:
         [[nodiscard]] static std::optional<InstrumentId> one_instrument(
@@ -107,7 +107,9 @@ namespace orvyquant {
             const InstrumentLifecycleEvent& event, const std::optional<InstrumentId> instrument,
             const LifecyclePreparationIssue issue) {
             return Result<Proposal, LifecycleDiagnostic>::failure(
-                LifecycleDiagnostic{event.envelope.key, instrument, issue});
+                LifecycleDiagnostic{.event = event.envelope.key,
+                                    .instrument_id = instrument,
+                                    .issue = issue});
         }
     };
 

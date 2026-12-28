@@ -6,6 +6,7 @@
 #include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
 #include "orvyquant/domain/headers/accounting/lifecycle_posting.hpp"
 #include "orvyquant/domain/headers/accounting/position.hpp"
+#include "orvyquant/domain/headers/accounting/position_accounting_transition.hpp"
 #include "orvyquant/domain/headers/common/currency_id.hpp"
 #include "orvyquant/domain/headers/common/market_timestamp.hpp"
 #include "orvyquant/domain/headers/common/quantity.hpp"
@@ -88,13 +89,39 @@ namespace orvyquant {
         std::vector<FeePosting> fees;                        ///< Fees and rebates committed with the fill.
         std::optional<PriceScale> price_scale;               ///< Price scale active at execution time.
         std::optional<std::uint8_t> quantity_decimal_places; ///< Quantity scale active at execution time.
+        std::uint64_t accounting_sequence{};                 ///< Ledger order shared with its position transition.
     };
 
     /// One committed instrument-lifecycle transition and its applied posting plan.
     struct RunLifecycleRecord {
-        InstrumentLifecycleEvent event; ///< Source revision and family-specific terms.
-        MarketTimestamp applied_at;     ///< Time at which the ledger committed the plan.
-        LifecyclePostingPlan plan;      ///< Position, cash, receivable, and obligation effects.
+        InstrumentLifecycleEvent event;      ///< Source revision and family-specific terms.
+        MarketTimestamp applied_at;          ///< Time at which the ledger committed the plan.
+        LifecyclePostingPlan plan;           ///< Position, cash, receivable, and obligation effects.
+        std::uint64_t accounting_sequence{}; ///< Ledger order shared with its position transitions.
+    };
+
+    /// Position change with source ordering and the captured quantity scale.
+    struct RunPositionTransition {
+        std::uint64_t accounting_sequence{};                 ///< Matches the owning execution or lifecycle record.
+        InstrumentId instrument_id{};                        ///< Instrument whose position changed.
+        Position before;                                     ///< Position immediately before the committed transition.
+        Position after;                                      ///< Position immediately after the committed transition.
+        MarketTimestamp effective_at;                        ///< Economic time supplied by the source event.
+        MarketTimestamp applied_at;                          ///< Time at which the ledger committed the change.
+        PositionAccountingSourceKind source_kind{};          ///< Execution or lifecycle source kind.
+        std::optional<std::uint8_t> quantity_decimal_places; ///< Active quantity scale, when terms were captured.
+
+        /// Checks sequence, position identity, changed state, and any supplied quantity scale.
+        [[nodiscard]] bool is_consistent() const noexcept {
+            return accounting_sequence != 0 && before.instrument_id() == instrument_id &&
+                   after.instrument_id() == instrument_id &&
+                   (before.side() != after.side() ||
+                    before.quantity().scaled_units() != after.quantity().scaled_units()) &&
+                   (!quantity_decimal_places ||
+                    *quantity_decimal_places <= max_quantity_decimal_places) &&
+                   (source_kind == PositionAccountingSourceKind::Execution ||
+                    source_kind == PositionAccountingSourceKind::Lifecycle);
+        }
     };
 
     /// Fees posted for one accepted or rejected order lifecycle event.
@@ -118,13 +145,14 @@ namespace orvyquant {
 
     /// Append-only facts committed by one run, retained once rather than per sample.
     struct RunCommittedFacts {
-        std::vector<RunOrderRecord> orders;                     ///< Accepted orders in ID order.
-        std::vector<RunExecutionRecord> executions;             ///< Posted fills in execution-ID order.
-        std::vector<RunLifecycleRecord> lifecycle_events;       ///< Applied revisions in key order.
-        std::vector<RunLifecycleFeeRecord> lifecycle_fees;      ///< Posted lifecycle fees in event-ID order.
-        std::vector<CashPosting> cash_transfers;                ///< External deposits and withdrawals.
-        std::vector<RunOutstandingReceivable> open_receivables; ///< Unpaid entitlements at the boundary.
-        std::vector<RunOutstandingObligation> open_obligations; ///< Unsettled delivery legs at the boundary.
+        std::vector<RunOrderRecord> orders;                      ///< Accepted orders in ID order.
+        std::vector<RunExecutionRecord> executions;              ///< Posted fills in execution-ID order.
+        std::vector<RunLifecycleRecord> lifecycle_events;        ///< Applied revisions in key order.
+        std::vector<RunLifecycleFeeRecord> lifecycle_fees;       ///< Posted lifecycle fees in event-ID order.
+        std::vector<CashPosting> cash_transfers;                 ///< External deposits and withdrawals.
+        std::vector<RunOutstandingReceivable> open_receivables;  ///< Unpaid entitlements at the boundary.
+        std::vector<RunOutstandingObligation> open_obligations;  ///< Unsettled delivery legs at the boundary.
+        std::vector<RunPositionTransition> position_transitions; ///< Position changes in commit order.
     };
 
 } // namespace orvyquant

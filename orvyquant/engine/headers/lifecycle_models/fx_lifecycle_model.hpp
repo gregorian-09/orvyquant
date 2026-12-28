@@ -32,16 +32,16 @@ namespace orvyquant {
 
             if (const auto* spot = std::get_if<FxDeliverableSpotTradeEvent>(&event.payload)) {
                 const auto* spot_terms = std::get_if<DeliverableSpotTerms>(&terms.family_terms);
-                if (!spot_terms) {
+                if (spot_terms == nullptr) {
                     if (const auto* rolling = std::get_if<RollingSpotTerms>(&terms.family_terms)) {
                         spot_terms = &rolling->spot;
                     }
                 }
                 const auto* fill = ledger.execution_fill(spot->execution_id);
-                if (!fill) {
+                if (fill == nullptr) {
                     return fail(event, instrument, LifecyclePreparationIssue::MissingLifecycleReference);
                 }
-                if (!spot_terms || fill->instrument_id() != *instrument ||
+                if (spot_terms == nullptr || fill->instrument_id() != *instrument ||
                     !valid_spot_legs(spot_terms->base_currency, spot_terms->quote_currency,
                         spot->legs, fill->side()) ||
                     event.envelope.effective_at != fill->executed_at() ||
@@ -55,14 +55,15 @@ namespace orvyquant {
                 }
                 LifecyclePostingPlan plan;
                 plan.obligations.emplace_back(CreateLifecycleObligation{
-                    event.envelope.key, spot->value_at, std::move(legs)});
+                    .id = event.envelope.key, .due_at = spot->value_at, .legs = std::move(legs)});
                 return Outcome::success(Proposal{std::move(plan)});
             }
 
             if (const auto* rollover = std::get_if<FxTomNextRolloverEvent>(&event.payload)) {
                 const auto* rolling = std::get_if<RollingSpotTerms>(&terms.family_terms);
                 const auto obligation = ledger.obligation(rollover->obligation);
-                if (!rolling || !obligation || obligation->due_at != rollover->previous_value_date ||
+                if (rolling == nullptr || !obligation ||
+                    obligation->due_at != rollover->previous_value_date ||
                     rollover->next_value_date <= rollover->previous_value_date ||
                     std::ranges::any_of(rollover->adjustment_legs, [&](const auto& leg) {
                         const auto currency = leg.amount.currency_id();
@@ -72,7 +73,9 @@ namespace orvyquant {
                 }
                 LifecyclePostingPlan plan;
                 plan.obligations.emplace_back(RollLifecycleObligation{
-                    rollover->obligation, rollover->previous_value_date, rollover->next_value_date});
+                    .id = rollover->obligation,
+                    .previous_due_at = rollover->previous_value_date,
+                    .next_due_at = rollover->next_value_date});
                 for (const auto& leg : rollover->adjustment_legs) {
                     plan.cash.push_back({leg.amount});
                 }
@@ -94,7 +97,8 @@ namespace orvyquant {
             if (const auto* settlement = std::get_if<FxNdfSettlementEvent>(&event.payload)) {
                 const auto* ndf = std::get_if<NonDeliverableForwardTerms>(&terms.family_terms);
                 const auto* fixing = ledger.lifecycle_event(settlement->fixing);
-                if (!ndf || !fixing || fixing->envelope.terms_instrument_id != *instrument ||
+                if (ndf == nullptr || fixing == nullptr ||
+                    fixing->envelope.terms_instrument_id != *instrument ||
                     !std::holds_alternative<FxNdfFixingEvent>(fixing->payload)) {
                     return fail(event, instrument, LifecyclePreparationIssue::MissingLifecycleReference);
                 }
@@ -126,7 +130,7 @@ namespace orvyquant {
         }
 
         /// This built-in model has no private state to commit.
-        static void commit(Proposal&&) noexcept {}
+        static void commit([[maybe_unused]] const Proposal &proposal) noexcept {}
 
     private:
         [[nodiscard]] static std::optional<InstrumentId> one_instrument(
@@ -143,7 +147,9 @@ namespace orvyquant {
             const InstrumentLifecycleEvent& event, const std::optional<InstrumentId> instrument,
             const LifecyclePreparationIssue issue) {
             return Result<Proposal, LifecycleDiagnostic>::failure(
-                LifecycleDiagnostic{event.envelope.key, instrument, issue});
+                LifecycleDiagnostic{.event = event.envelope.key,
+                                    .instrument_id = instrument,
+                                    .issue = issue});
         }
 
         [[nodiscard]] static bool valid_spot_legs(const CurrencyId base,

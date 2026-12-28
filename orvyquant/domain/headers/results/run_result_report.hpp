@@ -189,6 +189,10 @@ namespace orvyquant {
             return enum_name(value, std::array<std::string_view, 3>{"flat", "long", "short"});
         }
 
+        [[nodiscard]] inline std::string_view name(const PositionAccountingSourceKind value) noexcept {
+            return enum_name(value, std::array<std::string_view, 2>{"execution", "lifecycle"});
+        }
+
         [[nodiscard]] inline std::string_view name(const EquityRateOrientation value) noexcept {
             switch (value) {
             case EquityRateOrientation::Direct:
@@ -619,6 +623,8 @@ namespace orvyquant {
             output.append("{\"fill\":");
             append_fill(output, record.fill, record.price_scale,
                         record.quantity_decimal_places);
+            output.append(",\"accounting_sequence\":");
+            append_integer(output, record.accounting_sequence);
             output.append(",\"cash_posting\":");
             append_cash_posting(output, record.cash_posting);
             output.append(",\"fees\":");
@@ -950,10 +956,40 @@ namespace orvyquant {
         inline void append_lifecycle_record(std::string &output, const RunLifecycleRecord &record) {
             output.append("{\"event\":");
             append_lifecycle_event(output, record.event);
+            output.append(",\"accounting_sequence\":");
+            append_integer(output, record.accounting_sequence);
             output.append(",\"applied_at_ns\":");
             append_timestamp(output, record.applied_at);
             output.append(",\"plan\":");
             append_lifecycle_plan(output, record.plan);
+            output.push_back('}');
+        }
+
+        inline void append_position_state(std::string &output, const Position &position,
+                                          const std::optional<std::uint8_t> quantity_decimal_places) {
+            output.append("{\"side\":");
+            append_string(output, name(position.side()));
+            output.append(",\"quantity\":");
+            append_quantity(output, position.quantity(), quantity_decimal_places);
+            output.push_back('}');
+        }
+
+        inline void append_position_transition(std::string &output,
+                                               const RunPositionTransition &transition) {
+            output.append("{\"accounting_sequence\":");
+            append_integer(output, transition.accounting_sequence);
+            output.append(",\"source_kind\":");
+            append_string(output, name(transition.source_kind));
+            output.append(",\"instrument_id\":");
+            append_identifier(output, transition.instrument_id);
+            output.append(",\"before\":");
+            append_position_state(output, transition.before, transition.quantity_decimal_places);
+            output.append(",\"after\":");
+            append_position_state(output, transition.after, transition.quantity_decimal_places);
+            output.append(",\"effective_at_ns\":");
+            append_timestamp(output, transition.effective_at);
+            output.append(",\"applied_at_ns\":");
+            append_timestamp(output, transition.applied_at);
             output.push_back('}');
         }
 
@@ -989,6 +1025,8 @@ namespace orvyquant {
             append_sequence(output, facts.cash_transfers, append_cash_posting);
             output.append(",\"lifecycle_events\":");
             append_sequence(output, facts.lifecycle_events, append_lifecycle_record);
+            output.append(",\"position_transitions\":");
+            append_sequence(output, facts.position_transitions, append_position_transition);
             output.append(",\"open_receivables\":");
             append_sequence(output, facts.open_receivables, append_outstanding_receivable);
             output.append(",\"open_obligations\":");
@@ -1366,6 +1404,8 @@ namespace orvyquant {
         append_integer(output, view.committed_facts().orders.size());
         output.append(",\"executions\":");
         append_integer(output, view.committed_facts().executions.size());
+        output.append(",\"position_transitions\":");
+        append_integer(output, view.committed_facts().position_transitions.size());
         output.append(",\"lifecycle_events\":");
         append_integer(output, view.committed_facts().lifecycle_events.size());
         output.append(",\"lifecycle_fee_events\":");
