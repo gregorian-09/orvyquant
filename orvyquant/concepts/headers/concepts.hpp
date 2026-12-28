@@ -14,6 +14,15 @@
 #include "orvyquant/domain/headers/accounting/cost_basis.hpp"
 #include "orvyquant/domain/headers/accounting/cash_asset_pnl.hpp"
 #include "orvyquant/domain/headers/accounting/portfolio_pnl.hpp"
+#include "orvyquant/domain/headers/common/result.hpp"
+#include "orvyquant/domain/headers/results/trade_cost_allocation.hpp"
+#include "orvyquant/domain/headers/results/trade_net_outcome.hpp"
+#include "orvyquant/domain/headers/results/trade_statistics.hpp"
+#include "orvyquant/domain/headers/results/portfolio_return_series.hpp"
+#include "orvyquant/domain/headers/results/historical_tail_risk.hpp"
+#include "orvyquant/domain/headers/results/experiment_selection.hpp"
+#include "orvyquant/domain/headers/results/cscv_pbo.hpp"
+#include "orvyquant/domain/headers/results/trade_outcome.hpp"
 #include "orvyquant/domain/headers/replay/latency_profile.hpp"
 #include "orvyquant/domain/headers/replay/latency_intervals.hpp"
 #include "orvyquant/domain/headers/replay/stochastic_latency_profile.hpp"
@@ -116,8 +125,7 @@ namespace orvyquant {
             (!requires(std::remove_reference_t<Strategy> &strategy) {
                 strategy.required_input_capabilities();
             }) || requires(const std::remove_reference_t<Strategy> &strategy) {
-                { strategy.required_input_capabilities() } ->
-                        std::same_as<StrategyInputRequirements>;
+                { strategy.required_input_capabilities() } -> std::same_as<StrategyInputRequirements>;
             };
 
     /// Exposes deterministic stage durations and immutable profile metadata.
@@ -132,8 +140,7 @@ namespace orvyquant {
     concept OrderEligibilityPolicy = requires(
             const Policy &policy, const MarketTimestamp decision_ready_at,
             const OrderRequest &request) {
-        { policy.order_effective_at(decision_ready_at, request) }
-                noexcept -> std::same_as<Result<MarketTimestamp, OrderEligibilityError>>;
+        { policy.order_effective_at(decision_ready_at, request) } noexcept -> std::same_as<Result<MarketTimestamp, OrderEligibilityError>>;
     };
 
     /// Plans report latency and optional ordered-stream/route attribution.
@@ -141,7 +148,7 @@ namespace orvyquant {
     concept ReportDeliveryPolicy = requires(
             const Policy &policy, const ReportDeliveryRequest &request) {
         { policy.plan(request) }
-                -> std::same_as<Result<ReportDeliveryDecision, ReportDeliveryPolicyError>>;
+          -> std::same_as<Result<ReportDeliveryDecision, ReportDeliveryPolicyError>>;
     };
 
     /// Resolves one named stage from observed timing evidence and explicit assumptions.
@@ -149,7 +156,7 @@ namespace orvyquant {
     concept LatencyIntervalResolutionPolicy = requires(
             const Policy &policy, const LatencyIntervalRequest &request) {
         { policy.resolve(request) }
-                -> std::same_as<Result<ResolvedLatencyInterval, LatencyIntervalError>>;
+          -> std::same_as<Result<ResolvedLatencyInterval, LatencyIntervalError>>;
     };
 
     /// Samples reproducible or explicitly non-reproducible latency from stable event context.
@@ -157,7 +164,7 @@ namespace orvyquant {
     concept StochasticLatencyProfilePolicy = requires(
             const Policy &policy, const LatencySampleContext &context) {
         { policy.sample(context) }
-                -> std::same_as<Result<LatencySampleRecord, LatencySamplingError>>;
+          -> std::same_as<Result<LatencySampleRecord, LatencySamplingError>>;
         { policy.metadata() } noexcept -> std::same_as<const LatencyStochasticMetadata &>;
         { policy.exactly_reproducible() } noexcept -> std::same_as<bool>;
     };
@@ -169,11 +176,11 @@ namespace orvyquant {
             const std::optional<InstrumentId> instrument,
             const LatencyEndpointId sender, const LatencyEndpointId receiver) {
         { policy.market_data_route(feed, instrument) }
-                -> std::same_as<Result<MarketDataRouteId, RouteBindingError>>;
+          -> std::same_as<Result<MarketDataRouteId, RouteBindingError>>;
         { policy.order_route(sender, receiver) }
-                -> std::same_as<Result<OrderRouteId, RouteBindingError>>;
+          -> std::same_as<Result<OrderRouteId, RouteBindingError>>;
         { policy.report_route(sender, receiver) }
-                -> std::same_as<Result<ReportRouteId, RouteBindingError>>;
+          -> std::same_as<Result<ReportRouteId, RouteBindingError>>;
     };
 
     struct IntentConflictPair;
@@ -514,6 +521,79 @@ namespace orvyquant {
             Model &model, const Fill &fill, const WorkingOrder &before, const WorkingOrder &after) {
         { std::invoke(model, fill, before, after) } -> std::same_as<CashPosting>;
     };
+
+    /// Read-only model that allocates family-specific realized P&L from one captured run.
+    template <typename Policy>
+    concept TradeRealizationPolicy =
+            !std::is_reference_v<Policy> &&
+            requires(const Policy &policy, const RunResultView<> &view) {
+                { policy.realize(view) } -> std::same_as<Result<TradeRealizationSeries, TradeRealizationError>>;
+            };
+
+    /// Read-only policy that groups committed position facts into trade outcomes.
+    template <typename Policy>
+    concept TradeGroupingPolicy =
+            !std::is_reference_v<Policy> &&
+            requires(const Policy &policy, const RunResultView<> &view,
+                     const TradeRealizationSeries &realizations) {
+                { policy.group(view, realizations) } -> std::same_as<Result<TradeOutcomeSeries, TradeGroupingError>>;
+            };
+
+    /// Read-only policy that assigns committed costs to trade-cycle outcomes.
+    template <typename Policy>
+    concept TradeCostAllocationPolicy =
+            !std::is_reference_v<Policy> &&
+            requires(const Policy &policy, const RunResultView<> &view,
+                     const TradeOutcomeSeries &outcomes) {
+                { policy.allocate(view, outcomes) } -> std::same_as<Result<TradeCostAllocationSeries, TradeCostAllocationError>>;
+            };
+
+    /// Computes source-currency trade counts, payoff, streak, and duration metrics.
+    template <typename Policy>
+    concept TradeStatisticsPolicy =
+            !std::is_reference_v<Policy> &&
+            requires(const Policy &policy, const TradeNetOutcomeSeries &outcomes) {
+                { policy.calculate(outcomes) }
+                  -> std::same_as<Result<TradeStatisticsReport, TradeStatisticsError>>;
+            };
+
+    /// Builds time-weighted periodic returns from equity marks and explicit flow boundaries.
+    template <typename Policy>
+    concept PortfolioReturnPolicy =
+            !std::is_reference_v<Policy> &&
+            requires(const Policy &policy, const RunResultView<> &view,
+                     const std::span<const PortfolioFlowBoundary> boundaries) {
+                { policy.calculate(view, boundaries) }
+                  -> std::same_as<Result<PortfolioReturnSeries, PortfolioReturnError>>;
+            };
+
+    /// Estimates empirical return-tail risk from an aligned portfolio return series.
+    template <typename Policy>
+    concept TailRiskPolicy =
+            !std::is_reference_v<Policy> &&
+            requires(const Policy &policy, const PortfolioReturnSeries &series) {
+                { policy.calculate(series) }
+                  -> std::same_as<Result<HistoricalTailRiskReport, HistoricalTailRiskError>>;
+            };
+
+    /// Estimates multiple-trial-deflated Sharpe for one selected experiment trial.
+    template <typename Policy>
+    concept DeflatedSharpePolicyContract =
+            !std::is_reference_v<Policy> &&
+            requires(const Policy &policy, const ExperimentResult &experiment,
+                     const std::string &trial_id) {
+                { policy.calculate(experiment, trial_id) }
+                  -> std::same_as<Result<DeflatedSharpeReport, DeflatedSharpeError>>;
+            };
+
+    /// Calculates CSCV probability of backtest overfitting over comparable trial returns.
+    template <typename Policy>
+    concept BacktestOverfittingPolicy =
+            !std::is_reference_v<Policy> &&
+            requires(const Policy &policy, const ExperimentResult &experiment) {
+                { policy.calculate(experiment) }
+                  -> std::same_as<Result<CscvPboReport, CscvPboError>>;
+            };
 
 } // namespace orvyquant
 
