@@ -28,6 +28,25 @@ namespace orvyquant {
             bool &active_;
         };
 
+        template <typename Value>
+        bool reserve_append(std::vector<Value> &values, const std::size_t additional) {
+            if (additional > values.max_size() - values.size()) {
+                return false;
+            }
+            const auto required = values.size() + additional;
+            if (required <= values.capacity()) {
+                return true;
+            }
+            const auto maximum = values.max_size();
+            const auto capacity = values.capacity();
+            auto grown = std::size_t{1};
+            if (capacity != 0) {
+                grown = capacity > maximum / 2 ? maximum : capacity * 2;
+            }
+            values.reserve(std::max(required, grown));
+            return true;
+        }
+
         template <typename Alternative, typename Variant>
         bool same_variant_alternative(
                 const Variant &left, const Variant &right) noexcept { // NOLINT(bugprone-easily-swappable-parameters): exact comparison needs two same-typed variant operands.
@@ -209,6 +228,10 @@ namespace orvyquant {
             }
             return Outcome::success(LifecyclePostingStatus::AlreadyApplied);
         }
+        if (accounting_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
+            return Outcome::failure(LifecyclePostingError::AccountingSequenceExhausted);
+        }
+        const auto next_accounting_sequence = accounting_sequence_ + 1;
 
         std::map<ExecutionId, LifecycleEventKey> staged_fx_execution;
         if (const auto *spot = std::get_if<FxDeliverableSpotTradeEvent>(&event.payload)) {
@@ -522,9 +545,36 @@ namespace orvyquant {
             }
         }
 
+        std::vector<PositionAccountingTransition> staged_transitions;
+        staged_transitions.reserve(staged_positions.size());
+        for (const auto &[instrument_id, after] : staged_positions) {
+            const auto before_entry = positions_.find(instrument_id);
+            const auto before = before_entry == positions_.end()
+                                        ? Position{instrument_id}
+                                        : before_entry->second;
+            if (before.side() == after.side() &&
+                before.quantity().scaled_units() == after.quantity().scaled_units()) {
+                continue;
+            }
+            staged_transitions.push_back(PositionAccountingTransition{
+                    .accounting_sequence = next_accounting_sequence,
+                    .before = before,
+                    .after = after,
+                    .effective_at = event.envelope.effective_at,
+                    .applied_at = applied_at,
+                    .instrument_id = instrument_id,
+                    .source_kind = PositionAccountingSourceKind::Lifecycle});
+        }
+        if (!reserve_append(position_transitions_, staged_transitions.size())) {
+            return Outcome::failure(LifecyclePostingError::PositionHistoryCapacityExceeded);
+        }
+
         std::map<LifecycleEventKey, PostedLifecycleEvent> staged_history;
         staged_history.emplace(key, PostedLifecycleEvent{
-                .event = event, .applied_at = applied_at, .plan = plan});
+                                            .event = event,
+                                            .applied_at = applied_at,
+                                            .plan = plan,
+                                            .accounting_sequence = next_accounting_sequence});
 
         for (const auto &[currency, balance] : staged_cash) {
             cash_.find(currency)->second = balance;
@@ -569,6 +619,10 @@ namespace orvyquant {
         if (!staged_fx_execution.empty()) {
             fx_spot_execution_history_.insert(staged_fx_execution.extract(staged_fx_execution.begin()));
         }
+        for (auto &transition : staged_transitions) {
+            position_transitions_.push_back(transition);
+        }
+        accounting_sequence_ = next_accounting_sequence;
         if (finalize != nullptr) {
             finalize(finalize_context);
         }
@@ -913,9 +967,29 @@ namespace orvyquant {
         if (const auto result = updated_position.apply_fill(fill); !result) {
             return Outcome::failure(result.error());
         }
+        if (accounting_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
+            return Outcome::failure(LedgerError::AccountingSequenceExhausted);
+        }
+        if (!reserve_append(position_transitions_, 1)) {
+            return Outcome::failure(LedgerError::PositionHistoryCapacityExceeded);
+        }
+        const auto next_accounting_sequence = accounting_sequence_ + 1;
+        const auto before_position = has_position ? existing_position->second : Position{instrument_id};
+        auto transition = PositionAccountingTransition{
+                .accounting_sequence = next_accounting_sequence,
+                .before = before_position,
+                .after = updated_position,
+                .effective_at = fill.executed_at(),
+                .applied_at = posting.posting_time,
+                .instrument_id = instrument_id,
+                .source_kind = PositionAccountingSourceKind::Execution};
 
         const auto trade = trades_.emplace_hint(prior, execution_id,
-                                                PostedTrade{.fill = fill, .posting = posting, .fees = std::move(fees), .lifecycle_fee_ids = std::move(lifecycle_fee_ids)});
+                                                PostedTrade{.fill = fill,
+                                                            .posting = posting,
+                                                            .fees = std::move(fees),
+                                                            .lifecycle_fee_ids = std::move(lifecycle_fee_ids),
+                                                            .accounting_sequence = next_accounting_sequence});
         if (has_position) {
             existing_position->second = updated_position;
         } else {
@@ -933,6 +1007,8 @@ namespace orvyquant {
         for (const auto &staged : additional_cash) {
             cash_.find(staged.currency)->second = staged.balance;
         }
+        position_transitions_.push_back(transition);
+        accounting_sequence_ = next_accounting_sequence;
         if (finalize != nullptr) {
             finalize(finalize_context);
         }

@@ -11,6 +11,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -47,16 +48,32 @@ namespace orvyquant {
     /// Diagnostics retained with known P&L components when the report is incomplete.
     using CashAssetPnlDiagnostic = std::variant<CashAssetPnlError, ValuationError>;
 
+    /// One FIFO lot portion closed by a committed cash-asset execution.
+    struct CashAssetRealizedSlice {
+        Money gross_realized;                 ///< Signed gross P&L for this exact matched portion.
+        ExecutionId opening_execution_id;     ///< Execution that opened the matched lot.
+        ExecutionId closing_execution_id;     ///< Execution that closed this portion of the lot.
+        Quantity quantity;                    ///< Matched units in `quantity_decimal_places`.
+        MarketTimestamp opened_at;            ///< Opening execution time of the matched lot.
+        MarketTimestamp closed_at;            ///< Closing execution time.
+        PositionSide position_side;           ///< Direction of the exposure being closed.
+        std::uint8_t quantity_decimal_places; ///< Explicit scale for `quantity`.
+    };
+
+    static_assert(std::is_trivially_copyable_v<CashAssetRealizedSlice>);
+    static_assert(sizeof(CashAssetRealizedSlice) <= 64);
+
     /// Gross cash-asset P&L, signed fees, and completeness for one snapshot.
     struct CashAssetPnlReport {
-        CurrencyId pricing_currency;                     ///< Currency used for every reported monetary component.
-        Money gross_realized;                            ///< Known realized P&L through the snapshot time.
-        std::optional<Money> gross_unrealized;           ///< Empty when open exposure cannot be marked.
-        std::optional<Money> gross_total;                ///< Realized plus unrealized, only when both are known.
-        std::vector<FeePosting> fee_components;          ///< In-scope postings effective by `as_of`, kept signed.
-        std::optional<Money> signed_fee_total;           ///< Positive charges and negative rebates in P&L units.
-        std::optional<Money> net_total;                  ///< Gross total minus signed fees when complete.
-        std::vector<CashAssetPnlDiagnostic> diagnostics; ///< Incompleteness reasons; component values remain available.
+        CurrencyId pricing_currency;                         ///< Currency used for every reported monetary component.
+        Money gross_realized;                                ///< Known realized P&L through the snapshot time.
+        std::optional<Money> gross_unrealized;               ///< Empty when open exposure cannot be marked.
+        std::optional<Money> gross_total;                    ///< Realized plus unrealized, only when both are known.
+        std::vector<FeePosting> fee_components;              ///< In-scope postings effective by `as_of`, kept signed.
+        std::optional<Money> signed_fee_total;               ///< Positive charges and negative rebates in P&L units.
+        std::optional<Money> net_total;                      ///< Gross total minus signed fees when complete.
+        std::vector<CashAssetPnlDiagnostic> diagnostics;     ///< Incompleteness reasons; component values remain available.
+        std::vector<CashAssetRealizedSlice> realized_slices; ///< Exact FIFO allocations for closed lot portions.
 
         /// Returns whether all required components were computed successfully.
         [[nodiscard]] bool complete() const noexcept {
@@ -98,7 +115,8 @@ namespace orvyquant {
                                       .fee_components = {},
                                       .signed_fee_total = std::nullopt,
                                       .net_total = std::nullopt,
-                                      .diagnostics = {}};
+                                      .diagnostics = {},
+                                      .realized_slices = {}};
             FifoCostBasisBook basis;
             std::optional<MarketTimestamp> previous_fill_time;
             for (const auto &fill_input : input.fills) {
@@ -119,16 +137,19 @@ namespace orvyquant {
                 if (fill_input.pricing_currency != input.terms.pricing_currency_id()) {
                     return Outcome::failure(CashAssetPnlError::FillCurrencyMismatch);
                 }
-                const auto matches = realized_for_fill(basis.lots(input.instrument_id), fill_input,
-                                                       input.output_scale, rounding_);
+                auto matches = realized_for_fill(basis.lots(input.instrument_id), fill_input,
+                                                 input.output_scale, rounding_);
                 if (!matches) {
                     return Outcome::failure(matches.error());
                 }
-                const auto updated_realized = report.gross_realized.checked_add(matches.value());
-                if (!updated_realized) {
-                    return Outcome::failure(CashAssetPnlError::AmountOutOfRange);
+                for (auto &slice : matches.value()) {
+                    const auto updated_realized = report.gross_realized.checked_add(slice.gross_realized);
+                    if (!updated_realized) {
+                        return Outcome::failure(CashAssetPnlError::AmountOutOfRange);
+                    }
+                    report.gross_realized = *updated_realized;
+                    report.realized_slices.push_back(slice);
                 }
-                report.gross_realized = *updated_realized;
                 auto proposal = basis.prepare(fill_input);
                 if (!proposal) {
                     return Outcome::failure(CashAssetPnlError::InvalidCostBasisInput);
@@ -316,17 +337,14 @@ namespace orvyquant {
             return result ? Outcome::success(*result) : Outcome::failure(CashAssetPnlError::AmountOutOfRange);
         }
 
-        [[nodiscard]] static Result<Money, CashAssetPnlError> realized_for_fill(
+        [[nodiscard]] static Result<std::vector<CashAssetRealizedSlice>, CashAssetPnlError> realized_for_fill(
                 const std::span<const CostBasisLot> lots, const CostBasisInput &fill,
                 const PriceScale output_scale, const RoundingMode rounding) {
-            using Outcome = Result<Money, CashAssetPnlError>;
-            auto realized = zero_money(fill.pricing_currency, output_scale);
-            if (!realized) {
-                return Outcome::failure(CashAssetPnlError::AmountOutOfRange);
-            }
+            using Outcome = Result<std::vector<CashAssetRealizedSlice>, CashAssetPnlError>;
+            std::vector<CashAssetRealizedSlice> slices;
             const auto fill_side = side_for(fill.fill.side());
             if (!fill_side || lots.empty() || lots.front().side == *fill_side) {
-                return Outcome::success(*realized);
+                return Outcome::success(std::move(slices));
             }
             auto remaining = fill.fill.quantity();
             auto remaining_scale = fill.quantity_decimal_places;
@@ -351,16 +369,23 @@ namespace orvyquant {
                 if (!amount) {
                     return Outcome::failure(amount.error());
                 }
-                const auto next_realized = realized->checked_add(amount.value());
                 const auto next_remaining = Quantity::from_scaled_units(*fill_units - matched_units);
-                if (!next_realized || !next_remaining) {
+                if (!next_remaining) {
                     return Outcome::failure(CashAssetPnlError::AmountOutOfRange);
                 }
-                realized = next_realized;
+                slices.push_back(CashAssetRealizedSlice{
+                        .gross_realized = amount.value(),
+                        .opening_execution_id = lot.opening_execution_id,
+                        .closing_execution_id = fill.fill.execution_id(),
+                        .quantity = *matched,
+                        .opened_at = lot.opened_at,
+                        .closed_at = fill.fill.executed_at(),
+                        .position_side = lot.side,
+                        .quantity_decimal_places = common_scale});
                 remaining = *next_remaining;
                 remaining_scale = common_scale;
             }
-            return Outcome::success(*realized);
+            return Outcome::success(std::move(slices));
         }
 
         static void append_unrealized(CashAssetPnlReport &report, const std::span<const CostBasisLot> lots,

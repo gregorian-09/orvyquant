@@ -6,10 +6,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <limits>
 #include <new>
+#include <optional>
+#include <span>
 #include <thread>
 #include <variant>
+#include <vector>
 
 namespace {
 
@@ -40,48 +45,56 @@ namespace {
     constexpr InstrumentId second_stock{43};
     constexpr MarketTimestamp execution_time{std::chrono::seconds{10}};
 
+    template <typename Value>
+    constexpr Value required(const std::optional<Value> &value) {
+        if (!value) {
+            std::abort();
+        }
+        return *value;
+    }
+
     constexpr Money amount(const CurrencyId currency, const std::int64_t units,
                            const int scale = 2) {
-        return Money::from_scaled_units(currency, units, scale).value();
+        return required(Money::from_scaled_units(currency, units, scale));
     }
 
     constexpr Fill execution(const ExecutionId id, const InstrumentId stock,
                              const std::uint64_t shares, const OrderSide side = OrderSide::Buy) {
-        constexpr auto price = Price::from_scaled_units(10'000).value();
-        return Fill::from_execution(id, OrderId{7}, stock, side, price,
-                                    Quantity::from_scaled_units(shares).value(),
-                                    execution_time).value();
+        constexpr auto price = required(Price::from_scaled_units(10'000));
+        return required(Fill::from_execution(id, OrderId{7}, stock, side, price,
+                                             required(Quantity::from_scaled_units(shares)),
+                                             execution_time));
     }
 
-    constexpr CashPosting posting(const Fill& fill, const Money movement) {
+    constexpr CashPosting posting(const Fill &fill, const Money movement) {
         return {.amount = movement, .source = fill.execution_id(), .posting_time = execution_time};
     }
 
-    bool has_cash(const PortfolioLedger& ledger, const Money expected) {
+    bool has_cash(const PortfolioLedger &ledger, const Money expected) {
         const auto cash = ledger.cash(expected.currency_id());
         return cash && cash->currency_id() == expected.currency_id() &&
                cash->decimal_places() == expected.decimal_places() &&
                cash->scaled_units() == expected.scaled_units();
     }
 
-    bool has_position(const PortfolioLedger& ledger, const InstrumentId instrument,
+    bool has_position(const PortfolioLedger &ledger, const InstrumentId instrument,
                       const PositionSide side, const std::uint64_t units) {
         const auto position = ledger.position(instrument);
         return position && position->instrument_id() == instrument && position->side() == side &&
                position->quantity().scaled_units() == units;
     }
 
-    bool has_status(const Result<TradePostingStatus, TradePostingError>& result,
+    bool has_status(const Result<TradePostingStatus, TradePostingError> &result,
                     const TradePostingStatus expected) {
         return result && result.value() == expected;
     }
 
     template <typename Error>
-    bool has_error(const Result<TradePostingStatus, TradePostingError>& result, const Error expected) {
+    bool has_error(const Result<TradePostingStatus, TradePostingError> &result, const Error expected) {
         if (result) {
             return false;
         }
-        const auto* error = std::get_if<Error>(&result.error());
+        const auto *error = std::get_if<Error>(&result.error());
         return error && *error == expected;
     }
 
@@ -110,6 +123,53 @@ namespace {
                           TradePostingStatus::Applied) &&
                has_cash(ledger, amount(eur, 70'000)) && has_cash(ledger, amount(gbp, 10'000)) &&
                has_position(ledger, first_stock, PositionSide::Flat, 0);
+    }
+
+    bool committed_position_transitions_keep_same_time_commit_order() {
+        PortfolioLedger ledger;
+        constexpr auto opening = execution(ExecutionId{110}, first_stock, 2);
+        constexpr auto closing = execution(ExecutionId{111}, first_stock, 1, OrderSide::Sell);
+        constexpr auto opening_posting = posting(opening, amount(eur, -20'000));
+        constexpr auto closing_posting = posting(closing, amount(eur, 10'000));
+        if (!ledger.open_cash_balance(amount(eur, 100'000)) ||
+            !has_status(ledger.apply_trade(opening, opening_posting), TradePostingStatus::Applied) ||
+            !has_status(ledger.apply_trade(closing, closing_posting), TradePostingStatus::Applied) ||
+            !has_status(ledger.apply_trade(opening, opening_posting), TradePostingStatus::AlreadyApplied)) {
+            return false;
+        }
+        auto legacy_visitor_count = std::size_t{};
+        if (!ledger.visit_posted_trades(
+                    [&](const Fill &, const CashPosting &, const std::span<const orvyquant::FeePosting>) {
+                        ++legacy_visitor_count;
+                    })) {
+            return false;
+        }
+        if (legacy_visitor_count != 2 ||
+            !ledger.visit_lifecycle_history([](const orvyquant::InstrumentLifecycleEvent &,
+                                               const MarketTimestamp &,
+                                               const orvyquant::LifecyclePostingPlan &) {})) {
+            return false;
+        }
+        auto transitions = std::vector<orvyquant::PositionAccountingTransition>{};
+        if (!ledger.visit_position_transitions(
+                    [&](const orvyquant::PositionAccountingTransition &transition) {
+                        transitions.push_back(transition);
+                    })) {
+            return false;
+        }
+        return transitions.size() == 2 &&
+               transitions.at(0).accounting_sequence == 1 &&
+               transitions.at(1).accounting_sequence == 2 &&
+               transitions.at(0).source_kind == orvyquant::PositionAccountingSourceKind::Execution &&
+               transitions.at(1).source_kind == orvyquant::PositionAccountingSourceKind::Execution &&
+               transitions.at(0).before.side() == PositionSide::Flat &&
+               transitions.at(0).after.side() == PositionSide::Long &&
+               transitions.at(0).after.quantity().scaled_units() == 2 &&
+               transitions.at(1).before.quantity().scaled_units() == 2 &&
+               transitions.at(1).after.quantity().scaled_units() == 1 &&
+               transitions.at(0).effective_at == execution_time &&
+               transitions.at(0).applied_at == execution_time &&
+               transitions.at(0).is_consistent() && transitions.at(1).is_consistent();
     }
 
     bool rejected_cash_posting_leaves_no_new_position() {
@@ -167,7 +227,7 @@ namespace {
                 (void)ledger.apply_trade(second, second_debit);
                 orvyquant::test::clear_allocation_fault();
                 return false;
-            } catch (const std::bad_alloc&) {
+            } catch (const std::bad_alloc &) {
                 if (!has_cash(ledger, amount(eur, 80'000)) || ledger.position(second_stock) ||
                     !has_status(ledger.apply_trade(first, first_debit), TradePostingStatus::AlreadyApplied) ||
                     !has_position(ledger, first_stock, PositionSide::Long, 2)) {
@@ -175,9 +235,18 @@ namespace {
                 }
             }
         }
-        return has_status(ledger.apply_trade(second, second_debit), TradePostingStatus::Applied) &&
-               has_cash(ledger, amount(eur, 50'000)) &&
-               has_position(ledger, second_stock, PositionSide::Long, 3);
+        if (!has_status(ledger.apply_trade(second, second_debit), TradePostingStatus::Applied) ||
+            !has_cash(ledger, amount(eur, 50'000)) ||
+            !has_position(ledger, second_stock, PositionSide::Long, 3)) {
+            return false;
+        }
+        auto transitions = std::vector<orvyquant::PositionAccountingTransition>{};
+        return ledger.visit_position_transitions(
+                       [&](const orvyquant::PositionAccountingTransition &transition) {
+                           transitions.push_back(transition);
+                       }) &&
+               transitions.size() == 2 && transitions.at(0).accounting_sequence == 1 &&
+               transitions.at(1).accounting_sequence == 2;
     }
 
     bool reentry_does_not_observe_or_overwrite_an_uncommitted_trade(const bool fail_outer) {
@@ -194,31 +263,34 @@ namespace {
         }
 
         struct Reentry {
-            PortfolioLedger& ledger;
-            const Fill& outer;
-            const CashPosting& outer_debit;
-            const Fill& nested;
-            const CashPosting& nested_debit;
+            std::reference_wrapper<PortfolioLedger> ledger;
+            std::reference_wrapper<const Fill> outer;
+            std::reference_wrapper<const CashPosting> outer_debit;
+            std::reference_wrapper<const Fill> nested;
+            std::reference_wrapper<const CashPosting> nested_debit;
             bool blocked{false};
         };
-        Reentry reentry{ledger, outer, outer_debit, nested, nested_debit};
+        auto reentry = Reentry{.ledger = ledger,
+                               .outer = outer,
+                               .outer_debit = outer_debit,
+                               .nested = nested,
+                               .nested_debit = nested_debit};
         // The second allocation occurs after provisional insertion into trade history.
-        orvyquant::test::hook_allocation_after(1, [](void* context) {
+        orvyquant::test::hook_allocation_after(1, [](void *context) {
             auto& state = *static_cast<Reentry*>(context);
-            const auto exact = state.ledger.apply_trade(state.outer, state.outer_debit);
-            const auto different = state.ledger.apply_trade(state.nested, state.nested_debit);
-            const bool opened = state.ledger.open_cash_balance(amount(gbp, 500));
+            const auto exact = state.ledger.get().apply_trade(state.outer.get(), state.outer_debit.get());
+            const auto different = state.ledger.get().apply_trade(state.nested.get(), state.nested_debit.get());
+            const bool opened = state.ledger.get().open_cash_balance(amount(gbp, 500));
             state.blocked = has_error(exact, LedgerError::MutationInProgress) &&
                             has_error(different, LedgerError::MutationInProgress) && !opened &&
-                            !state.ledger.position(second_stock) &&
-                            has_cash(state.ledger, amount(eur, 80'000));
-        }, &reentry, fail_outer);
+                            !state.ledger.get().position(second_stock) &&
+                            has_cash(state.ledger.get(), amount(eur, 80'000)); }, &reentry, fail_outer);
 
         bool expected_outcome = false;
         try {
             const auto result = ledger.apply_trade(outer, outer_debit);
             expected_outcome = !fail_outer && has_status(result, TradePostingStatus::Applied);
-        } catch (const std::bad_alloc&) {
+        } catch (const std::bad_alloc &) {
             expected_outcome = fail_outer;
         }
         const bool hook_pending = orvyquant::test::clear_allocation_fault();
@@ -263,9 +335,9 @@ namespace {
                has_position(ledger, second_stock, PositionSide::Long, 3);
     }
 
-}  // namespace
+} // namespace
 
-int main() {
+int main() { // NOLINT(bugprone-exception-escape): successful test Result access is guarded by has_status.
     if (!stocks_share_cash_and_retries_leave_balances_intact()) {
         std::fputs("Trade postings did not preserve shared cash or execution identity\n", stderr);
         return 1;
@@ -277,6 +349,10 @@ int main() {
     }
     if (!allocation_failure_rolls_back_a_new_position_and_trade()) {
         std::fputs("Allocation failure did not roll back the trade\n", stderr);
+        return 1;
+    }
+    if (!committed_position_transitions_keep_same_time_commit_order()) {
+        std::fputs("Committed position transitions lost deterministic ledger order\n", stderr);
         return 1;
     }
     if (!reentry_does_not_observe_or_overwrite_an_uncommitted_trade(false) ||

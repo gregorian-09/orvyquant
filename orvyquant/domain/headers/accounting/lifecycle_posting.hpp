@@ -134,26 +134,28 @@ namespace orvyquant {
 
     /// Failures that must leave ledger state and event history unchanged.
     enum class LifecyclePostingError : std::uint8_t {
-        WrongThread,                 ///< Mutation was attempted outside the ledger owner thread.
-        MutationInProgress,          ///< A nested lifecycle or trade mutation was attempted.
-        ConflictingRevision,         ///< The same source revision was submitted with different content.
-        CashBalanceMissing,          ///< A posting currency has no opened cash balance.
-        CashMismatch,                ///< A posting has a different currency or decimal scale than the balance.
-        CashOutOfRange,              ///< Checked cash arithmetic overflowed or underflowed.
-        PositionOverflow,            ///< A position adjustment exceeds the supported quantity range.
-        InvalidPositionAdjustment,   ///< A position adjustment has a zero quantity or flat direction.
-        DuplicateReceivable,         ///< The source revision already owns a different receivable.
-        MissingReceivable,           ///< An adjustment or payment has no matching receivable.
-        ReceivableMismatch,          ///< The receivable's currency or scale differs from the adjustment.
-        ReceivableOutOfRange,        ///< Checked receivable arithmetic overflowed or underflowed.
-        DuplicateObligation,         ///< The source revision already owns a different obligation.
-        MissingObligation,           ///< No due obligation exists for the requested settlement.
-        ObligationNotDue,            ///< The event attempts settlement before the supplied due time.
-        InvalidPostingPlan,          ///< The plan contains an empty or internally inconsistent operation.
-        MissingExecutionReference,   ///< An FX spot obligation does not refer to a posted fill.
-        DuplicateExecutionReference, ///< One posted fill already owns an FX spot obligation.
-        InstrumentTermsUnavailable,  ///< An asset leg cannot be checked against point-in-time terms.
-        AssetQuantityScaleMismatch,  ///< An asset leg uses a different decimal quantity scale than its instrument.
+        WrongThread,                     ///< Mutation was attempted outside the ledger owner thread.
+        MutationInProgress,              ///< A nested lifecycle or trade mutation was attempted.
+        ConflictingRevision,             ///< The same source revision was submitted with different content.
+        CashBalanceMissing,              ///< A posting currency has no opened cash balance.
+        CashMismatch,                    ///< A posting has a different currency or decimal scale than the balance.
+        CashOutOfRange,                  ///< Checked cash arithmetic overflowed or underflowed.
+        PositionOverflow,                ///< A position adjustment exceeds the supported quantity range.
+        InvalidPositionAdjustment,       ///< A position adjustment has a zero quantity or flat direction.
+        DuplicateReceivable,             ///< The source revision already owns a different receivable.
+        MissingReceivable,               ///< An adjustment or payment has no matching receivable.
+        ReceivableMismatch,              ///< The receivable's currency or scale differs from the adjustment.
+        ReceivableOutOfRange,            ///< Checked receivable arithmetic overflowed or underflowed.
+        DuplicateObligation,             ///< The source revision already owns a different obligation.
+        MissingObligation,               ///< No due obligation exists for the requested settlement.
+        ObligationNotDue,                ///< The event attempts settlement before the supplied due time.
+        InvalidPostingPlan,              ///< The plan contains an empty or internally inconsistent operation.
+        MissingExecutionReference,       ///< An FX spot obligation does not refer to a posted fill.
+        DuplicateExecutionReference,     ///< One posted fill already owns an FX spot obligation.
+        InstrumentTermsUnavailable,      ///< An asset leg cannot be checked against point-in-time terms.
+        AssetQuantityScaleMismatch,      ///< An asset leg uses a different decimal quantity scale than its instrument.
+        AccountingSequenceExhausted,     ///< No further committed position-accounting event can be sequenced.
+        PositionHistoryCapacityExceeded, ///< The ledger cannot retain another position transition.
     };
 
 } // namespace orvyquant

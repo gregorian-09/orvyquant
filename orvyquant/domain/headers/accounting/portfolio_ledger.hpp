@@ -8,6 +8,7 @@
 #include "orvyquant/domain/headers/accounting/money.hpp"
 #include "orvyquant/domain/headers/accounting/lifecycle_posting.hpp"
 #include "orvyquant/domain/headers/accounting/position.hpp"
+#include "orvyquant/domain/headers/accounting/position_accounting_transition.hpp"
 #include "orvyquant/domain/headers/common/currency_id.hpp"
 #include "orvyquant/domain/headers/common/result.hpp"
 #include "orvyquant/domain/headers/execution/execution_id.hpp"
@@ -63,6 +64,8 @@ namespace orvyquant {
         ConflictingLifecycleRevision,      ///< A lifecycle identity was reused with different event or postings.
         ConflictingOrderLifecycleFeeEvent, ///< A fee event identity was reused with different postings.
         FeeAttributionMismatch,            ///< A fee posting does not identify its lifecycle event's order or submission.
+        AccountingSequenceExhausted,       ///< No further committed position-accounting event can be sequenced.
+        PositionHistoryCapacityExceeded,   ///< The ledger cannot retain another position transition.
     };
 
     /// Reports the failing ledger, cash, or position check.
@@ -119,6 +122,25 @@ namespace orvyquant {
         }
 
         /**
+         * @brief Visits position transitions in committed ledger order.
+         * @tparam Visitor Callable receiving one immutable transition.
+         * @param visitor Read-only callback invoked in monotonically increasing sequence order.
+         * @return False when called outside the ledger owner thread.
+         * @note The visitor must not mutate this ledger.
+         */
+        template <typename Visitor>
+            requires std::invocable<Visitor &, const PositionAccountingTransition &>
+        [[nodiscard]] bool visit_position_transitions(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
+            if (owner_ != std::this_thread::get_id()) {
+                return false;
+            }
+            for (const auto &transition : position_transitions_) {
+                std::invoke(visitor, transition);
+            }
+            return true;
+        }
+
+        /**
          * @brief Visits committed currency balances without copying or allocating.
          * @tparam Visitor Callable receiving currency ID and immutable money value.
          * @param visitor Read-only callback invoked in currency-ID order.
@@ -138,7 +160,7 @@ namespace orvyquant {
 
         /**
          * @brief Visits committed trades and their execution-time cash and fees.
-         * @tparam Visitor Callable receiving a fill, cash posting, and fee span.
+         * @tparam Visitor Callable receiving the original fill/cash/fee values, optionally with the ledger sequence.
          * @param visitor Read-only callback invoked in execution-ID order.
          * @return False when called outside the ledger owner thread.
          *
@@ -146,37 +168,55 @@ namespace orvyquant {
          * valid only for the duration of the callback.
          */
         template <typename Visitor>
-            requires std::invocable<Visitor &, const Fill &, const CashPosting &,
-                                    std::span<const FeePosting>>
-        [[nodiscard]] bool visit_posted_trades(Visitor &&visitor) const {
+            requires(std::invocable<Visitor &, const Fill &, const CashPosting &,
+                                    std::span<const FeePosting>, std::uint64_t> ||
+                     std::invocable<Visitor &, const Fill &, const CashPosting &,
+                                    std::span<const FeePosting>>)
+        [[nodiscard]] bool visit_posted_trades(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
             if (owner_ != std::this_thread::get_id()) {
                 return false;
             }
             for (const auto &[execution_id, trade] : trades_) {
                 static_cast<void>(execution_id);
-                std::invoke(visitor, trade.fill, trade.posting,
-                            std::span<const FeePosting>{trade.fees});
+                if constexpr (std::invocable<Visitor &, const Fill &, const CashPosting &,
+                                             std::span<const FeePosting>, std::uint64_t>) {
+                    std::invoke(visitor, trade.fill, trade.posting,
+                                std::span<const FeePosting>{trade.fees}, trade.accounting_sequence);
+                } else {
+                    std::invoke(visitor, trade.fill, trade.posting,
+                                std::span<const FeePosting>{trade.fees});
+                }
             }
             return true;
         }
 
         /**
          * @brief Visits committed lifecycle revisions and their posting plans.
-         * @tparam Visitor Callable receiving the source event, applied time, and plan.
+         * @tparam Visitor Callable receiving the source event, applied time, and plan, optionally with its sequence.
          * @param visitor Read-only callback invoked in lifecycle-key order.
          * @return False when called outside the ledger owner thread.
          * @note The visitor must not mutate this ledger.
          */
         template <typename Visitor>
-            requires std::invocable<Visitor &, const InstrumentLifecycleEvent &,
-                                    const MarketTimestamp &, const LifecyclePostingPlan &>
-        [[nodiscard]] bool visit_lifecycle_history(Visitor &&visitor) const {
+            requires(std::invocable<Visitor &, const InstrumentLifecycleEvent &,
+                                    const MarketTimestamp &, const LifecyclePostingPlan &,
+                                    std::uint64_t> ||
+                     std::invocable<Visitor &, const InstrumentLifecycleEvent &,
+                                    const MarketTimestamp &, const LifecyclePostingPlan &>)
+        [[nodiscard]] bool visit_lifecycle_history(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
             if (owner_ != std::this_thread::get_id()) {
                 return false;
             }
             for (const auto &[key, record] : lifecycle_history_) {
                 static_cast<void>(key);
-                std::invoke(visitor, record.event, record.applied_at, record.plan);
+                if constexpr (std::invocable<Visitor &, const InstrumentLifecycleEvent &,
+                                             const MarketTimestamp &, const LifecyclePostingPlan &,
+                                             std::uint64_t>) {
+                    std::invoke(visitor, record.event, record.applied_at, record.plan,
+                                record.accounting_sequence);
+                } else {
+                    std::invoke(visitor, record.event, record.applied_at, record.plan);
+                }
             }
             return true;
         }
@@ -191,7 +231,7 @@ namespace orvyquant {
         template <typename Visitor>
             requires std::invocable<Visitor &, const OrderLifecycleFeeEventId &,
                                     const MarketTimestamp &, std::span<const FeePosting>>
-        [[nodiscard]] bool visit_order_lifecycle_fee_history(Visitor &&visitor) const {
+        [[nodiscard]] bool visit_order_lifecycle_fee_history(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
             if (owner_ != std::this_thread::get_id()) {
                 return false;
             }
@@ -211,7 +251,7 @@ namespace orvyquant {
          */
         template <typename Visitor>
             requires std::invocable<Visitor &, const CashPosting &>
-        [[nodiscard]] bool visit_cash_transfers(Visitor &&visitor) const {
+        [[nodiscard]] bool visit_cash_transfers(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
             if (owner_ != std::this_thread::get_id()) {
                 return false;
             }
@@ -231,7 +271,7 @@ namespace orvyquant {
         template <typename Visitor>
             requires std::invocable<Visitor &, const LifecycleEventKey &,
                                     const LifecycleReceivableBalance &>
-        [[nodiscard]] bool visit_open_receivables(Visitor &&visitor) const {
+        [[nodiscard]] bool visit_open_receivables(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
             if (owner_ != std::this_thread::get_id()) {
                 return false;
             }
@@ -251,7 +291,7 @@ namespace orvyquant {
         template <typename Visitor>
             requires std::invocable<Visitor &, const LifecycleEventKey &,
                                     const LifecycleDueObligation &>
-        [[nodiscard]] bool visit_open_obligations(Visitor &&visitor) const {
+        [[nodiscard]] bool visit_open_obligations(Visitor &&visitor) const { // NOLINT(cppcoreguidelines-missing-std-forward): visitor is reused as an lvalue.
             if (owner_ != std::this_thread::get_id()) {
                 return false;
             }
@@ -388,12 +428,14 @@ namespace orvyquant {
         /**
          * @brief Atomically posts fees for one order lifecycle event and finalizes its transition.
          * @param id Stable event identity used to make retries idempotent.
+         * @param effective_at Market timestamp when the lifecycle event and its fees occurred.
+         * @param applied_at Ledger timestamp when the fee postings are recorded.
          * @param fees Charges or rebates attributed to the accepted order or rejected submission.
          * @param finalize No-throw callback that commits order and fee-model state.
-         * @return Applied, AlreadyApplied for identical event data, or the first validation failure.
+         * @return `Applied`, `AlreadyApplied` for identical event data, or the first validation failure.
          * @throws std::bad_alloc If staging or audit history cannot be allocated.
          *
-         * All cash changes, event history, and `finalize` commit under one
+         * @details All cash changes, event history, and `finalize` commit under one
          * ledger mutation guard. A rejected transaction leaves cash and history
          * unchanged. An exact retry does not invoke `finalize` a second time.
          */
@@ -540,12 +582,14 @@ namespace orvyquant {
             CashPosting posting;
             std::vector<FeePosting> fees;
             std::vector<OrderLifecycleFeeEventId> lifecycle_fee_ids;
+            std::uint64_t accounting_sequence;
         };
 
         struct PostedLifecycleEvent {
             InstrumentLifecycleEvent event;
             MarketTimestamp applied_at;
             LifecyclePostingPlan plan;
+            std::uint64_t accounting_sequence;
         };
 
         struct PostedOrderLifecycleFees {
@@ -586,6 +630,8 @@ namespace orvyquant {
         std::map<LifecycleEventKey, PostedLifecycleEvent> lifecycle_history_;
         std::map<OrderLifecycleFeeEventId, PostedOrderLifecycleFees> order_lifecycle_fee_history_;
         std::map<ExecutionId, LifecycleEventKey> fx_spot_execution_history_;
+        std::vector<PositionAccountingTransition> position_transitions_;
+        std::uint64_t accounting_sequence_{};
         bool mutation_active_{false};
     };
 

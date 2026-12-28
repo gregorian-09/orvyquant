@@ -87,6 +87,15 @@ namespace {
         }
         const auto &report = result.value();
         return report.complete() && report.gross_realized.scaled_units() == 6'000 &&
+               report.realized_slices.size() == 2 &&
+               report.realized_slices.at(0).opening_execution_id == ExecutionId{1} &&
+               report.realized_slices.at(0).closing_execution_id == ExecutionId{3} &&
+               report.realized_slices.at(0).quantity.scaled_units() == 2 &&
+               report.realized_slices.at(0).gross_realized.scaled_units() == 4'000 &&
+               report.realized_slices.at(1).opening_execution_id == ExecutionId{2} &&
+               report.realized_slices.at(1).closing_execution_id == ExecutionId{3} &&
+               report.realized_slices.at(1).quantity.scaled_units() == 2 &&
+               report.realized_slices.at(1).gross_realized.scaled_units() == 2'000 &&
                report.gross_unrealized && report.gross_unrealized->scaled_units() == 500 &&
                report.gross_total && report.gross_total->scaled_units() == 6'500 &&
                report.signed_fee_total && report.signed_fee_total->scaled_units() == 300 &&
@@ -156,10 +165,40 @@ namespace {
                                         mark(11'500, at_open + 2ns, at_open + 2ns));
         const auto result = CashAssetFifoPnlModel{RoundingMode::HalfEven}.calculate(input);
         return result && result.value().complete() && result.value().gross_realized.scaled_units() == 1'000 &&
+               result.value().realized_slices.size() == 1 &&
+               result.value().realized_slices.at(0).position_side == PositionSide::Short &&
+               result.value().realized_slices.at(0).opening_execution_id == ExecutionId{40} &&
+               result.value().realized_slices.at(0).closing_execution_id == ExecutionId{41} &&
+               result.value().realized_slices.at(0).quantity.scaled_units() == 1 &&
+               result.value().realized_slices.at(0).gross_realized.scaled_units() == 1'000 &&
                result.value().gross_unrealized && result.value().gross_unrealized->scaled_units() == 500 &&
                result.value().gross_total && result.value().gross_total->scaled_units() == 1'500 &&
                result.value().signed_fee_total && result.value().signed_fee_total->scaled_units() == 0 &&
                result.value().net_total && result.value().net_total->scaled_units() == 1'500;
+    }
+
+    /** @brief Closes only the old side of a reversal and records no synthetic opening outcome. */
+    bool records_realization_for_reversal_without_closing_reversed_exposure() {
+        const std::array fills{
+                fill_input(70, OrderSide::Buy, 10'000, 2, at_open),
+                fill_input(71, OrderSide::Sell, 11'000, 3, at_open + 1ns),
+        };
+        const auto input = report_input(
+                fills, {}, at_open + 2ns, mark(11'000, at_open + 2ns, at_open + 2ns));
+        const auto result = CashAssetFifoPnlModel{RoundingMode::HalfEven}.calculate(input);
+        if (!result || !result.value().complete() || result.value().realized_slices.size() != 1) {
+            return false;
+        }
+        const auto &slice = result.value().realized_slices.at(0);
+        return result.value().gross_realized.scaled_units() == 2'000 &&
+               result.value().gross_unrealized && result.value().gross_unrealized->scaled_units() == 0 &&
+               slice.opening_execution_id == ExecutionId{70} &&
+               slice.closing_execution_id == ExecutionId{71} &&
+               slice.position_side == PositionSide::Long &&
+               slice.quantity.scaled_units() == 2 &&
+               slice.quantity_decimal_places == 0 &&
+               slice.opened_at == at_open && slice.closed_at == at_open + 1ns &&
+               slice.gross_realized.scaled_units() == 2'000;
     }
 
     /** @brief Keeps gross components when a fee still needs explicit currency conversion. */
@@ -217,7 +256,9 @@ namespace {
 int main() noexcept try {
     if (!reports_fifo_example_components() || !preserves_known_components_without_mark() ||
         !diagnoses_stale_mark() || !rebates_increase_net_and_future_fees_are_excluded() ||
-        !reports_short_position_pnl() || !preserves_gross_when_fee_currency_is_unavailable() ||
+        !reports_short_position_pnl() ||
+        !records_realization_for_reversal_without_closing_reversed_exposure() ||
+        !preserves_gross_when_fee_currency_is_unavailable() ||
         !rounds_price_difference_after_subtraction()) {
         std::fputs("Cash-asset P&L report violated its contract\n", stderr);
         return 1;
