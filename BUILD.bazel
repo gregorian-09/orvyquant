@@ -352,6 +352,12 @@ cc_test(
 )
 
 cc_test(
+    name = "historical_tail_risk_test",
+    srcs = ["orvyquant/domain/tests/results/historical_tail_risk_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "order_validity_replay_test",
     srcs = [
         "orvyquant/domain/tests/test_support.hpp",
