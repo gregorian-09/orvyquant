@@ -394,6 +394,12 @@ cc_test(
 )
 
 cc_test(
+    name = "portfolio_return_series_test",
+    srcs = ["orvyquant/domain/tests/results/portfolio_return_series_test.cpp"],
+    deps = [":engine"],
+)
+
+cc_test(
     name = "order_validity_replay_test",
     srcs = [
         "orvyquant/domain/tests/test_support.hpp",
