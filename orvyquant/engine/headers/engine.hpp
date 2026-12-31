@@ -3271,10 +3271,8 @@ namespace orvyquant {
             }
 
             template <typename Policy>
-            static void notify_fill_applied(Policy &policy, const Fill &fill) noexcept {
-                if constexpr (requires {
-                                  { policy.on_fill_applied(fill) } noexcept;
-                              }) {
+            static void notify_fill_applied(Policy &policy, const Fill &fill) {
+                if constexpr (requires { policy.on_fill_applied(fill); }) {
                     policy.on_fill_applied(fill);
                 }
             }
@@ -5584,8 +5582,10 @@ namespace orvyquant {
      *               the triggering observation cannot also fill. Arrival-only
      * policies reject stop orders as unsupported. A const `noexcept
      * maximum_quote_age()` returning nonnegative nanoseconds sets an inclusive
-     * cache limit for the run. Policies may provide `noexcept on_fill_applied()` to
-     * track committed liquidity. Inputs are borrowed for the call. If both
+     * cache limit for the run. Policies may provide `on_fill_applied()` to
+     * observe committed fills. The hook runs after execution and accounting
+     * commit; if it throws, the run stops and the committed fill remains in
+     * the ledger and execution history. Inputs are borrowed for the call. If both
      * interfaces are provided, replay uses the arrival interface. Policies may
      * provide `noexcept try_begin_replay()` returning `bool` and `noexcept
      * end_replay()` returning `void` to guard a run. Failed acquisition returns
@@ -5644,6 +5644,7 @@ namespace orvyquant {
      * The optional event hooks bracket quote or trade print matching and
      * begin before any quote quality check.
      * `on_fill_applied` runs only after the engine successfully applies a fill.
+     * If the hook throws, the committed fill remains applied and replay stops.
      * Subscriptions filter strategy callback delivery only; execution, matching,
      * accounting, and report-visible state updates still process every event.
      * The subscription value is read once after `on_start` and before the first
@@ -5960,6 +5961,7 @@ namespace orvyquant {
      * @param historical_input_observer Optional observer called before historical
      * event validation and after flushing the preceding group on rejection. It
      * can stop input outside a result run's interval and preserve failure time.
+     * @param capital_policy Optional fill-time capital policy; the default is unrestricted.
      * @return Success or the first replay, execution, accounting, or lifecycle
      * failure.
      *
@@ -5978,12 +5980,14 @@ namespace orvyquant {
               typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy,
               typename Boundary = std::nullptr_t,
               typename OrderSnapshot = std::nullptr_t,
-              typename HistoricalInputObserver = std::nullptr_t>
+              typename HistoricalInputObserver = std::nullptr_t,
+              typename ExecutionCapitalPolicyType = UnrestrictedExecutionCapitalPolicy>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
                  OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
                  ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
+                 CapitalExecutionPolicy<ExecutionCapitalPolicyType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<FeeModelType>> &&
                  std::invocable<Observer &, const InstrumentLifecycleEvent &> &&
@@ -6031,12 +6035,13 @@ namespace orvyquant {
             const OrderEligibilityPolicyType &order_eligibility = {},
             const ReportDeliveryPolicyType &report_delivery = {},
             Boundary &&result_boundary = nullptr, // NOLINT(cppcoreguidelines-missing-std-forward): forwarded once to scheduled replay.
-            OrderSnapshot &&order_snapshot = // NOLINT(cppcoreguidelines-missing-std-forward):
-                                             // this observer is invoked more than once.
+            OrderSnapshot &&order_snapshot =      // NOLINT(cppcoreguidelines-missing-std-forward):
+                                                  // this observer is invoked more than once.
             nullptr,
             HistoricalInputObserver &&historical_input_observer = // NOLINT(cppcoreguidelines-missing-std-forward):
                                                                   // observer is borrowed across input rows.
-            nullptr) {
+            nullptr,
+            const ExecutionCapitalPolicyType &capital_policy = {}) {
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
             return Result<void, AccountingReplayError>::failure(
@@ -6052,12 +6057,21 @@ namespace orvyquant {
             return Result<void, AccountingReplayError>::failure(
                     ExecutionReplayFailure::PolicyInUse);
         }
+        const detail::ReplayPolicyGuard capital_guard{capital_policy};
+        if (!capital_guard.acquired()) {
+            return Result<void, AccountingReplayError>::failure(
+                    ExecutionReplayFailure::PolicyInUse);
+        }
         detail::ExecutionReplayState state{&ledger, policy, input_capabilities,
                                            session_calendar, &terms};
         state.set_order_eligibility_policy(order_eligibility);
         state.set_report_delivery_policy(report_delivery);
         state.set_order_validation(&terms, order_validation);
         state.set_hard_risk_gate(hard_risk_gate);
+        if constexpr (!std::same_as<ExecutionCapitalPolicyType,
+                                    UnrestrictedExecutionCapitalPolicy>) {
+            state.set_execution_capital_policy(capital_policy);
+        }
         auto replay_result = [&] {
             try {
                 return detail::run_strategy_with_lifecycle<AccountingReplayError>(
@@ -6272,6 +6286,7 @@ namespace orvyquant {
      * @param order_eligibility Order-path latency policy.
      * @param report_delivery Report visibility policy.
      * @param sink Optional sink receiving the finalized immutable result.
+     * @param capital_policy Optional caller-defined execution-capital decision policy.
      * @return Completed or aborted account result, or a capture setup failure.
      *
      * Account and committed facts are snapshotted at the opening and after the
@@ -6287,12 +6302,14 @@ namespace orvyquant {
               typename HardRiskGateType = detail::NoHardRiskGate,
               typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
               typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy,
-              typename Sink = NoRunResultSink>
+              typename Sink = NoRunResultSink,
+              typename ExecutionCapitalPolicyType = UnrestrictedExecutionCapitalPolicy>
         requires ReplayExecutionPolicy<Policy> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  ReplayHardRiskGate<HardRiskGateType> &&
                  OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
                  ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
+                 CapitalExecutionPolicy<ExecutionCapitalPolicyType> &&
                  CashPostingModel<std::remove_reference_t<CashModel>> &&
                  FeeModel<std::remove_reference_t<FeeModelType>> &&
                  InstrumentLifecycleModel<LifecycleModel> &&
@@ -6311,8 +6328,8 @@ namespace orvyquant {
             FeeModelType &&fee_model, LifecycleModel &lifecycle_model,
             InstrumentLifecycleEventStore &event_store, const InstrumentTermsCatalog &terms,
             PortfolioLedger &ledger, OrderSubmissions &orders,
-            Observer &&observe, // NOLINT(cppcoreguidelines-missing-std-forward):
-                                // observer is borrowed by the run-scoped pipeline.
+            Observer &&observe,  // NOLINT(cppcoreguidelines-missing-std-forward):
+                                 // observer is borrowed by the run-scoped pipeline.
             Strategy &&strategy, // NOLINT(cppcoreguidelines-missing-std-forward):
                                  // strategy is retained by reference in the capture wrapper.
             RunMetadata metadata, Schedule schedule,
@@ -6323,7 +6340,8 @@ namespace orvyquant {
             ValidationPolicy &&order_validation = {},
             const HardRiskGateType &hard_risk_gate = {},
             const OrderEligibilityPolicyType &order_eligibility = {},
-            const ReportDeliveryPolicyType &report_delivery = {}, Sink sink = {}) {
+            const ReportDeliveryPolicyType &report_delivery = {}, Sink sink = {},
+            const ExecutionCapitalPolicyType &capital_policy = {}) {
         using Provider = PortfolioRunResultProvider<ValuationProvider>;
         using Capture = RunResultCapture<Schedule, Provider>;
         using Outcome = Result<AccountingReplayCaptureOutcome, RunResultCaptureError>;
@@ -6400,7 +6418,8 @@ namespace orvyquant {
                     captured_strategy, pending_capacity, quote_quality, input_capabilities,
                     session_calendar, std::forward<ValidationPolicy>(order_validation),
                     hard_risk_gate, order_eligibility,
-                    report_delivery, boundary, capture_replay_orders, historical_input);
+                    report_delivery, boundary, capture_replay_orders, historical_input,
+                    capital_policy);
             if (!replayed) {
                 replay_failure.emplace(std::move(replayed).error());
             }

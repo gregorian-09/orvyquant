@@ -5,6 +5,27 @@ import sys
 import unittest
 from pathlib import Path
 
+workspace = os.environ["TEST_WORKSPACE"]
+runfiles = Path(os.environ["TEST_SRCDIR"])
+
+
+def load_policy_contracts():
+    """Load optional Protocol annotations from Bazel runfiles."""
+    contracts_path = runfiles / workspace / "python" / "orvyquant" / "orvyquant_policy_contracts.py"
+    spec = importlib.util.spec_from_file_location("orvyquant_policy_contracts", contracts_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load policy contracts at {contracts_path}")
+    contracts = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = contracts
+    spec.loader.exec_module(contracts)
+    return contracts
+
+
+policy_contracts = load_policy_contracts()
+ExecutionPolicy = policy_contracts.ExecutionPolicy
+FillAppliedObserver = policy_contracts.FillAppliedObserver
+OrderArrivalExecutionPolicy = policy_contracts.OrderArrivalExecutionPolicy
+
 
 def load_orvyquant_extension():
     workspace = os.environ["TEST_WORKSPACE"]
@@ -952,6 +973,361 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(len(trades[0].fees), 1)
         self.assertEqual(trades[0].fees[0].amount.scaled_units, 50)
 
+    ## @brief Runs user-defined fill, admission, risk, capital, timing, and report policies.
+    def test_custom_policy_bundle_runs_through_native_accounting(self):
+        first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        fill_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(first_time, orvyquant.Price.from_scaled_units(100), 7),
+                first_time,
+            ),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(fill_time, orvyquant.Price.from_scaled_units(100), 7),
+                fill_time,
+            ),
+        ]
+
+        class Strategy:
+            def __init__(self):
+                self.receipt = None
+                self.retained_event = None
+
+            ## @brief Places one order before the custom execution policy's later event.
+            def on_event(self, event, context):
+                if event.available_at.unix_nanoseconds == 10:
+                    self.retained_event = event
+                if event.available_at.unix_nanoseconds == 10:
+                    request = orvyquant.OrderRequest.market(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(3),
+                    )
+                    self.receipt = context.submit(orvyquant.OrderSubmissionId(1, 4), request)
+
+        class FillPolicy:
+            def __init__(self):
+                self.applied = []
+                self.proposals = 0
+                self.retained = None
+
+            ## @brief Proposes a fill only from the later event delivered by replay.
+            def __call__(self, event, order, accepted_at, cutoff, execution_id):
+                self.proposals += 1
+                self.retained = (event, order, accepted_at, cutoff)
+                if event.available_at.unix_nanoseconds != 20:
+                    return None
+                return orvyquant.Fill.from_execution(
+                    execution_id,
+                    order.id,
+                    order.request.instrument_id,
+                    order.request.side,
+                    event.bar_open_event().price,
+                    order.open_quantity,
+                    event.available_at,
+                )
+
+            ## @brief Records the post-commit notification from the native engine.
+            def on_fill_applied(self, fill):
+                self.applied.append(fill)
+
+        class Validator:
+            ## @brief Accepts the unchanged request with point-in-time instrument terms.
+            def validate(self, request, terms, _at):
+                self.instrument_id = terms.instrument_id if terms is not None else None
+                self.retained_terms = terms
+                return request
+
+        class RiskGate:
+            ## @brief Reads cash and caps admitted size through a typed risk decision.
+            def evaluate(self, _candidate, snapshot):
+                self.retained_snapshot = snapshot
+                self.cash_before = snapshot.cash(840).scaled_units
+                return orvyquant.RiskGateDecision.reduce_to(
+                    orvyquant.Quantity.from_scaled_units(2),
+                    orvyquant.RiskDiagnostic.make(1, 1),
+                )
+
+        class CapitalPolicy:
+            ## @brief Accepts the proposed trade while inspecting its owned snapshot.
+            def evaluate_execution(self, snapshot, candidate):
+                self.retained_snapshot = snapshot
+                self.retained_candidate = candidate
+                self.as_of = snapshot.as_of.unix_nanoseconds
+                self.quantity = candidate.fill.quantity.scaled_units
+                return orvyquant.CapitalExecutionDecision.accept()
+
+        class Eligibility:
+            ## @brief Makes order and cancellation effectiveness explicit at decision time.
+            def order_effective_at(self, decision_ready_at, _request):
+                return decision_ready_at
+
+        class Delivery:
+            ## @brief Uses a recorded zero-delay route for generated reports.
+            def plan(self, _request):
+                return orvyquant.ReportDeliveryPlan(0, profile_id=1, profile_version=1)
+
+        fill_policy = FillPolicy()
+        self.assertIsInstance(fill_policy, ExecutionPolicy)
+        self.assertIsInstance(fill_policy, FillAppliedObserver)
+        strategy = Strategy()
+        validator = Validator()
+        risk_gate = RiskGate()
+        capital_policy = CapitalPolicy()
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000, 0)))
+        self.assertTrue(
+            ledger.register_scale_metadata(
+                7,
+                840,
+                0,
+                1,
+                0,
+                first_time,
+                first_time,
+            )
+        )
+
+        cash_inputs = []
+        fee_inputs = []
+
+        def cash_posting(fill, before, after):
+            cash_inputs.append((fill, before, after))
+            amount = orvyquant.Money.from_scaled_units(
+                840, -fill.price.scaled_units * fill.quantity.scaled_units, 0
+            )
+            return orvyquant.CashPosting.for_execution(
+                amount, fill.execution_id, fill.executed_at
+            )
+
+        def fee_posting(fill, before, after):
+            fee_inputs.append((fill, before, after))
+            return []
+
+        def valuation_provider(effective_at):
+            amount = ledger.cash(840)
+            component = orvyquant.EquityObservationComponent(
+                orvyquant.EquityComponentKind.CASH, 840, None, amount, amount
+            )
+            return orvyquant.EquityObservation(
+                effective_at,
+                orvyquant.EquityObservationStatus.COMPLETE,
+                amount,
+                [component],
+            )
+
+        metadata = orvyquant.RunMetadata(
+            1,
+            "python-custom-policies-1",
+            "0.1.0",
+            first_time,
+            fill_time,
+            840,
+            orvyquant.ResultComponentDescriptor("python-policy-test", "1"),
+        )
+        captured = orvyquant.run_with_policies_accounted_capture(
+            events,
+            strategy,
+            fill_policy,
+            ledger,
+            cash_posting,
+            fee_posting,
+            valuation_provider,
+            metadata,
+            orvyquant.ObservationSchedule.every_effective_timestamp(),
+            order_validation_policy=validator,
+            hard_risk_gate=risk_gate,
+            capital_execution_policy=capital_policy,
+            order_eligibility=Eligibility(),
+            report_delivery=Delivery(),
+        )
+
+        self.assertTrue(captured.captured, captured.error_kind)
+        self.assertEqual(captured.result.completion, "completed")
+        self.assertIsNotNone(strategy.receipt)
+        self.assertTrue(strategy.receipt.accepted, strategy.receipt.error_kind)
+        self.assertGreaterEqual(fill_policy.proposals, 1)
+        self.assertEqual(len(fill_policy.applied), 1)
+        self.assertEqual(validator.instrument_id, 7)
+        self.assertEqual(validator.retained_terms.instrument_id, 7)
+        self.assertEqual(risk_gate.cash_before, 1_000)
+        with self.assertRaisesRegex(RuntimeError, "no longer active"):
+            risk_gate.retained_snapshot.cash(840)
+        self.assertEqual(capital_policy.as_of, 20)
+        self.assertEqual(capital_policy.quantity, 2)
+        self.assertEqual(capital_policy.retained_candidate.fill.quantity.scaled_units, 2)
+        self.assertEqual(capital_policy.retained_snapshot.as_of.unix_nanoseconds, 20)
+        self.assertEqual(strategy.retained_event.available_at.unix_nanoseconds, 10)
+        self.assertEqual(fill_policy.retained[0].available_at.unix_nanoseconds, 20)
+        self.assertEqual(fill_policy.retained[1].id, strategy.receipt.order_id)
+        self.assertEqual(fill_policy.retained[2].unix_nanoseconds, 10)
+        self.assertTrue(fill_policy.retained[3].includes(strategy.receipt.order_id))
+        self.assertEqual(cash_inputs[0][0].quantity.scaled_units, 2)
+        self.assertEqual(cash_inputs[0][1].open_quantity.scaled_units, 2)
+        self.assertEqual(cash_inputs[0][2].status, orvyquant.OrderStatus.FILLED)
+        self.assertEqual(fee_inputs[0][0].execution_id, cash_inputs[0][0].execution_id)
+        self.assertEqual(ledger.cash(840).scaled_units, 800)
+        self.assertEqual(ledger.positions()[0].quantity.scaled_units, 2)
+        self.assertEqual(len(ledger.posted_trades()), 1)
+        self.assertEqual(captured.result.observation_count, 2)
+        facts = json.loads(captured.result.to_json())["accounting"]["facts"]
+        self.assertEqual(len(facts["executions"]), 1)
+
+    ## @brief Dispatches quote-arrival callbacks through their distinct native policy shape.
+    def test_custom_order_arrival_policy_uses_standing_quote(self):
+        quote_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        decision_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        ask = orvyquant.QuoteSide(
+            orvyquant.Price.from_scaled_units(101),
+            orvyquant.Quantity.from_scaled_units(4),
+        )
+        bid = orvyquant.QuoteSide(
+            orvyquant.Price.from_scaled_units(100),
+            orvyquant.Quantity.from_scaled_units(5),
+        )
+        quote = orvyquant.QuoteEvent(
+            orvyquant.TopOfBook(bid, ask), quote_time, 7
+        )
+        events = [
+            orvyquant.ReplayEvent.from_quote_event(quote, quote_time),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(
+                    decision_time, orvyquant.Price.from_scaled_units(100), 7
+                ),
+                decision_time,
+            ),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(
+                    orvyquant.MarketTimestamp.from_unix_nanoseconds(30),
+                    orvyquant.Price.from_scaled_units(100),
+                    7,
+                ),
+                orvyquant.MarketTimestamp.from_unix_nanoseconds(30),
+            ),
+        ]
+
+        class Strategy:
+            ## @brief Submits after the quote has entered the standing cache.
+            def on_event(self, event, context):
+                if event.available_at.unix_nanoseconds == 20:
+                    request = orvyquant.OrderRequest.market(
+                        7, orvyquant.OrderSide.BUY, orvyquant.Quantity.from_scaled_units(2)
+                    )
+                    self.receipt = context.submit(
+                        orvyquant.OrderSubmissionId(1, 4), request
+                    )
+
+        class ArrivalPolicy:
+            def __init__(self):
+                self.arrivals = []
+                self.retained_quote = None
+                self.retained_order = None
+
+            ## @brief Fills from the visible ask and never receives generic event matching.
+            def on_order_arrival(self, quote_event, order, now, execution_id):
+                self.retained_quote = quote_event
+                self.retained_order = order
+                self.arrivals.append((quote_event.timestamp.unix_nanoseconds, now.unix_nanoseconds))
+                return orvyquant.Fill.from_execution(
+                    execution_id,
+                    order.id,
+                    order.request.instrument_id,
+                    order.request.side,
+                    quote_event.top_of_book.ask.price,
+                    order.open_quantity,
+                    now,
+                )
+
+        strategy = Strategy()
+        policy = ArrivalPolicy()
+        self.assertIsInstance(policy, OrderArrivalExecutionPolicy)
+        outcome = orvyquant.run_with_policies(events, strategy, policy)
+
+        self.assertTrue(outcome.succeeded, outcome.error_kind)
+        self.assertIsNotNone(strategy.receipt)
+        self.assertTrue(strategy.receipt.accepted, strategy.receipt.error_kind)
+        self.assertTrue(strategy.receipt.accepted)
+        self.assertEqual(policy.arrivals, [(10, 20)])
+        self.assertEqual(policy.retained_quote.timestamp.unix_nanoseconds, 10)
+        self.assertEqual(policy.retained_order.id, strategy.receipt.order_id)
+
+    ## @brief Keeps a committed fill when its post-commit Python hook raises.
+    def test_custom_fill_hook_failure_keeps_committed_accounting(self):
+        first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        fill_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(first_time, orvyquant.Price.from_scaled_units(100), 7),
+                first_time,
+            ),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(fill_time, orvyquant.Price.from_scaled_units(100), 7),
+                fill_time,
+            ),
+        ]
+
+        class Strategy:
+            ## @brief Places an order that the later event can fill.
+            def on_event(self, event, context):
+                if event.available_at.unix_nanoseconds == 10:
+                    request = orvyquant.OrderRequest.market(
+                        7, orvyquant.OrderSide.BUY, orvyquant.Quantity.from_scaled_units(1)
+                    )
+                    context.submit(orvyquant.OrderSubmissionId(1, 4), request)
+
+        class FillPolicy:
+            ## @brief Proposes a one-unit execution at the current event's price.
+            def __call__(self, event, order, _accepted_at, _cutoff, execution_id):
+                if event.available_at.unix_nanoseconds != 20:
+                    return None
+                return orvyquant.Fill.from_execution(
+                    execution_id,
+                    order.id,
+                    order.request.instrument_id,
+                    order.request.side,
+                    event.bar_open_event().price,
+                    order.open_quantity,
+                    event.available_at,
+                )
+
+            ## @brief Raises only after the engine has committed the proposed fill.
+            def on_fill_applied(self, _fill):
+                raise RuntimeError("observer failed after commit")
+
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000, 0)))
+        self.assertTrue(
+            ledger.register_scale_metadata(
+                7,
+                840,
+                0,
+                1,
+                0,
+                first_time,
+                first_time,
+            )
+        )
+
+        def cash_posting(fill, _before, _after):
+            amount = orvyquant.Money.from_scaled_units(840, -100, 0)
+            return orvyquant.CashPosting.for_execution(
+                amount, fill.execution_id, fill.executed_at
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "observer failed after commit"):
+            orvyquant.run_with_policies_accounted(
+                events,
+                Strategy(),
+                FillPolicy(),
+                ledger,
+                cash_posting,
+                lambda _fill, _before, _after: [],
+            )
+
+        self.assertEqual(ledger.cash(840).scaled_units, 900)
+        self.assertEqual(ledger.positions()[0].quantity.scaled_units, 1)
+        self.assertEqual(len(ledger.posted_trades()), 1)
+
     ## @brief Creates a contingent bracket with explicit limit exits through Python.
     def test_strategy_creates_bracket_with_explicit_limit_exits(self):
         first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
@@ -1008,7 +1384,9 @@ class AccountingBindingTest(unittest.TestCase):
 
         strategy = Strategy()
         ledger = orvyquant.PortfolioLedger()
-        self.assertTrue(ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2)))
+        self.assertTrue(
+            ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2))
+        )
 
         def cash_posting_model(fill, _before, _after):
             return orvyquant.CashPosting.for_execution(

@@ -886,6 +886,7 @@ py_test(
     srcs = ["python/tests/test_price_bindings.py"],
     main = "python/tests/test_price_bindings.py",
     data = ["//python/orvyquant:orvyquant_python"],
+    deps = ["//python/orvyquant:orvyquant_policy_contracts"],
     python_version = "3.14",
 )
 

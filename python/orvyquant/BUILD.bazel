@@ -1,9 +1,20 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
+load("@rules_python//python:defs.bzl", "py_library")
+
+py_library(
+    name = "orvyquant_policy_contracts",
+    srcs = ["orvyquant_policy_contracts.py"],
+    imports = ["python/orvyquant"],
+    visibility = ["//visibility:public"],
+)
 
 cc_library(
     name = "orvyquant_python_impl",
-    srcs = ["orvyquant_module.cpp"],
+    srcs = [
+        "orvyquant_module.cpp",
+        "python_policy_adapters.hpp",
+    ],
     deps = [
         "//:engine",
         "@nanobind//:nanobind",

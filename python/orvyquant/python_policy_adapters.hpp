@@ -1,0 +1,512 @@
+#ifndef ORVYQUANT_PYTHON_POLICY_ADAPTERS_HPP
+#define ORVYQUANT_PYTHON_POLICY_ADAPTERS_HPP
+
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+
+#include "orvyquant/engine/headers/engine.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+    namespace orvyquant_python_detail {
+
+        namespace nb = nanobind;
+
+        /** @brief Copies common point-in-time terms needed by a Python validator. */
+        struct InstrumentTermsView {
+            std::uint32_t instrument_id{};
+            std::uint8_t asset_class{};
+            std::uint32_t pricing_currency_id{};
+            std::uint8_t price_decimal_places{};
+            std::uint32_t quantity_unit_id{};
+            std::uint8_t quantity_decimal_places{};
+            std::optional<orvyquant::TickSize> tick_size;
+            std::optional<orvyquant::Quantity> quantity_increment;
+            std::uint64_t version{};
+            orvyquant::MarketTimestamp known_at{};
+            orvyquant::MarketTimestamp effective_at{};
+        };
+
+        /** @brief Python-safe copy of the order-acceptance cutoff passed to a fill policy. */
+        class OrderAcceptanceCutoffView {
+        public:
+            explicit OrderAcceptanceCutoffView(const orvyquant::OrderAcceptanceCutoff cutoff) noexcept
+                : cutoff_{cutoff} {}
+
+            [[nodiscard]] bool includes(const std::uint64_t order_id) const noexcept {
+                return order_id != 0 && cutoff_.includes(orvyquant::OrderId{order_id});
+            }
+
+        private:
+            orvyquant::OrderAcceptanceCutoff cutoff_;
+        };
+
+        /** @brief Produces an owned view of the common terms active at one instant. */
+        inline InstrumentTermsView terms_view(const orvyquant::InstrumentTermsRevision &revision,
+                                              const orvyquant::MarketTimestamp at) {
+            InstrumentTermsView view{
+                    .instrument_id = static_cast<std::uint32_t>(revision.terms.instrument_id),
+                    .asset_class = static_cast<std::uint8_t>(revision.terms.asset_class),
+                    .pricing_currency_id = static_cast<std::uint32_t>(revision.terms.pricing_currency_id),
+                    .price_decimal_places = static_cast<std::uint8_t>(
+                            revision.terms.price_scale.decimal_places()),
+                    .quantity_unit_id = static_cast<std::uint32_t>(revision.terms.quantity_unit_id),
+                    .quantity_decimal_places = revision.terms.quantity_decimal_places,
+                    .version = revision.version,
+                    .known_at = revision.known_at,
+                    .effective_at = revision.effective_at,
+            };
+            if (const auto *rules = revision.terms.rules_at(at); rules != nullptr) {
+                view.tick_size = rules->tick_size;
+                view.quantity_increment = rules->quantity_increment;
+            }
+            return view;
+        }
+
+        /** @brief Adapts a callable Python policy to C++ fill-proposal semantics. */
+        class ExecutionPolicyAdapter {
+        public:
+            explicit ExecutionPolicyAdapter(nb::object policy) : policy_{std::move(policy)} {
+                if (PyCallable_Check(policy_.ptr()) == 0) {
+                    throw nb::type_error("execution_policy must be callable");
+                }
+                if (nb::hasattr(policy_, "on_fill_applied") &&
+                    PyCallable_Check(policy_.attr("on_fill_applied").ptr()) == 0) {
+                    throw nb::type_error("on_fill_applied must be callable when provided");
+                }
+            }
+
+            [[nodiscard]] std::optional<orvyquant::Fill> operator()(
+                    const orvyquant::ReplayEvent &event, const orvyquant::WorkingOrder &order,
+                    const orvyquant::MarketTimestamp accepted_at,
+                    const orvyquant::OrderAcceptanceCutoff cutoff,
+                    const orvyquant::ExecutionId execution_id) const {
+                auto owned_event = event;
+                auto owned_order = order;
+                auto owned_accepted_at = accepted_at;
+                OrderAcceptanceCutoffView owned_cutoff{cutoff};
+                const auto result = policy_(nb::cast(std::move(owned_event)),
+                                            nb::cast(std::move(owned_order)),
+                                            nb::cast(std::move(owned_accepted_at)),
+                                            nb::cast(std::move(owned_cutoff)),
+                                            static_cast<std::uint64_t>(execution_id));
+                return optional_fill(result);
+            }
+
+            void on_fill_applied(const orvyquant::Fill &fill) const {
+                if (nb::hasattr(policy_, "on_fill_applied")) {
+                    auto owned_fill = fill;
+                    policy_.attr("on_fill_applied")(nb::cast(std::move(owned_fill)));
+                }
+            }
+
+        private:
+            [[nodiscard]] static std::optional<orvyquant::Fill> optional_fill(const nb::handle result) {
+                if (result.is_none()) {
+                    return std::nullopt;
+                }
+                return nb::cast<orvyquant::Fill>(result);
+            }
+
+            nb::object policy_;
+        };
+
+        /** @brief Adapts a Python quote-arrival policy without event matching. */
+        class OrderArrivalExecutionPolicyAdapter {
+        public:
+            explicit OrderArrivalExecutionPolicyAdapter(nb::object policy)
+                : policy_{std::move(policy)} {
+                if (!nb::hasattr(policy_, "on_order_arrival") ||
+                    PyCallable_Check(policy_.attr("on_order_arrival").ptr()) == 0) {
+                    throw nb::type_error(
+                            "arrival execution_policy must provide callable on_order_arrival()");
+                }
+                if (nb::hasattr(policy_, "on_fill_applied") &&
+                    PyCallable_Check(policy_.attr("on_fill_applied").ptr()) == 0) {
+                    throw nb::type_error("on_fill_applied must be callable when provided");
+                }
+            }
+
+            [[nodiscard]] std::optional<orvyquant::Fill> on_order_arrival(
+                    const orvyquant::QuoteEvent &quote, const orvyquant::WorkingOrder &order,
+                    const orvyquant::MarketTimestamp now,
+                    const orvyquant::ExecutionId execution_id) const {
+                auto owned_quote = quote;
+                auto owned_order = order;
+                auto owned_now = now;
+                const auto result = policy_.attr("on_order_arrival")(
+                        nb::cast(std::move(owned_quote)), nb::cast(std::move(owned_order)),
+                        nb::cast(std::move(owned_now)),
+                        static_cast<std::uint64_t>(execution_id));
+                if (result.is_none()) {
+                    return std::nullopt;
+                }
+                return nb::cast<orvyquant::Fill>(result);
+            }
+
+            void on_fill_applied(const orvyquant::Fill &fill) const {
+                if (nb::hasattr(policy_, "on_fill_applied")) {
+                    auto owned_fill = fill;
+                    policy_.attr("on_fill_applied")(nb::cast(std::move(owned_fill)));
+                }
+            }
+
+        private:
+            nb::object policy_;
+        };
+
+        /** @brief Adapts validation callbacks without allowing them to mutate orders. */
+        class OrderValidationPolicyAdapter {
+        public:
+            explicit OrderValidationPolicyAdapter(nb::object policy) : policy_{std::move(policy)} {
+                if (!policy_.is_none() &&
+                    (!nb::hasattr(policy_, "validate") ||
+                     PyCallable_Check(policy_.attr("validate").ptr()) == 0)) {
+                    throw nb::type_error("order_validation_policy must provide callable validate()");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Result<orvyquant::OrderRequest,
+                                            orvyquant::OrderValidationError>
+            validate(const orvyquant::OrderRequest &request,
+                     const orvyquant::InstrumentTermsRevision *terms,
+                     const orvyquant::MarketTimestamp at) const {
+                using Outcome = orvyquant::Result<orvyquant::OrderRequest,
+                                                  orvyquant::OrderValidationError>;
+                if (policy_.is_none()) {
+                    return Outcome::success(request);
+                }
+                auto owned_request = request;
+                auto owned_at = at;
+                nb::object terms_arg = nb::none();
+                if (terms != nullptr) {
+                    terms_arg = nb::cast(terms_view(*terms, at));
+                }
+                const auto result = policy_.attr("validate")(
+                        nb::cast(std::move(owned_request)), std::move(terms_arg),
+                        nb::cast(std::move(owned_at)));
+                if (result.is_none()) {
+                    return Outcome::failure(orvyquant::OrderValidationError::PolicyRejected);
+                }
+                return Outcome::success(nb::cast<orvyquant::OrderRequest>(result));
+            }
+
+        private:
+            nb::object policy_;
+        };
+
+        /** @brief Lifetime token for an admission-time read-only Python risk view. */
+        struct RiskSnapshotState {
+            const orvyquant::ExecutionRiskSnapshot *snapshot{};
+            bool active{true};
+        };
+
+        /** @brief Invalidates retained risk views after the policy callback returns. */
+        class RiskSnapshotScope {
+        public:
+            explicit RiskSnapshotScope(std::shared_ptr<RiskSnapshotState> state) noexcept
+                : state_{std::move(state)} {}
+
+            RiskSnapshotScope(const RiskSnapshotScope &) = delete;
+            RiskSnapshotScope &operator=(const RiskSnapshotScope &) = delete;
+            RiskSnapshotScope(RiskSnapshotScope &&) = delete;
+            RiskSnapshotScope &operator=(RiskSnapshotScope &&) = delete;
+
+            ~RiskSnapshotScope() {
+                if (state_) {
+                    state_->active = false;
+                    state_->snapshot = nullptr;
+                }
+            }
+
+        private:
+            std::shared_ptr<RiskSnapshotState> state_;
+        };
+
+        /** @brief Read-only Python handle for one hard-risk callback. */
+        class RiskSnapshotView {
+        public:
+            explicit RiskSnapshotView(std::shared_ptr<RiskSnapshotState> state) noexcept
+                : state_{std::move(state)} {}
+
+            [[nodiscard]] orvyquant::MarketTimestamp as_of() const {
+                return checked().as_of();
+            }
+
+            [[nodiscard]] std::optional<orvyquant::Money> cash(const std::uint32_t currency_id) const {
+                return checked().cash(orvyquant::CurrencyId{currency_id});
+            }
+
+            [[nodiscard]] std::optional<orvyquant::Position> position(
+                    const std::uint32_t instrument_id) const {
+                return checked().position(orvyquant::InstrumentId{instrument_id});
+            }
+
+            [[nodiscard]] std::optional<orvyquant::WorkingOrder> order(
+                    const std::uint64_t order_id) const {
+                return checked().order(orvyquant::OrderId{order_id});
+            }
+
+        private:
+            [[nodiscard]] const orvyquant::ExecutionRiskSnapshot &checked() const {
+                if (!state_ || !state_->active || state_->snapshot == nullptr) {
+                    throw std::runtime_error("risk snapshot is no longer active");
+                }
+                return *state_->snapshot;
+            }
+
+            std::shared_ptr<RiskSnapshotState> state_;
+        };
+
+        /** @brief Adapts a Python risk gate to the native validated decision path. */
+        class HardRiskGateAdapter {
+        public:
+            explicit HardRiskGateAdapter(nb::object policy) : policy_{std::move(policy)} {
+                if (!policy_.is_none() &&
+                    (!nb::hasattr(policy_, "evaluate") ||
+                     PyCallable_Check(policy_.attr("evaluate").ptr()) == 0)) {
+                    throw nb::type_error("hard_risk_gate must provide callable evaluate()");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Result<orvyquant::RiskGateDecision,
+                                            orvyquant::HardRiskGateError>
+            evaluate(const orvyquant::RiskCandidate &candidate,
+                     const orvyquant::ExecutionRiskSnapshot &snapshot) const {
+                using Outcome = orvyquant::Result<orvyquant::RiskGateDecision,
+                                                  orvyquant::HardRiskGateError>;
+                if (policy_.is_none()) {
+                    return Outcome::success(orvyquant::RiskGateDecision{
+                            .disposition = orvyquant::RiskGateDisposition::Allowed,
+                            .maximum_quantity = std::nullopt,
+                            .diagnostics = {},
+                    });
+                }
+                auto state = std::make_shared<RiskSnapshotState>();
+                state->snapshot = &snapshot;
+                const RiskSnapshotScope scope{state};
+                auto owned_candidate = candidate;
+                const auto result = policy_.attr("evaluate")(
+                        nb::cast(std::move(owned_candidate)), nb::cast(RiskSnapshotView{state}));
+                return Outcome::success(nb::cast<orvyquant::RiskGateDecision>(result));
+            }
+
+        private:
+            nb::object policy_;
+        };
+
+        /** @brief Owned snapshot and candidate data for one execution-capital callback. */
+        struct CapitalExecutionSnapshotView {
+            orvyquant::MarketTimestamp as_of{};
+            std::vector<orvyquant::Money> settled_cash;
+            std::vector<orvyquant::Position> positions;
+            std::vector<orvyquant::CapitalReservation> reserves;
+        };
+
+        struct CapitalExecutionCandidateView {
+            orvyquant::Fill fill;
+            orvyquant::CashPosting trade_cash;
+            std::vector<orvyquant::FeePosting> fees;
+            std::optional<InstrumentTermsView> instrument_terms;
+        };
+
+        /** @brief Adapts Python capital decisions while leaving commit to the ledger. */
+        class CapitalExecutionPolicyAdapter {
+        public:
+            explicit CapitalExecutionPolicyAdapter(nb::object policy) : policy_{std::move(policy)} {
+                if (!policy_.is_none() &&
+                    (!nb::hasattr(policy_, "evaluate_execution") ||
+                     PyCallable_Check(policy_.attr("evaluate_execution").ptr()) == 0)) {
+                    throw nb::type_error("capital_execution_policy must provide callable evaluate_execution()");
+                }
+            }
+
+            [[nodiscard]] orvyquant::CapitalExecutionResult evaluate_execution(
+                    const orvyquant::CapitalExecutionSnapshot &snapshot,
+                    const orvyquant::CapitalExecutionCandidate &candidate) const {
+                using Outcome = orvyquant::CapitalExecutionResult;
+                if (policy_.is_none()) {
+                    return Outcome::success(orvyquant::CapitalExecutionDecision::accept());
+                }
+                CapitalExecutionSnapshotView snapshot_copy{
+                        .as_of = snapshot.as_of,
+                        .settled_cash = {snapshot.settled_cash.begin(), snapshot.settled_cash.end()},
+                        .positions = {snapshot.positions.begin(), snapshot.positions.end()},
+                        .reserves = {snapshot.reserves.begin(), snapshot.reserves.end()},
+                };
+                CapitalExecutionCandidateView candidate_copy{
+                        .fill = candidate.fill,
+                        .trade_cash = candidate.trade_cash,
+                        .fees = {candidate.fees.begin(), candidate.fees.end()},
+                };
+                if (candidate.instrument_terms != nullptr) {
+                    candidate_copy.instrument_terms = terms_view(*candidate.instrument_terms,
+                                                                 snapshot.as_of);
+                }
+                const auto result = policy_.attr("evaluate_execution")(
+                        nb::cast(std::move(snapshot_copy)), nb::cast(std::move(candidate_copy)));
+                if (result.is_none()) {
+                    return Outcome::failure(orvyquant::CapitalPolicyDiagnostic{
+                            .error = orvyquant::CapitalPolicyError::InvalidProposal,
+                            .as_of = snapshot.as_of,
+                            .instrument_id = candidate.fill.instrument_id(),
+                            .currency_id = std::nullopt,
+                    });
+                }
+                return Outcome::success(nb::cast<orvyquant::CapitalExecutionDecision>(result));
+            }
+
+        private:
+            nb::object policy_;
+        };
+
+        /** @brief Converts Python order and cancellation timing callbacks to checked C++ results. */
+        class OrderEligibilityPolicyAdapter {
+        public:
+            explicit OrderEligibilityPolicyAdapter(nb::object policy) : policy_{std::move(policy)} {
+                if (!policy_.is_none() &&
+                    (!nb::hasattr(policy_, "order_effective_at") ||
+                     PyCallable_Check(policy_.attr("order_effective_at").ptr()) == 0)) {
+                    throw nb::type_error("order_eligibility must provide callable order_effective_at()");
+                }
+                if (!policy_.is_none() && nb::hasattr(policy_, "cancellation_effective_at") &&
+                    PyCallable_Check(policy_.attr("cancellation_effective_at").ptr()) == 0) {
+                    throw nb::type_error("cancellation_effective_at must be callable when provided");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Result<orvyquant::MarketTimestamp,
+                                            orvyquant::OrderEligibilityError>
+            order_effective_at(const orvyquant::MarketTimestamp decision_ready_at,
+                               const orvyquant::OrderRequest &request) const noexcept {
+                if (policy_.is_none()) {
+                    return orvyquant::ZeroLatencyOrderEligibility::order_effective_at(
+                            decision_ready_at, request);
+                }
+                return resolve("order_effective_at", decision_ready_at, request);
+            }
+
+            [[nodiscard]] orvyquant::Result<orvyquant::MarketTimestamp,
+                                            orvyquant::OrderEligibilityError>
+            cancellation_effective_at(const orvyquant::MarketTimestamp decision_ready_at,
+                                      const orvyquant::OrderRequest &request) const noexcept {
+                if (policy_.is_none() || !nb::hasattr(policy_, "cancellation_effective_at")) {
+                    return order_effective_at(decision_ready_at, request);
+                }
+                return resolve("cancellation_effective_at", decision_ready_at, request);
+            }
+
+        private:
+            [[nodiscard]] orvyquant::Result<orvyquant::MarketTimestamp,
+                                            orvyquant::OrderEligibilityError>
+            resolve(const char *method, const orvyquant::MarketTimestamp decision_ready_at,
+                    const orvyquant::OrderRequest &request) const noexcept {
+                using Outcome = orvyquant::Result<orvyquant::MarketTimestamp,
+                                                  orvyquant::OrderEligibilityError>;
+                try {
+                    auto owned_request = request;
+                    auto owned_ready_at = decision_ready_at;
+                    const auto result = policy_.attr(method)(nb::cast(std::move(owned_ready_at)),
+                                                             nb::cast(std::move(owned_request)));
+                    if (result.is_none()) {
+                        return Outcome::failure(
+                                orvyquant::OrderEligibilityError::TimestampOutOfRange);
+                    }
+                    const auto effective_at = nb::cast<orvyquant::MarketTimestamp>(result);
+                    if (effective_at < decision_ready_at) {
+                        return Outcome::failure(
+                                orvyquant::OrderEligibilityError::RetroactiveEffectiveTime);
+                    }
+                    return Outcome::success(effective_at);
+                } catch (...) {
+                    PyErr_Clear();
+                    return Outcome::failure(orvyquant::OrderEligibilityError::TimestampOutOfRange);
+                }
+            }
+
+            nb::object policy_;
+        };
+
+        /** @brief Python-safe report-delivery decision with checked integer durations. */
+        struct ReportDeliveryPlan {
+            std::int64_t delay_nanoseconds{};
+            std::optional<std::uint64_t> ordered_stream;
+            std::optional<std::uint32_t> route;
+            std::uint32_t profile_id{};
+            std::uint32_t profile_version{};
+        };
+
+        /** @brief Adapts one Python report-delivery plan to the typed replay scheduler. */
+        class ReportDeliveryPolicyAdapter {
+        public:
+            explicit ReportDeliveryPolicyAdapter(nb::object policy) : policy_{std::move(policy)} {
+                if (!policy_.is_none() &&
+                    (!nb::hasattr(policy_, "plan") ||
+                     PyCallable_Check(policy_.attr("plan").ptr()) == 0)) {
+                    throw nb::type_error("report_delivery must provide callable plan()");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Result<orvyquant::ReportDeliveryDecision,
+                                            orvyquant::ReportDeliveryPolicyError>
+            plan(const orvyquant::ReportDeliveryRequest &request) const {
+                using Outcome = orvyquant::Result<orvyquant::ReportDeliveryDecision,
+                                                  orvyquant::ReportDeliveryPolicyError>;
+                if (policy_.is_none()) {
+                    return orvyquant::ImmediateReportDeliveryPolicy::plan(request);
+                }
+                auto owned_request = request;
+                const auto result = policy_.attr("plan")(nb::cast(std::move(owned_request)));
+                if (result.is_none()) {
+                    return Outcome::failure(orvyquant::ReportDeliveryPolicyError::Rejected);
+                }
+                const auto decision = nb::cast<ReportDeliveryPlan>(result);
+                if (decision.delay_nanoseconds < 0) {
+                    return Outcome::failure(orvyquant::ReportDeliveryPolicyError::Rejected);
+                }
+                const auto delay = orvyquant::LatencyDuration::from_nanoseconds(
+                        decision.delay_nanoseconds);
+                if (!delay) {
+                    return Outcome::failure(orvyquant::ReportDeliveryPolicyError::Rejected);
+                }
+                orvyquant::ReportDeliveryDecision native{
+                        .delay = *delay,
+                        .profile_id = orvyquant::LatencyProfileId{decision.profile_id},
+                        .profile_version = decision.profile_version,
+                };
+                if (decision.ordered_stream) {
+                    native.ordered_stream = orvyquant::ReportStreamId::from_value(
+                            *decision.ordered_stream);
+                    if (!native.ordered_stream) {
+                        return Outcome::failure(orvyquant::ReportDeliveryPolicyError::Rejected);
+                    }
+                }
+                if (decision.route) {
+                    native.route = orvyquant::ReportRouteId::from_value(*decision.route);
+                    if (!native.route) {
+                        return Outcome::failure(orvyquant::ReportDeliveryPolicyError::Rejected);
+                    }
+                }
+                return Outcome::success(native);
+            }
+
+        private:
+            nb::object policy_;
+        };
+
+    } // namespace orvyquant_python_detail
+
+} // namespace
+
+#endif

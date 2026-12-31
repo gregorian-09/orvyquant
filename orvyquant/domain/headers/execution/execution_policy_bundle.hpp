@@ -90,9 +90,11 @@ namespace orvyquant {
 
         template <typename Fill>
             requires requires(Execution &execution, const Fill &fill) {
-                { execution.on_fill_applied(fill) } noexcept;
+                execution.on_fill_applied(fill);
             }
-        void on_fill_applied(const Fill &fill) noexcept { execution_.on_fill_applied(fill); }
+        decltype(auto) on_fill_applied(const Fill &fill) noexcept(noexcept(execution_.on_fill_applied(fill))) {
+            return execution_.on_fill_applied(fill);
+        }
 
         [[nodiscard]] bool can_match_more_orders() const noexcept
             requires requires(const Execution &execution) {

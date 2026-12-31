@@ -14,6 +14,94 @@ storage, so Python-provided depth arrays cannot dangle during replay. The
 uses an explicit replenishment rule, and commits each level fill through the
 portfolio ledger.
 
+## User-defined policies
+
+Pass policy objects directly to `run_with_policies`,
+`run_with_policies_accounted`, or `run_with_policies_accounted_capture`. There
+is no runtime registry, YAML loader, module-name lookup, or policy discovery.
+The optional structural type contracts live in
+`python/orvyquant/orvyquant_policy_contracts.py` and are exposed by the Bazel
+target `//python/orvyquant:orvyquant_policy_contracts`.
+
+The event-matching execution shape is a callable that receives an owned
+`ReplayEvent`, `WorkingOrder`, acceptance timestamp, acceptance cutoff, and
+engine-issued execution ID. It returns `Fill` or `None`. Quote-arrival
+execution uses a separate object with `on_order_arrival(quote, order, now,
+execution_id)`. These are distinct native policy shapes; an object that
+implements both is rejected so one callback mode is never silently ignored.
+Either shape may also implement `on_fill_applied(fill)`. That notification runs
+after the native fill and accounting transaction commits. If it raises, the
+fill remains committed; uncaptured replay propagates the exception, while
+captured replay records an aborted result with the committed prefix.
+
+Other directly injected contracts are:
+
+| Policy | Python callback | Callback result |
+| --- | --- | --- |
+| Request validation | `validate(request, terms, at)` | Effective `OrderRequest`, or `None` to reject |
+| Hard risk | `evaluate(candidate, snapshot)` | `RiskGateDecision.allow()`, `.reject(...)`, or `.reduce_to(...)` |
+| Execution capital | `evaluate_execution(snapshot, candidate)` | `CapitalExecutionDecision.accept()`, `.reject()`, or `.reduce_to(...)` |
+| Order eligibility | `order_effective_at(decision_ready_at, request)` | Effective `MarketTimestamp` |
+| Cancellation eligibility | Optional `cancellation_effective_at(decision_ready_at, request)` | Effective `MarketTimestamp`; otherwise order timing is reused |
+| Report delivery | `plan(request)` | `ReportDeliveryPlan`, or `None` to reject scheduling |
+| Cash preparation | `cash_posting_model(fill, before, after)` | One `CashPosting` |
+| Fee preparation | `fee_model(fill, before, after)` | A sequence of `FeePosting`, or `None` |
+| Valuation | `valuation_provider(effective_at)` | One complete or explicitly incomplete `EquityObservation` |
+
+Risk snapshots are read-only and callback-scoped; retaining one for later use
+raises `RuntimeError`. Capital inputs and market/order values are owned copies.
+The engine validates decisions and retains authority over IDs, working-order
+state, fill application, shared liquidity, reservations, and ledger commits.
+Python callbacks for cash and fees are pure, deterministic preparation steps;
+they return proposals and must not mutate durable model state. Stateful fee
+commit and custom instrument-lifecycle settlement
+remain C++ policy responsibilities because their commit phase must satisfy the
+native no-throw transaction contract. Python order-eligibility callback errors
+are converted to typed replay failures because that native callback is
+`noexcept`; other policy callback exceptions propagate through uncaptured
+replay.
+
+```python
+import orvyquant
+
+
+class MyFillPolicy:
+    def __call__(self, event, order, accepted_at, cutoff, execution_id):
+        if event.payload_kind != "bar_open":
+            return None
+        opening = event.bar_open_event()
+        return orvyquant.Fill.from_execution(
+            execution_id,
+            order.id,
+            order.request.instrument_id,
+            order.request.side,
+            opening.price,
+            order.open_quantity,
+            opening.starts_at,
+        )
+
+    def on_fill_applied(self, fill):
+        # This hook observes the already committed native fill.
+        pass
+
+
+outcome = orvyquant.run_with_policies_accounted(
+    events,
+    strategy,
+    MyFillPolicy(),
+    ledger,
+    cash_posting_model,
+    fee_model,
+    hard_risk_gate=my_risk_gate,
+    capital_execution_policy=my_capital_policy,
+)
+```
+
+Use `run_with_policies_accounted_capture` with the same policy arguments plus
+run metadata, an observation schedule, and a valuation provider when the
+custom-policy run also needs the canonical `RunResult`, metrics, terminal
+summary, and JSON report.
+
 Strategies implement `on_event(event, context)` and may add `on_start(context)`
 and `on_finish(context)`. An event context supports synchronous order
 submission, grouped direct-order batches, cancellation, replacement, and
