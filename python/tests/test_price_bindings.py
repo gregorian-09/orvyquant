@@ -165,6 +165,161 @@ class ReplayInputBindingTest(unittest.TestCase):
 
 
 class StrategyBindingTest(unittest.TestCase):
+    ## @brief Preserves stop, trailing, and time-in-force details in Python orders.
+    def test_order_request_exposes_all_types_and_validity(self):
+        expiry = orvyquant.MarketTimestamp.from_unix_nanoseconds(50)
+        quantity = orvyquant.Quantity.from_scaled_units(5)
+        stop = orvyquant.OrderRequest.stop_market(
+            7,
+            orvyquant.OrderSide.SELL,
+            quantity,
+            orvyquant.Price.from_scaled_units(95),
+            orvyquant.StopTriggerSource.TRADE_PRICE,
+            orvyquant.OrderValidity.good_till_date(expiry),
+        )
+        self.assertEqual(stop.type, orvyquant.OrderType.STOP_MARKET)
+        self.assertEqual(stop.stop_price.scaled_units, 95)
+        self.assertEqual(stop.stop_trigger_source, orvyquant.StopTriggerSource.TRADE_PRICE)
+        self.assertEqual(stop.time_in_force, orvyquant.TimeInForce.GOOD_TILL_DATE)
+        self.assertEqual(stop.expires_at.unix_nanoseconds, 50)
+
+        offset = orvyquant.TrailingStopOffset.percentage(1, 20)
+        trailing = orvyquant.OrderRequest.trailing_stop_limit(
+            7,
+            orvyquant.OrderSide.SELL,
+            quantity,
+            orvyquant.Price.from_scaled_units(94),
+            orvyquant.StopTriggerSource.COMPLETED_BAR_RANGE,
+            offset,
+            orvyquant.OrderValidity.day(),
+        )
+        self.assertTrue(trailing.is_trailing)
+        self.assertEqual(trailing.trailing_offset.kind, orvyquant.TrailingOffsetKind.PERCENTAGE)
+        self.assertEqual(trailing.trailing_offset.numerator, 1)
+        self.assertEqual(trailing.trailing_offset.denominator, 20)
+        self.assertEqual(trailing.time_in_force, orvyquant.TimeInForce.DAY)
+        self.assertTrue(trailing.with_reduce_only().reduce_only)
+
+    ## @brief Routes OCO group declarations and member admissions through C++.
+    def test_strategy_creates_oco_group_and_members(self):
+        timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(timestamp, orvyquant.Price.from_scaled_units(100), 7),
+                timestamp,
+            )
+        ]
+
+        class Strategy:
+            def __init__(self):
+                self.group = None
+                self.members = []
+
+            def on_event(self, event, context):
+                if event.payload_kind != "bar_open":
+                    return
+                self.group = context.create_oco_group(
+                    orvyquant.OcoGroupDefinition(
+                        9,
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(4),
+                    )
+                )
+                for sequence in (1, 2):
+                    request = orvyquant.OrderRequest.limit(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(2),
+                        orvyquant.Price.from_scaled_units(99 + sequence),
+                    )
+                    self.members.append(
+                        context.submit_oco_member(
+                            9, orvyquant.OrderSubmissionId(sequence, 4), request
+                        )
+                    )
+
+        strategy = Strategy()
+        outcome = orvyquant.run_next_bar_open(events, strategy)
+
+        self.assertTrue(outcome.succeeded)
+        self.assertTrue(strategy.group.succeeded)
+        self.assertEqual(strategy.group.error_kind, "")
+        self.assertEqual(len(strategy.members), 2)
+        self.assertTrue(all(member.accepted for member in strategy.members))
+
+    ## @brief Admits a target-generated child while preserving target provenance.
+    def test_strategy_submits_target_candidate(self):
+        first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        second_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(first_time, orvyquant.Price.from_scaled_units(100), 7),
+                first_time,
+            ),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(second_time, orvyquant.Price.from_scaled_units(101), 7),
+                second_time,
+            ),
+        ]
+
+        class Strategy:
+            def __init__(self):
+                self.target_admission = None
+                self.key = orvyquant.PositionTargetKey(
+                    4, orvyquant.TargetOwnerKind.ACCOUNT, 12, 3
+                )
+                self.profile = orvyquant.ExecutionProfileId(6)
+
+            def on_event(self, event, context):
+                if (
+                    event.payload_kind != "bar_open"
+                    or event.bar_open_event().starts_at.unix_nanoseconds != 10
+                ):
+                    return
+                request = orvyquant.OrderRequest.market(
+                    7,
+                    orvyquant.OrderSide.BUY,
+                    orvyquant.Quantity.from_scaled_units(2),
+                )
+                candidate = orvyquant.TargetOrderCandidate.make(
+                    request, self.profile, self.key, orvyquant.IntentRevision(1)
+                )
+                self.target_admission = context.submit_target_candidate(
+                    candidate,
+                    self.profile,
+                    orvyquant.OrderSubmissionId(1, 4),
+                )
+
+        strategy = Strategy()
+        outcome = orvyquant.run_next_bar_open(events, strategy)
+
+        self.assertTrue(outcome.succeeded)
+        self.assertIsNotNone(strategy.target_admission)
+        self.assertTrue(strategy.target_admission.accepted)
+        self.assertTrue(strategy.target_admission.child_linked)
+        self.assertEqual(
+            strategy.target_admission.child_link_order_id,
+            strategy.target_admission.order_id,
+        )
+
+    ## @brief Rejects zero and negative persistent target identity components.
+    def test_target_identity_rejects_invalid_python_integers(self):
+        for producer_id, owner_id, target_id in (
+            (0, 1, 1),
+            (1, 0, 1),
+            (1, 1, 0),
+            (-1, 1, 1),
+        ):
+            with self.subTest(producer_id=producer_id, owner_id=owner_id, target_id=target_id):
+                with self.assertRaises(ValueError):
+                    orvyquant.PositionTargetKey(
+                        producer_id,
+                        orvyquant.TargetOwnerKind.ACCOUNT,
+                        owner_id,
+                        target_id,
+                    )
+
     ## @brief Runs a Python strategy through the C++ next-bar-open execution path.
     def test_strategy_hooks_submission_and_fill(self):
         first_open = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
@@ -240,6 +395,73 @@ class StrategyBindingTest(unittest.TestCase):
             _ = strategy.retained_context.now
         with self.assertRaisesRegex(RuntimeError, "no longer active"):
             _ = strategy.retained_start_context.phase
+
+    ## @brief Keeps grouped Python order commands on the native batch admission path.
+    def test_strategy_submits_grouped_direct_order_intents(self):
+        timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(timestamp, orvyquant.Price.from_scaled_units(100), 7),
+                timestamp,
+            )
+        ]
+
+        class Strategy:
+            def __init__(self):
+                self.batch = None
+                self.conflicted_batch = None
+
+            def on_event(self, event, context):
+                if event.payload_kind != "bar_open":
+                    return
+                timing = orvyquant.IntentTimes.make(context.now, context.now)
+                intents = [
+                    orvyquant.DirectOrderIntent(
+                        orvyquant.OrderSubmissionId(1, 4),
+                        timing,
+                        orvyquant.OrderRequest.market(
+                            7,
+                            orvyquant.OrderSide.BUY,
+                            orvyquant.Quantity.from_scaled_units(2),
+                        ),
+                    ),
+                    orvyquant.DirectOrderIntent(
+                        orvyquant.OrderSubmissionId(2, 4),
+                        timing,
+                        orvyquant.OrderRequest.market(
+                            8,
+                            orvyquant.OrderSide.SELL,
+                            orvyquant.Quantity.from_scaled_units(3),
+                        ),
+                    ),
+                ]
+                self.batch = context.submit_intent_batch(intents)
+                conflicted_intents = [
+                    orvyquant.DirectOrderIntent(
+                        orvyquant.OrderSubmissionId(3, 4), timing, intents[0].request
+                    ),
+                    orvyquant.DirectOrderIntent(
+                        orvyquant.OrderSubmissionId(4, 4), timing, intents[1].request
+                    ),
+                ]
+                self.conflicted_batch = context.submit_intent_batch(
+                    conflicted_intents, conflicts=[orvyquant.IntentConflictPair(0, 1)]
+                )
+
+        strategy = Strategy()
+        outcome = orvyquant.run_next_bar_open(events, strategy)
+
+        self.assertTrue(outcome.succeeded)
+        self.assertTrue(strategy.batch["succeeded"])
+        self.assertEqual(len(strategy.batch["submissions"]), 2)
+        self.assertTrue(
+            all(entry["result"].accepted for entry in strategy.batch["submissions"])
+        )
+        self.assertTrue(strategy.conflicted_batch["succeeded"])
+        self.assertEqual(strategy.conflicted_batch["submissions"], [])
+        self.assertEqual(
+            len(strategy.conflicted_batch["arbitration"]["diagnostics"]), 2
+        )
 
     ## @brief Filters strategy callbacks while replay itself still completes.
     def test_strategy_subscriptions_filter_callback_delivery(self):
@@ -730,6 +952,79 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(len(trades[0].fees), 1)
         self.assertEqual(trades[0].fees[0].amount.scaled_units, 50)
 
+    ## @brief Creates a contingent bracket with explicit limit exits through Python.
+    def test_strategy_creates_bracket_with_explicit_limit_exits(self):
+        first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        fill_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(first_time, orvyquant.Price.from_scaled_units(100), 7),
+                first_time,
+            ),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(fill_time, orvyquant.Price.from_scaled_units(101), 7),
+                fill_time,
+            ),
+        ]
+
+        class Strategy:
+            def __init__(self):
+                self.parent = None
+                self.bracket = None
+
+            def on_event(self, event, context):
+                if (
+                    event.payload_kind != "bar_open"
+                    or event.bar_open_event().starts_at.unix_nanoseconds != 10
+                ):
+                    return
+                quantity = orvyquant.Quantity.from_scaled_units(2)
+                parent_request = orvyquant.OrderRequest.market(
+                    7, orvyquant.OrderSide.BUY, quantity
+                )
+                self.parent = context.submit(orvyquant.OrderSubmissionId(1, 4), parent_request)
+                take_profit = orvyquant.OrderRequest.limit(
+                    7,
+                    orvyquant.OrderSide.SELL,
+                    quantity,
+                    orvyquant.Price.from_scaled_units(110),
+                ).with_reduce_only()
+                stop_loss = orvyquant.OrderRequest.limit(
+                    7,
+                    orvyquant.OrderSide.SELL,
+                    quantity,
+                    orvyquant.Price.from_scaled_units(90),
+                ).with_reduce_only()
+                self.bracket = context.create_bracket(
+                    orvyquant.BracketDefinition(
+                        5,
+                        self.parent.order_id,
+                        orvyquant.OrderSubmissionId(2, 4),
+                        take_profit,
+                        orvyquant.OrderSubmissionId(3, 4),
+                        stop_loss,
+                    )
+                )
+
+        strategy = Strategy()
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2)))
+
+        def cash_posting_model(fill, _before, _after):
+            return orvyquant.CashPosting.for_execution(
+                orvyquant.Money.from_scaled_units(840, 0, 2),
+                fill.execution_id,
+                fill.executed_at,
+            )
+
+        outcome = orvyquant.run_next_bar_open_accounted(
+            events, strategy, ledger, cash_posting_model, lambda _fill, _before, _after: []
+        )
+
+        self.assertTrue(outcome.succeeded)
+        self.assertTrue(strategy.parent.accepted)
+        self.assertTrue(strategy.bracket.succeeded, strategy.bracket.error_kind)
+
     ## @brief Rejects non-callable accounting policies before replay mutates a ledger.
     def test_accounted_replay_requires_callable_models(self):
         timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
@@ -802,7 +1097,6 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertTrue(
             ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2))
         )
-
         def cash_posting_model(fill, _before, _after):
             amount = orvyquant.Money.from_scaled_units(
                 840, -fill.price.scaled_units * fill.quantity.scaled_units, 2
@@ -938,6 +1232,179 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertIsNotNone(interval_schedule)
         with self.assertRaisesRegex(ValueError, "must be positive"):
             orvyquant.ObservationSchedule.interval(0, first_time)
+
+    ## @brief Verifies every built-in accounted policy can capture a run result.
+    def test_accounted_capture_supports_each_builtin_policy(self):
+        start = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        finish = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        events = []
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(
+            ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2))
+        )
+        self.assertTrue(ledger.register_scale_metadata(7, 840, 2, 1, 0, start, start))
+
+        class Strategy:
+            ## @brief Accepts any delivered event for an empty replay fixture.
+            def on_event(self, _event, _context):
+                pass
+
+        def valuation_provider(effective_at):
+            amount = ledger.cash(840)
+            component = orvyquant.EquityObservationComponent(
+                orvyquant.EquityComponentKind.CASH, 840, None, amount, amount
+            )
+            return orvyquant.EquityObservation(
+                effective_at,
+                orvyquant.EquityObservationStatus.COMPLETE,
+                amount,
+                [component],
+            )
+
+        def metadata(run_id):
+            return orvyquant.RunMetadata(
+                1,
+                run_id,
+                "0.1.0",
+                start,
+                finish,
+                840,
+                orvyquant.ResultComponentDescriptor("python-strategy", "1"),
+            )
+
+        def cash_posting_model(_fill, _before, _after):
+            return orvyquant.CashPosting.for_execution(
+                orvyquant.Money.from_scaled_units(840, 0, 2), 1, finish
+            )
+
+        def fee_model(_fill, _before, _after):
+            return []
+
+        rules = orvyquant.MidpointSizeRules(
+            orvyquant.BothMidpointSizes.AVERAGE_DOWN,
+            orvyquant.OneMidpointSize.USE_KNOWN,
+            orvyquant.NoMidpointSizes.WAIT,
+        )
+        tick_sizes = [
+            orvyquant.InstrumentTickSize(
+                7,
+                orvyquant.TickSize.from_increment(
+                    orvyquant.Price.from_scaled_units(1)
+                ),
+            )
+        ]
+        depth_feed = orvyquant.ReplayFeed()
+        depth_feed.append_depth_snapshot(
+            start,
+            start,
+            7,
+            3,
+            [
+                orvyquant.DepthLevel(
+                    orvyquant.Price.from_scaled_units(10_100),
+                    orvyquant.Quantity.from_scaled_units(5),
+                )
+            ],
+            [
+                orvyquant.DepthLevel(
+                    orvyquant.Price.from_scaled_units(10_200),
+                    orvyquant.Quantity.from_scaled_units(4),
+                )
+            ],
+        )
+        depth_feed.append(
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(finish, orvyquant.Price.from_scaled_units(10_150), 7),
+                finish,
+            )
+        )
+
+        class DepthStrategy:
+            ## @brief Submits an order after an earlier depth snapshot was delivered.
+            def on_event(self, event, context):
+                if event.payload_kind == "bar_open":
+                    request = orvyquant.OrderRequest.market(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(3),
+                    )
+                    context.submit(orvyquant.OrderSubmissionId(1, 4), request)
+
+        captured_results = [
+            orvyquant.run_next_quote_at_touch_accounted_capture(
+                events,
+                Strategy(),
+                ledger,
+                cash_posting_model,
+                fee_model,
+                valuation_provider,
+                metadata("quote-touch-capture"),
+                orvyquant.ObservationSchedule.final_only(),
+                orvyquant.UnknownQuoteSizeRule.WAIT_FOR_KNOWN_SIZE,
+                orvyquant.QuoteQualityAction.SKIP_FOR_EXECUTION,
+            ),
+            orvyquant.run_next_trade_print_accounted_capture(
+                orvyquant.ReplayFeed(),
+                Strategy(),
+                ledger,
+                cash_posting_model,
+                fee_model,
+                valuation_provider,
+                metadata("trade-print-capture"),
+                orvyquant.ObservationSchedule.final_only(),
+                orvyquant.TradePrintLimitRule.TOUCH_OR_BETTER,
+                orvyquant.UnknownTradeSizeRule.WAIT_FOR_KNOWN_SIZE,
+            ),
+            orvyquant.run_next_quote_midpoint_accounted_capture(
+                events,
+                Strategy(),
+                ledger,
+                cash_posting_model,
+                fee_model,
+                valuation_provider,
+                metadata("midpoint-capture"),
+                orvyquant.ObservationSchedule.final_only(),
+                tick_sizes,
+                orvyquant.MidpointPriceRounding.HALF_UP,
+                rules,
+                orvyquant.QuoteQualityAction.SKIP_FOR_EXECUTION,
+            ),
+            orvyquant.run_depth_accounted_capture(
+                depth_feed,
+                DepthStrategy(),
+                ledger,
+                lambda _order: 3,
+                cash_posting_model,
+                fee_model,
+                valuation_provider,
+                metadata("depth-capture"),
+                orvyquant.ObservationSchedule.final_only(),
+                orvyquant.DepthReplenishmentRule.RESET,
+                orvyquant.QuoteQualityAction.SKIP_FOR_EXECUTION,
+            ),
+        ]
+
+        for index, outcome in enumerate(captured_results):
+            with self.subTest(index=index):
+                self.assertTrue(outcome.captured, outcome.error_kind)
+                self.assertIsNotNone(outcome.result)
+                self.assertEqual(outcome.result.completion, "completed")
+                self.assertEqual(outcome.result.observation_count, 1)
+                self.assertEqual(
+                    outcome.result.observations[0].effective_at.unix_nanoseconds, 20
+                )
+        depth_report = json.loads(captured_results[3].result.to_json())
+        self.assertEqual(depth_report["activity"]["accepted_orders"], 1)
+        self.assertEqual(
+            depth_report["accounting"]["facts"]["orders"][0]["order"]["status"],
+            "filled",
+        )
+        self.assertEqual(
+            depth_report["accounting"]["facts"]["executions"][0]["fill"]["quantity"][
+                "scaled_units"
+            ],
+            3,
+        )
 
 
 if __name__ == "__main__":

@@ -16,13 +16,34 @@ portfolio ledger.
 
 Strategies implement `on_event(event, context)` and may add `on_start(context)`
 and `on_finish(context)`. An event context supports synchronous order
-submission, cancellation, replacement, and report-visible order, cash, and
-position reads. Cash and position values may be unavailable when the selected
-replay API has no accounting ledger. A context expires when its callback
-returns; retaining it is safe, but later access raises `RuntimeError`. Optional
-`subscriptions()` and
+submission, grouped direct-order batches, cancellation, replacement, and
+report-visible order, cash, and position reads. Batch input preserves source
+order; the generic default rejects candidates named by conflict edges, while
+selected admissions commit independently. Cash and position values may be
+unavailable when the selected replay API has no accounting ledger. A context
+expires when its callback returns; retaining it is safe, but later access
+raises `RuntimeError`. Optional `subscriptions()` and
 `required_input_capabilities()` methods use the same filters and preflight
 checks as the C++ strategy contract.
+
+For grouped decisions, build `DirectOrderIntent` values with explicit
+`IntentTimes` and submit them at the callback position. Conflict edges use
+source indices; OrvyQuant's generic default excludes every candidate on an
+edge and returns those decisions in the arbitration diagnostics. Selected
+admissions remain individually committed.
+
+Persistent position targets stay caller-owned. Python can construct a
+`PositionTargetKey`, choose an `ExecutionProfileId`, create a
+`TargetOrderCandidate` from an explicit order request and revision, then submit
+that candidate through `StrategyContext.submit_target_candidate`. The run
+checks profile consistency, applies the normal admission path, and returns
+whether the accepted child retained its target provenance. Registry updates,
+target reconciliation, and candidate generation remain strategy policy.
+
+Python order requests include market, limit, stop-market, stop-limit, and
+trailing stop variants. Each factory accepts an explicit validity value, with
+good-till-canceled as the default; stop trigger source and trailing offset are
+explicit inputs.
 
 `PortfolioLedger` is caller-owned. Accounted replay functions accept a cash
 posting callback and a fee callback. Each callback receives the fill and the
@@ -34,13 +55,12 @@ and must not commit durable Python-side state. The fee adapter's commit phase
 is no-throw C++ code; firms that need stateful fee commits should provide that
 model in C++.
 
-Next-bar-open accounted replay also has a result-capture entry point. It takes
-run metadata, an observation schedule, and a valuation callback, then returns
-an owned `RunResult` with the captured equity path and committed account facts.
-The result exposes built-in metrics, a terminal summary, and schema-versioned
-JSON. Register instrument scale metadata on the ledger before replay when the
-report must preserve price and quantity scales. Capture entry points for the
-other execution policies are still being added.
+Each built-in accounted execution path has a result-capture entry point. It
+takes run metadata, an observation schedule, and a valuation callback, then
+returns an owned `RunResult` with the captured equity path and committed
+account facts. The result exposes built-in metrics, a terminal summary, and
+schema-versioned JSON. Register instrument scale metadata on the ledger before
+replay when the report must preserve price and quantity scales.
 
 ```python
 ledger = orvyquant.PortfolioLedger()
@@ -69,7 +89,9 @@ outcome = orvyquant.run_next_bar_open_accounted(
 )
 ```
 
-For a canonical result, provide valuation observations at requested times:
+For a canonical result, provide valuation observations at requested times.
+The same form is available for quote-touch, reported-trade, midpoint, and
+routed depth accounting:
 
 ```python
 metadata = orvyquant.RunMetadata(
@@ -157,7 +179,9 @@ ruff format --check python
 ```
 
 Strategy, normalized input, built-in execution, L2 routing, ledger accounting,
-and next-bar-open canonical result capture are in place. Capture entry points
-for other execution policies, event-batch delivery, and callback-performance
-measurement remain. Package metadata and wheel distribution are separate
-follow-up work.
+grouped direct-order commands, and canonical result capture for every built-in
+accounted execution policy are in place. Python user-defined execution, risk,
+and fee-commit policies remain composed in C++; Python cash and fee callbacks
+cover transaction preparation only. Event-batch callback delivery and
+callback-performance measurement remain separate work. Package metadata,
+wheel distribution, and a supported Python-version matrix are also deferred.

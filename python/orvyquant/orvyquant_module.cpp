@@ -35,6 +35,12 @@
 #include "orvyquant/domain/headers/market_data/bar_open_event.hpp"
 #include "orvyquant/domain/headers/market_data/ohlc_bar.hpp"
 #include "orvyquant/domain/headers/orders/order_submission_id.hpp"
+#include "orvyquant/domain/headers/orders/order_intent.hpp"
+#include "orvyquant/domain/headers/orders/intent_arbitration.hpp"
+#include "orvyquant/domain/headers/orders/intent_coalescing.hpp"
+#include "orvyquant/domain/headers/orders/order_group.hpp"
+#include "orvyquant/domain/headers/orders/target_order_template.hpp"
+#include "orvyquant/domain/headers/orders/trailing_stop_offset.hpp"
 #include "orvyquant/domain/headers/replay/replay_event.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
@@ -563,7 +569,7 @@ namespace {
             return Proposal{.fees = nb::cast<std::vector<orvyquant::FeePosting>>(result)};
         }
 
-        static void commit(Proposal &&) noexcept {}
+        static void commit(Proposal && /*unused*/) noexcept {}
 
     private:
         nb::object callback_;
@@ -647,16 +653,44 @@ namespace {
             if (!schedule) {
                 throw nb::value_error("observation interval must be positive");
             }
-            return PythonObservationSchedule{std::move(*schedule)};
+            return PythonObservationSchedule{*schedule};
         }
 
         [[nodiscard]] const Schedule &value() const noexcept { return schedule_; }
 
+        [[nodiscard]] orvyquant::ResultComponentDescriptor descriptor() const {
+            return std::visit(
+                    []<typename Value>(const Value &schedule) {
+                        return schedule.descriptor();
+                    },
+                    schedule_);
+        }
+
+        [[nodiscard]] bool includes_effective_event_times() const noexcept {
+            return std::visit(
+                    []<typename Value>(const Value &schedule) {
+                        return schedule.includes_effective_event_times();
+                    },
+                    schedule_);
+        }
+
+        [[nodiscard]] std::optional<orvyquant::MarketTimestamp> next_checkpoint(
+                const std::optional<orvyquant::MarketTimestamp> previous,
+                const orvyquant::ObservationRunInterval interval) const noexcept {
+            return std::visit(
+                    [&]<typename Value>(const Value &schedule) {
+                        return schedule.next_checkpoint(previous, interval);
+                    },
+                    schedule_);
+        }
+
     private:
-        explicit PythonObservationSchedule(Schedule schedule) : schedule_{std::move(schedule)} {}
+        explicit PythonObservationSchedule(Schedule schedule) : schedule_{schedule} {}
 
         Schedule schedule_;
     };
+
+    static_assert(orvyquant::EquityObservationSchedule<PythonObservationSchedule>);
 
     /** @brief Associates one instrument identity with its explicit fixed tick grid. */
     struct PythonInstrumentTickSize {
@@ -828,6 +862,7 @@ namespace {
         PythonRunResult &operator=(const PythonRunResult &) = delete;
         PythonRunResult(PythonRunResult &&) noexcept = default;
         PythonRunResult &operator=(PythonRunResult &&) noexcept = default;
+        ~PythonRunResult() = default;
 
         [[nodiscard]] const orvyquant::RunMetadata &metadata() const noexcept {
             return result_.metadata;
@@ -952,6 +987,7 @@ namespace {
     class PythonPortfolioLedger {
     public:
         PythonPortfolioLedger() = default;
+        ~PythonPortfolioLedger() = default;
         PythonPortfolioLedger(const PythonPortfolioLedger &) = delete;
         PythonPortfolioLedger &operator=(const PythonPortfolioLedger &) = delete;
         PythonPortfolioLedger(PythonPortfolioLedger &&) = delete;
@@ -1197,6 +1233,87 @@ namespace {
                 raise_runtime_error("orders can be submitted only during event callbacks");
             }
             return state_->execution->submit(key, request);
+        }
+
+        /**
+         * @brief Admits one executable child for a persistent target revision.
+         * @param candidate Request, profile, and persistent target provenance.
+         * @param run_profile Profile selected for this run.
+         * @param child_submission_id Stable retry identity for this child order.
+         * @return Accepted-order and target-link state, or a typed admission error.
+         * @throws nanobind::python_error Outside an active event callback.
+         */
+        [[nodiscard]] orvyquant::Result<orvyquant::TargetOrderAdmissionReceipt,
+                                        orvyquant::TargetOrderAdmissionError>
+        submit_target_candidate(
+                const orvyquant::TargetOrderCandidate &candidate,
+                const orvyquant::ExecutionProfileId run_profile,
+                const orvyquant::OrderSubmissionId child_submission_id) const {
+            check_active();
+            if (state_->execution == nullptr) {
+                raise_runtime_error("target orders can be submitted only during event callbacks");
+            }
+            return state_->execution->submit_target_candidate(
+                    candidate, run_profile, child_submission_id);
+        }
+
+        /** @brief Admits a direct-order batch at the current callback position.
+         * @param intents Caller-ordered direct order instructions and identities.
+         * @param equivalent_groups Producer-declared groups of equivalent source indices.
+         * @param conflicts Producer-declared candidate index pairs; defaults reject conflicts.
+         * @return Per-selected-candidate outcomes and arbitration diagnostics.
+         * @throws nanobind::python_error Outside an active event callback.
+         * Each selected order admission commits independently, matching the C++ contract.
+         */
+        [[nodiscard]] orvyquant::Result<orvyquant::IntentBatchReplayReceipt,
+                                        orvyquant::IntentBatchReplayError>
+        submit_intent_batch(
+                const std::vector<orvyquant::DirectOrderIntent> &intents,
+                const std::vector<std::vector<std::size_t>> &equivalent_groups,
+                const std::vector<orvyquant::IntentConflictPair> &conflicts) const {
+            check_active();
+            if (state_->execution == nullptr) {
+                raise_runtime_error("intent batches can be submitted only during event callbacks");
+            }
+            std::vector<orvyquant::IntentEquivalentCandidateGroup> groups;
+            groups.reserve(equivalent_groups.size());
+            for (const auto &indices : equivalent_groups) {
+                groups.push_back(orvyquant::IntentEquivalentCandidateGroup{
+                        .candidate_indices = std::span<const std::size_t>{indices}});
+            }
+            return state_->execution->submit_intent_batch(intents, groups, conflicts);
+        }
+
+        /** @brief Declares a shared-capacity OCO relationship for future members. */
+        [[nodiscard]] orvyquant::Result<void, orvyquant::OrderGroupError>
+        create_oco_group(const orvyquant::OcoGroupDefinition &definition) const {
+            check_active();
+            if (state_->execution == nullptr) {
+                raise_runtime_error("order groups can be created only during event callbacks");
+            }
+            return state_->execution->create_oco_group(definition);
+        }
+
+        /** @brief Admits an order as one member of a declared OCO group. */
+        [[nodiscard]] orvyquant::RiskSubmissionResult submit_oco_member(
+                const orvyquant::OrderGroupId group_id,
+                const orvyquant::OrderSubmissionId key,
+                const orvyquant::OrderRequest &request) const {
+            check_active();
+            if (state_->execution == nullptr) {
+                raise_runtime_error("OCO members can be submitted only during event callbacks");
+            }
+            return state_->execution->submit_oco_member(group_id, key, request);
+        }
+
+        /** @brief Links an accepted entry order to two contingent exit requests. */
+        [[nodiscard]] orvyquant::Result<void, orvyquant::OrderBracketError>
+        create_bracket(const orvyquant::BracketDefinition &definition) const {
+            check_active();
+            if (state_->execution == nullptr) {
+                raise_runtime_error("brackets can be created only during event callbacks");
+            }
+            return state_->execution->create_bracket(definition);
         }
 
         /**
@@ -1506,13 +1623,12 @@ namespace {
     }
 
     /** @brief Captures canonical account, valuation, and replay facts for one run. */
-    template <orvyquant::ReplayEventRange Events, typename Policy,
-              orvyquant::EquityObservationSchedule Schedule>
-    PythonRunCaptureOutcome run_python_accounting_capture_with_schedule(
+    template <orvyquant::ReplayEventRange Events, typename Policy>
+    PythonRunCaptureOutcome run_python_accounting_capture(
             const Events &events, nb::object strategy, Policy &policy,
             PythonPortfolioLedger &ledger, nb::object cash_posting_callback,
             nb::object fee_postings_callback, nb::object valuation_callback,
-            orvyquant::RunMetadata metadata, Schedule schedule,
+            orvyquant::RunMetadata metadata, PythonObservationSchedule schedule,
             const orvyquant::QuoteQualityPolicy quote_quality,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{events};
@@ -1551,27 +1667,6 @@ namespace {
                 .captured = true,
                 .error_kind = {},
                 .result = PythonRunResult{std::move(outcome.result), std::move(replay_error)}};
-    }
-
-    /** @brief Selects a named built-in schedule without runtime policy loading. */
-    template <orvyquant::ReplayEventRange Events, typename Policy>
-    PythonRunCaptureOutcome run_python_accounting_capture(
-            const Events &events, nb::object strategy, Policy &policy,
-            PythonPortfolioLedger &ledger, nb::object cash_posting_callback,
-            nb::object fee_postings_callback, nb::object valuation_callback,
-            orvyquant::RunMetadata metadata,
-            PythonObservationSchedule observation_schedule,
-            const orvyquant::QuoteQualityPolicy quote_quality,
-            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
-        return std::visit(
-                [&]<typename Schedule>(Schedule schedule) {
-                    return run_python_accounting_capture_with_schedule(
-                            events, std::move(strategy), policy, ledger,
-                            std::move(cash_posting_callback), std::move(fee_postings_callback),
-                            std::move(valuation_callback), std::move(metadata),
-                            std::move(schedule), quote_quality, feed_capabilities);
-                },
-                std::move(observation_schedule.value()));
     }
 
     /** @brief Runs accounted next-bar-open replay and returns its canonical result. */
@@ -1624,6 +1719,113 @@ namespace {
             throw nb::value_error("maximum_quote_age_nanoseconds must be nonnegative");
         }
         return std::chrono::nanoseconds{count};
+    }
+
+    /** @brief Acquires an owned feed for one result-capture callback. */
+    template <typename Callback>
+    PythonRunCaptureOutcome capture_from_owned_feed(const PythonReplayFeed &feed,
+                                                    Callback callback) {
+        const PythonReplayRangeGuard feed_guard{feed};
+        if (!feed_guard.acquired()) {
+            return PythonRunCaptureOutcome{.captured = false, .error_kind = "feed_in_use"};
+        }
+        return std::invoke(callback, feed.events());
+    }
+
+    /** @brief Builds a midpoint policy with a checked, sorted tick lookup. */
+    auto make_midpoint_policy(std::vector<PythonInstrumentTickSize> tick_sizes,
+                              const orvyquant::MidpointPriceRounding price_rounding,
+                              const orvyquant::MidpointSizeRules &size_rules) {
+        std::ranges::sort(tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
+        const auto duplicate = std::ranges::adjacent_find(
+                tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
+        if (duplicate != tick_sizes.end()) {
+            throw nb::value_error("tick_sizes contains a duplicate instrument_id");
+        }
+        const auto tick_lookup = [ticks = std::move(tick_sizes)](
+                                         const orvyquant::InstrumentId instrument_id) noexcept
+                -> std::optional<orvyquant::TickSize> {
+            const auto found = std::ranges::lower_bound(
+                    ticks, instrument_id, {}, &PythonInstrumentTickSize::instrument_id);
+            if (found == ticks.end() || found->instrument_id != instrument_id) {
+                return std::nullopt;
+            }
+            return found->tick_size;
+        };
+        return orvyquant::NextQuoteMidpointPolicy{
+                std::move(tick_lookup), price_rounding, size_rules};
+    }
+
+    /** @brief Captures accounted L1 touch replay with explicit quote assumptions. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonRunCaptureOutcome run_next_quote_at_touch_accounted_capture(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object cash_posting_callback, nb::object fee_postings_callback,
+            nb::object valuation_callback, orvyquant::RunMetadata metadata,
+            PythonObservationSchedule schedule,
+            const orvyquant::UnknownQuoteSizeRule unknown_size_rule,
+            const orvyquant::QuoteQualityAction quote_quality_action,
+            const nb::handle maximum_quote_age_nanoseconds,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const auto created = orvyquant::NextQuoteAtTouchPolicy::create(unknown_size_rule);
+        if (!created) {
+            throw nb::value_error("unknown quote-size rule");
+        }
+        auto policy = *created;
+        const orvyquant::QuoteQualityPolicy quality{
+                .invalid_quote_action = quote_quality_action,
+                .maximum_quote_age = maximum_quote_age(maximum_quote_age_nanoseconds)};
+        return run_python_accounting_capture(
+                events, std::move(strategy), policy, ledger,
+                std::move(cash_posting_callback), std::move(fee_postings_callback),
+                std::move(valuation_callback), std::move(metadata), std::move(schedule), quality,
+                feed_capabilities);
+    }
+
+    /** @brief Captures accounted reported-trade replay with explicit print rules. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonRunCaptureOutcome run_next_trade_print_accounted_capture(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object cash_posting_callback, nb::object fee_postings_callback,
+            nb::object valuation_callback, orvyquant::RunMetadata metadata,
+            PythonObservationSchedule schedule,
+            const orvyquant::TradePrintLimitRule limit_rule,
+            const orvyquant::UnknownTradeSizeRule unknown_size_rule,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        auto created = orvyquant::NextTradePrintPolicy::create(limit_rule, unknown_size_rule);
+        if (!created) {
+            throw nb::value_error("invalid trade-print execution rule");
+        }
+        auto policy = std::move(created).value();
+        return run_python_accounting_capture(
+                events, std::move(strategy), policy, ledger,
+                std::move(cash_posting_callback), std::move(fee_postings_callback),
+                std::move(valuation_callback), std::move(metadata), std::move(schedule), {},
+                feed_capabilities);
+    }
+
+    /** @brief Captures accounted midpoint replay with explicit tick and size rules. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonRunCaptureOutcome run_next_quote_midpoint_accounted_capture(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object cash_posting_callback, nb::object fee_postings_callback,
+            nb::object valuation_callback, orvyquant::RunMetadata metadata,
+            PythonObservationSchedule schedule,
+            std::vector<PythonInstrumentTickSize> tick_sizes,
+            const orvyquant::MidpointPriceRounding price_rounding,
+            const orvyquant::MidpointSizeRules &size_rules,
+            const orvyquant::QuoteQualityAction quote_quality_action,
+            const nb::handle maximum_quote_age_nanoseconds,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        auto policy = make_midpoint_policy(std::move(tick_sizes), price_rounding, size_rules);
+        const orvyquant::QuoteQualityPolicy quality{
+                .invalid_quote_action = quote_quality_action,
+                .maximum_quote_age = maximum_quote_age(maximum_quote_age_nanoseconds)};
+        return run_python_accounting_capture(
+                events, std::move(strategy), policy, ledger,
+                std::move(cash_posting_callback), std::move(fee_postings_callback),
+                std::move(valuation_callback), std::move(metadata), std::move(schedule), quality,
+                feed_capabilities);
     }
 
     /** @brief Runs the L1 touch model with explicit unknown-size and quality choices. */
@@ -1821,6 +2023,85 @@ namespace {
                         result.error())}};
     }
 
+    /** @brief Captures L2 replay with Python routing and accounting preparation. */
+    template <orvyquant::ReplayEventRange Events, typename Replenishment>
+    PythonRunCaptureOutcome run_python_depth_accounted_capture(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object route_callback, nb::object cash_posting_model, nb::object fee_model,
+            nb::object valuation_callback, orvyquant::RunMetadata metadata,
+            PythonObservationSchedule schedule, const Replenishment &replenishment,
+            const orvyquant::QuoteQualityPolicy quote_quality,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const PythonReplayRangeGuard feed_guard{events};
+        if (!feed_guard.acquired()) {
+            return PythonRunCaptureOutcome{.captured = false, .error_kind = "feed_in_use"};
+        }
+        PythonDepthOrderRouter route{std::move(route_callback)};
+        PythonCashPostingModel cash_model{std::move(cash_posting_model)};
+        PythonFeePostingModel fees{std::move(fee_model)};
+        PythonEquityObservationProvider valuation{std::move(valuation_callback)};
+        PythonStrategyAdapter adapter{std::move(strategy)};
+        metadata.observation_schedule = schedule.descriptor();
+        const orvyquant::ReplayInputCapabilities capabilities{
+                std::span<const orvyquant::InstrumentReplayCapabilities>{feed_capabilities}};
+        auto captured = orvyquant::replay_with_depth_accounting_capture(
+                events, route, replenishment, cash_model, fees, ledger.native(), adapter,
+                std::move(metadata), std::move(schedule), std::move(valuation), 0, quote_quality,
+                &ledger.terms(), {}, {}, {}, {}, capabilities);
+        if (!captured) {
+            return PythonRunCaptureOutcome{.captured = false,
+                                           .error_kind = "capture_setup"};
+        }
+        auto outcome = std::move(captured).value();
+        std::string replay_error;
+        if (outcome.replay_failure) {
+            replay_error = std::visit(
+                    []<typename Error>(const Error &error) {
+                        return std::string{accounting_error_kind(error)};
+                    },
+                    *outcome.replay_failure);
+        }
+        return PythonRunCaptureOutcome{
+                .captured = true,
+                .error_kind = {},
+                .result = PythonRunResult{std::move(outcome.result), std::move(replay_error)}};
+    }
+
+    /** @brief Selects one built-in depth replenishment rule for result capture. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonRunCaptureOutcome run_depth_accounted_capture(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object route_callback, nb::object cash_posting_model, nb::object fee_model,
+            nb::object valuation_callback, orvyquant::RunMetadata metadata,
+            PythonObservationSchedule schedule,
+            const PythonDepthReplenishmentRule replenishment_rule,
+            const orvyquant::QuoteQualityAction quality_action,
+            const nb::handle maximum_quote_age_nanoseconds,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const orvyquant::QuoteQualityPolicy quality{
+                .invalid_quote_action = quality_action,
+                .maximum_quote_age = maximum_quote_age(maximum_quote_age_nanoseconds)};
+        switch (replenishment_rule) {
+        case PythonDepthReplenishmentRule::Reset: {
+            constexpr orvyquant::ResetDepthReplenishment replenishment;
+            return run_python_depth_accounted_capture(
+                    events, std::move(strategy), ledger, std::move(route_callback),
+                    std::move(cash_posting_model), std::move(fee_model),
+                    std::move(valuation_callback), std::move(metadata), std::move(schedule),
+                    replenishment, quality, feed_capabilities);
+        }
+        case PythonDepthReplenishmentRule::CarryForward: {
+            constexpr orvyquant::CarryForwardDepthReplenishment replenishment;
+            return run_python_depth_accounted_capture(
+                    events, std::move(strategy), ledger, std::move(route_callback),
+                    std::move(cash_posting_model), std::move(fee_model),
+                    std::move(valuation_callback), std::move(metadata), std::move(schedule),
+                    replenishment, quality, feed_capabilities);
+        }
+        }
+        throw nb::value_error("invalid depth replenishment rule");
+    }
+
     /** @brief Selects a built-in liquidity replenishment rule for depth replay. */
     template <orvyquant::ReplayEventRange Events>
     PythonReplayOutcome run_depth_accounted(
@@ -1836,14 +2117,14 @@ namespace {
                 .maximum_quote_age = maximum_age};
         switch (replenishment_rule) {
         case PythonDepthReplenishmentRule::Reset: {
-            const orvyquant::ResetDepthReplenishment replenishment;
+            constexpr orvyquant::ResetDepthReplenishment replenishment;
             return run_python_depth_accounted(
                     events, std::move(strategy), ledger, std::move(route_callback),
                     std::move(cash_posting_model), std::move(fee_model), replenishment, quality,
                     feed_capabilities);
         }
         case PythonDepthReplenishmentRule::CarryForward: {
-            const orvyquant::CarryForwardDepthReplenishment replenishment;
+            constexpr orvyquant::CarryForwardDepthReplenishment replenishment;
             return run_python_depth_accounted(
                     events, std::move(strategy), ledger, std::move(route_callback),
                     std::move(cash_posting_model), std::move(fee_model), replenishment, quality,
@@ -1858,20 +2139,6 @@ namespace {
             const PythonReplayFeed &feed, nb::object strategy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         return run_next_bar_open(feed, std::move(strategy), feed_capabilities);
-    }
-
-    /**
-     * @brief Builds a valid market order from checked Python scalar IDs and domain values.
-     * @param instrument_id Unsigned catalog identity in the 32-bit domain.
-     * @param side Buy or sell direction.
-     * @param quantity Positive adapter-unit quantity.
-     * @return Empty for a zero quantity; invalid IDs raise a Python value error.
-     */
-    std::optional<orvyquant::OrderRequest> make_market_order(
-            const nb::int_ &instrument_id, const orvyquant::OrderSide side,
-            const orvyquant::Quantity quantity) {
-        return orvyquant::OrderRequest::market(
-                orvyquant::InstrumentId{instrument_id_value(instrument_id)}, side, quantity);
     }
 
     /** @brief Creates an L1 quote with an explicitly supplied source timestamp. */
@@ -1927,12 +2194,136 @@ namespace {
         return orvyquant::OrderCancelRequestId{.sequence = key.sequence, .submitter = key.submitter};
     }
 
+    /** @brief Validates an intent's knowledge and effective times. */
+    orvyquant::IntentTimes make_intent_times(
+            const orvyquant::MarketTimestamp known_at,
+            const orvyquant::MarketTimestamp effective_at) {
+        const auto times = orvyquant::IntentTimes::make(known_at, effective_at);
+        if (!times) {
+            throw nb::value_error("effective_at must not precede known_at");
+        }
+        return times.value();
+    }
+
+    /** @brief Converts a Python conflict pair to checked native indices. */
+    orvyquant::IntentConflictPair make_intent_conflict(
+            const nb::int_ &first, const nb::int_ &second) {
+        const auto first_value = checked_python_unsigned_integer(first);
+        const auto second_value = checked_python_unsigned_integer(second);
+        if (first_value > std::numeric_limits<std::size_t>::max() ||
+            second_value > std::numeric_limits<std::size_t>::max()) {
+            throw nb::value_error("intent conflict indices exceed the platform size range");
+        }
+        return orvyquant::IntentConflictPair{
+                .first = static_cast<std::size_t>(first_value),
+                .second = static_cast<std::size_t>(second_value)};
+    }
+
+    /** @brief Builds a nonzero caller-assigned order-group identity. */
+    orvyquant::OrderGroupId make_order_group_id(const nb::int_ &value) {
+        const auto id = checked_python_unsigned_integer(value);
+        if (id == 0) {
+            throw nb::value_error("order group ID must be positive");
+        }
+        return static_cast<orvyquant::OrderGroupId>(id);
+    }
+
+    /** @brief Converts an accepted-order integer to the native order ID type. */
+    orvyquant::OrderId make_order_id(const nb::int_ &value) {
+        const auto id = checked_python_unsigned_integer(value);
+        if (id == 0) {
+            throw nb::value_error("order ID must be positive");
+        }
+        return static_cast<orvyquant::OrderId>(id);
+    }
+
+    /** @brief Builds a target identity from checked integer namespaces. */
+    orvyquant::PositionTargetKey make_position_target_key(
+            const nb::int_ &producer_id, const orvyquant::TargetOwnerKind owner_kind,
+            const nb::int_ &owner_id, const nb::int_ &target_id) {
+        const auto producer = checked_python_unsigned_integer(producer_id);
+        const auto owner_value = checked_python_unsigned_integer(owner_id);
+        const auto target_value = checked_python_unsigned_integer(target_id);
+        if (producer == 0 || producer > std::numeric_limits<std::uint32_t>::max() ||
+            owner_value == 0 || target_value == 0) {
+            throw nb::value_error("target identity values must be positive and in range");
+        }
+        if (owner_kind != orvyquant::TargetOwnerKind::Account &&
+            owner_kind != orvyquant::TargetOwnerKind::Portfolio) {
+            throw nb::value_error("target owner kind is invalid");
+        }
+        const auto owner = owner_kind == orvyquant::TargetOwnerKind::Account
+                                   ? orvyquant::TargetOwner::account(
+                                             static_cast<orvyquant::AccountId>(owner_value))
+                                   : orvyquant::TargetOwner::portfolio(
+                                             static_cast<orvyquant::PortfolioId>(owner_value));
+        if (!owner) {
+            throw nb::value_error("target owner identity is invalid");
+        }
+        const auto key = orvyquant::PositionTargetKey::make(
+                static_cast<orvyquant::IntentProducerId>(
+                        static_cast<std::uint32_t>(producer)),
+                owner.value(), static_cast<orvyquant::PositionTargetId>(target_value));
+        if (!key) {
+            throw nb::value_error("position target identity is invalid");
+        }
+        return key.value();
+    }
+
+    /** @brief Creates a positive target revision from a checked Python integer. */
+    orvyquant::IntentRevision make_intent_revision(const nb::int_ &value) {
+        const auto revision = orvyquant::IntentRevision::from_value(
+                checked_python_unsigned_integer(value));
+        if (!revision) {
+            throw nb::value_error("target revision must be positive");
+        }
+        return revision.value();
+    }
+
+    /** @brief Creates a nonzero run execution-profile identity. */
+    orvyquant::ExecutionProfileId make_execution_profile_id(const nb::int_ &value) {
+        const auto raw = checked_python_unsigned_integer(value);
+        if (raw > std::numeric_limits<std::uint32_t>::max()) {
+            throw nb::value_error("execution profile ID must fit uint32");
+        }
+        const auto profile = orvyquant::ExecutionProfileId::from_value(
+                static_cast<std::uint32_t>(raw));
+        if (!profile) {
+            throw nb::value_error("execution profile ID must be positive");
+        }
+        return profile.value();
+    }
+
+    /** @brief Validates an executable target candidate at the Python boundary. */
+    orvyquant::TargetOrderCandidate make_target_order_candidate(
+            const orvyquant::OrderRequest &request,
+            const orvyquant::ExecutionProfileId profile_id,
+            const orvyquant::PositionTargetKey &target_key,
+            const orvyquant::IntentRevision revision) {
+        const auto candidate = orvyquant::TargetOrderCandidate::make(
+                request, profile_id, target_key, revision);
+        if (!candidate) {
+            throw nb::value_error("target order candidate is invalid");
+        }
+        return candidate.value();
+    }
+
     /** @brief Converts a risk result into a stable Python-facing receipt value. */
     struct PythonSubmissionOutcome {
         bool accepted{};                       ///< True when the submission produced an accepted order ID.
         std::optional<std::uint64_t> order_id; ///< Empty for a rejected or ID-less decision.
         bool is_new{};                         ///< True only for the call that first recorded the decision.
         std::string error_kind;                ///< Empty on success; otherwise the typed error family.
+    };
+
+    /** @brief Python-facing target admission receipt and provenance status. */
+    struct PythonTargetAdmissionOutcome {
+        bool accepted{};                                  ///< True when normal order admission assigned an ID.
+        std::optional<std::uint64_t> order_id;            ///< Accepted child order ID, when present.
+        bool is_new{};                                    ///< True only for the first recorded admission.
+        bool child_linked{};                              ///< True when the accepted order retains target provenance.
+        std::optional<std::uint64_t> child_link_order_id; ///< Linked child ID, when present.
+        std::string error_kind;                           ///< Empty on success; otherwise a typed error family.
     };
 
     /** @brief Python-facing cancellation outcome preserving result and retry state. */
@@ -1951,6 +2342,12 @@ namespace {
         std::uint64_t replaced_order_id{};                 ///< ID canceled by this replacement.
         std::uint64_t filled_before_replace{};             ///< Previously filled quantity in adapter units.
         std::string cancellation_result;                   ///< Canceled, pending, or too-late result.
+    };
+
+    /** @brief Python-facing result of declaring an OCO group or bracket. */
+    struct PythonCommandOutcome {
+        bool succeeded{};       ///< True when the definition was committed or recognized.
+        std::string error_kind; ///< Empty on success; otherwise the error family.
     };
 
     /** @brief Gives stable lowercase names for cancellation results. */
@@ -2008,6 +2405,56 @@ namespace {
                         std::string{cancel_result_kind(receipt.cancellation.result)}};
     }
 
+    /** @brief Converts an OCO group declaration result for strategy code. */
+    PythonCommandOutcome group_outcome(
+            const orvyquant::Result<void, orvyquant::OrderGroupError> &result) {
+        return PythonCommandOutcome{.succeeded = result.has_value(),
+                                    .error_kind = result ? "" : "order_group"};
+    }
+
+    /** @brief Converts a bracket declaration result for strategy code. */
+    PythonCommandOutcome bracket_outcome(
+            const orvyquant::Result<void, orvyquant::OrderBracketError> &result) {
+        if (result) {
+            return PythonCommandOutcome{.succeeded = true, .error_kind = {}};
+        }
+        const auto error_kind = std::visit(
+                []<typename Error>(const Error &) -> const char * {
+                    if constexpr (std::same_as<Error, orvyquant::OrderBracketIssue>) {
+                        return "order_bracket_validation";
+                    } else if constexpr (std::same_as<Error, orvyquant::OrderGroupError>) {
+                        return "order_group";
+                    } else if constexpr (std::same_as<Error, orvyquant::OrderSubmissionError>) {
+                        return "order_submission";
+                    } else if constexpr (std::same_as<Error, orvyquant::HardRiskGateError>) {
+                        return "hard_risk_gate";
+                    } else if constexpr (std::same_as<Error, orvyquant::RiskGateDecision>) {
+                        return "risk_rejected";
+                    } else {
+                        return "capital_reservation";
+                    }
+                },
+                result.error());
+        return PythonCommandOutcome{.succeeded = false, .error_kind = error_kind};
+    }
+
+    const char *risk_submission_error_kind(
+            const orvyquant::RiskSubmissionError &error) noexcept {
+        return std::visit(
+                []<typename Error>(const Error &) -> const char * {
+                    if constexpr (std::same_as<Error, orvyquant::OrderSubmissionError>) {
+                        return "order_submission";
+                    } else if constexpr (std::same_as<Error, orvyquant::HardRiskGateError>) {
+                        return "hard_risk_gate";
+                    } else if constexpr (std::same_as<Error, orvyquant::RiskGateDecision>) {
+                        return "risk_rejected";
+                    } else {
+                        return "capital_reservation";
+                    }
+                },
+                error);
+    }
+
     PythonSubmissionOutcome submission_outcome(const orvyquant::RiskSubmissionResult &result) {
         if (result) {
             const auto &receipt = result.value();
@@ -2020,21 +2467,124 @@ namespace {
                     .is_new = receipt.is_new,
                     .error_kind = {}};
         }
-        const auto *const error_kind = std::visit(
-                []<typename Error>(const Error &) {
-                    if constexpr (std::same_as<Error, orvyquant::OrderSubmissionError>) {
-                        return "order_submission";
-                    } else if constexpr (std::same_as<Error, orvyquant::HardRiskGateError>) {
-                        return "hard_risk_gate";
-                    } else if constexpr (std::same_as<Error, orvyquant::RiskGateDecision>) {
-                        return "risk_rejected";
-                    } else {
-                        return "capital_reservation";
-                    }
-                },
-                result.error());
         return PythonSubmissionOutcome{
-                .accepted = false, .order_id = std::nullopt, .is_new = false, .error_kind = error_kind};
+                .accepted = false,
+                .order_id = std::nullopt,
+                .is_new = false,
+                .error_kind = risk_submission_error_kind(result.error())};
+    }
+
+    /** @brief Converts target admission into owned and stable Python values. */
+    PythonTargetAdmissionOutcome target_admission_outcome(
+            const orvyquant::Result<orvyquant::TargetOrderAdmissionReceipt,
+                                    orvyquant::TargetOrderAdmissionError> &result) {
+        if (!result) {
+            const auto error_kind = std::visit(
+                    []<typename Error>(const Error &error) -> std::string {
+                        if constexpr (std::same_as<Error,
+                                                   orvyquant::TargetOrderAdmissionFailure>) {
+                            return "target_admission";
+                        } else {
+                            return risk_submission_error_kind(error);
+                        }
+                    },
+                    result.error());
+            return PythonTargetAdmissionOutcome{.error_kind = error_kind};
+        }
+
+        const auto &receipt = result.value();
+        const auto order_id = receipt.admission.order_id
+                                      ? std::optional{static_cast<std::uint64_t>(
+                                                *receipt.admission.order_id)}
+                                      : std::nullopt;
+        const auto linked_order_id = receipt.child_link
+                                             ? std::optional{static_cast<std::uint64_t>(
+                                                       receipt.child_link->order_id())}
+                                             : std::nullopt;
+        return PythonTargetAdmissionOutcome{
+                .accepted = order_id.has_value(),
+                .order_id = order_id,
+                .is_new = receipt.admission.is_new,
+                .child_linked = receipt.child_link.has_value(),
+                .child_link_order_id = linked_order_id,
+                .error_kind = {}};
+    }
+
+    /** @brief Converts the default direct-order batch result to owned Python values. */
+    nb::dict intent_batch_outcome(
+            const orvyquant::Result<orvyquant::IntentBatchReplayReceipt,
+                                    orvyquant::IntentBatchReplayError> &result) {
+        nb::dict output;
+        set_python_dict_item(output, "succeeded", result.has_value());
+        if (!result) {
+            const auto error_kind = std::visit(
+                    []<typename Error>(const Error &) -> const char * {
+                        if constexpr (std::same_as<Error,
+                                                   orvyquant::IntentBatchReplayFailure>) {
+                            return "batch_preflight";
+                        } else if constexpr (std::same_as<Error,
+                                                          orvyquant::IntentCoalescingError>) {
+                            return "intent_coalescing";
+                        } else if constexpr (std::same_as<Error,
+                                                          orvyquant::IntentArbitrationError>) {
+                            return "intent_arbitration";
+                        } else {
+                            return "hard_risk_gate";
+                        }
+                    },
+                    result.error());
+            set_python_dict_item(output, "error_kind", error_kind);
+            set_python_dict_item(output, "submissions", nb::list{});
+            set_python_dict_item(output, "preflight_rejections", nb::list{});
+            set_python_dict_item(output, "coalesced_representatives", nb::list{});
+            set_python_dict_item(output, "arbitration", nb::none());
+            return output;
+        }
+
+        set_python_dict_item(output, "error_kind", "");
+        const auto &receipt = result.value();
+        auto submissions = nb::list();
+        for (const auto &entry : receipt.submissions) {
+            auto item = nb::dict();
+            set_python_dict_item(item, "representative_index", entry.representative_index);
+            auto provenance = nb::list();
+            for (std::size_t index = 0; index < entry.provenance.provenance_index_count(); ++index) {
+                provenance.append(entry.provenance.provenance_index_at(index));
+            }
+            set_python_dict_item(item, "provenance_indices", std::move(provenance));
+            set_python_dict_item(item, "result", nb::cast(submission_outcome(entry.result)));
+            submissions.append(std::move(item));
+        }
+        set_python_dict_item(output, "submissions", std::move(submissions));
+
+        auto rejections = nb::list();
+        for (const auto &entry : receipt.preflight_rejections) {
+            auto item = nb::dict();
+            set_python_dict_item(item, "candidate_index", entry.candidate_index);
+            set_python_dict_item(item, "error_kind", risk_submission_error_kind(entry.reason));
+            rejections.append(std::move(item));
+        }
+        set_python_dict_item(output, "preflight_rejections", std::move(rejections));
+        set_python_dict_item(output, "coalesced_representatives",
+                             receipt.coalesced_representatives);
+
+        auto arbitration = nb::dict();
+        set_python_dict_item(arbitration, "selected_indices",
+                             receipt.arbitration.selected_indices);
+        auto diagnostics = nb::list();
+        for (const auto &entry : receipt.arbitration.diagnostics) {
+            auto item = nb::dict();
+            set_python_dict_item(item, "candidate_index", entry.candidate_index);
+            set_python_dict_item(
+                    item, "reason",
+                    entry.reason == orvyquant::IntentArbitrationReason::ConflictWithoutArbitrator
+                            ? "conflict_without_arbitrator"
+                            : "not_selected_by_arbitrator");
+            diagnostics.append(std::move(item));
+        }
+        set_python_dict_item(arbitration, "diagnostics", std::move(diagnostics));
+        set_python_dict_item(output, "arbitration", std::move(arbitration));
+        return output;
     }
 
     /** @brief Exposes one input capability mask without leaking its bit representation. */
@@ -2059,7 +2609,7 @@ namespace {
  */
 // NOLINTNEXTLINE
 NB_MODULE(orvyquant, module) {
-    module.doc() = "Nanobind access to OrvyQuant's exact fixed-point pricing types.";
+    module.doc() = "Nanobind access to OrvyQuant replay, accounting, and run results.";
 
     nb::class_<orvyquant::PriceScale>(module, "PriceScale")
             .def_static("from_decimal_places", &make_price_scale, nb::arg("decimal_places"))
@@ -2110,6 +2660,38 @@ NB_MODULE(orvyquant, module) {
             .value("IMMEDIATE_OR_CANCEL", orvyquant::TimeInForce::ImmediateOrCancel)
             .value("FILL_OR_KILL", orvyquant::TimeInForce::FillOrKill);
 
+    nb::enum_<orvyquant::StopTriggerSource>(module, "StopTriggerSource")
+            .value("TRADE_PRICE", orvyquant::StopTriggerSource::TradePrice)
+            .value("EXECUTABLE_QUOTE", orvyquant::StopTriggerSource::ExecutableQuote)
+            .value("COMPLETED_BAR_RANGE", orvyquant::StopTriggerSource::CompletedBarRange)
+            .value("CUSTOM", orvyquant::StopTriggerSource::Custom);
+
+    nb::enum_<orvyquant::TrailingOffsetKind>(module, "TrailingOffsetKind")
+            .value("NONE", orvyquant::TrailingOffsetKind::None)
+            .value("ABSOLUTE_PRICE_UNITS", orvyquant::TrailingOffsetKind::AbsolutePriceUnits)
+            .value("PERCENTAGE", orvyquant::TrailingOffsetKind::Percentage);
+
+    nb::class_<orvyquant::TrailingStopOffset>(module, "TrailingStopOffset")
+            .def_static("absolute", &orvyquant::TrailingStopOffset::absolute,
+                        nb::arg("distance"))
+            .def_static(
+                    "percentage",
+                    [](const nb::int_ &numerator, const nb::int_ &denominator) {
+                        const auto numerator_value = checked_python_unsigned_integer(numerator);
+                        const auto denominator_value = checked_python_unsigned_integer(denominator);
+                        if (denominator_value > std::numeric_limits<std::uint32_t>::max()) {
+                            throw nb::value_error("percentage denominator must fit uint32");
+                        }
+                        return orvyquant::TrailingStopOffset::percentage(
+                                numerator_value, static_cast<std::uint32_t>(denominator_value));
+                    },
+                    nb::arg("numerator"), nb::arg("denominator"))
+            .def_prop_ro("kind", &orvyquant::TrailingStopOffset::kind)
+            .def_prop_ro("numerator", &orvyquant::TrailingStopOffset::numerator)
+            .def_prop_ro("denominator", &orvyquant::TrailingStopOffset::denominator)
+            .def("trigger_level", &orvyquant::TrailingStopOffset::trigger_level,
+                 nb::arg("reference"), nb::arg("side"));
+
     nb::class_<orvyquant::OrderValidity>(module, "OrderValidity")
             .def_static("good_till_canceled", &orvyquant::OrderValidity::good_till_canceled)
             .def_static("good_till_date", &orvyquant::OrderValidity::good_till_date,
@@ -2121,18 +2703,85 @@ NB_MODULE(orvyquant, module) {
             .def_prop_ro("expires_at", &orvyquant::OrderValidity::expires_at);
 
     nb::class_<orvyquant::OrderRequest>(module, "OrderRequest")
-            .def_static("market", &make_market_order, nb::arg("instrument_id"),
-                        nb::arg("side"), nb::arg("quantity"))
+            .def_static(
+                    "market",
+                    [](const nb::int_ &instrument_id, const orvyquant::OrderSide side,
+                       const orvyquant::Quantity quantity,
+                       const orvyquant::OrderValidity validity) {
+                        return orvyquant::OrderRequest::market(
+                                orvyquant::InstrumentId{instrument_id_value(instrument_id)}, side,
+                                quantity, validity);
+                    },
+                    nb::arg("instrument_id"), nb::arg("side"), nb::arg("quantity"),
+                    nb::arg("validity") = orvyquant::OrderValidity::good_till_canceled())
             .def_static(
                     "limit",
                     [](const nb::int_ &instrument_id, const orvyquant::OrderSide side,
-                       const orvyquant::Quantity quantity, const orvyquant::Price price) {
+                       const orvyquant::Quantity quantity, const orvyquant::Price price,
+                       const orvyquant::OrderValidity validity) {
                         return orvyquant::OrderRequest::limit(
                                 orvyquant::InstrumentId{instrument_id_value(instrument_id)}, side,
-                                quantity, price);
+                                quantity, price, validity);
                     },
                     nb::arg("instrument_id"), nb::arg("side"), nb::arg("quantity"),
-                    nb::arg("limit_price"))
+                    nb::arg("limit_price"),
+                    nb::arg("validity") = orvyquant::OrderValidity::good_till_canceled())
+            .def_static(
+                    "stop_market",
+                    [](const nb::int_ &instrument_id, const orvyquant::OrderSide side,
+                       const orvyquant::Quantity quantity, const orvyquant::Price stop_price,
+                       const orvyquant::StopTriggerSource trigger_source,
+                       const orvyquant::OrderValidity validity) {
+                        return orvyquant::OrderRequest::stop_market(
+                                orvyquant::InstrumentId{instrument_id_value(instrument_id)}, side,
+                                quantity, stop_price, trigger_source, validity);
+                    },
+                    nb::arg("instrument_id"), nb::arg("side"), nb::arg("quantity"),
+                    nb::arg("stop_price"), nb::arg("trigger_source"),
+                    nb::arg("validity") = orvyquant::OrderValidity::good_till_canceled())
+            .def_static(
+                    "stop_limit",
+                    [](const nb::int_ &instrument_id, const orvyquant::OrderSide side,
+                       const orvyquant::Quantity quantity, const orvyquant::Price stop_price,
+                       const orvyquant::Price limit_price,
+                       const orvyquant::StopTriggerSource trigger_source,
+                       const orvyquant::OrderValidity validity) {
+                        return orvyquant::OrderRequest::stop_limit(
+                                orvyquant::InstrumentId{instrument_id_value(instrument_id)}, side,
+                                quantity, stop_price, limit_price, trigger_source, validity);
+                    },
+                    nb::arg("instrument_id"), nb::arg("side"), nb::arg("quantity"),
+                    nb::arg("stop_price"), nb::arg("limit_price"),
+                    nb::arg("trigger_source"),
+                    nb::arg("validity") = orvyquant::OrderValidity::good_till_canceled())
+            .def_static(
+                    "trailing_stop_market",
+                    [](const nb::int_ &instrument_id, const orvyquant::OrderSide side,
+                       const orvyquant::Quantity quantity,
+                       const orvyquant::StopTriggerSource trigger_source,
+                       const orvyquant::TrailingStopOffset offset,
+                       const orvyquant::OrderValidity validity) {
+                        return orvyquant::OrderRequest::trailing_stop_market(
+                                orvyquant::InstrumentId{instrument_id_value(instrument_id)}, side,
+                                quantity, trigger_source, offset, validity);
+                    },
+                    nb::arg("instrument_id"), nb::arg("side"), nb::arg("quantity"),
+                    nb::arg("trigger_source"), nb::arg("offset"),
+                    nb::arg("validity") = orvyquant::OrderValidity::good_till_canceled())
+            .def_static(
+                    "trailing_stop_limit",
+                    [](const nb::int_ &instrument_id, const orvyquant::OrderSide side,
+                       const orvyquant::Quantity quantity, const orvyquant::Price limit_price,
+                       const orvyquant::StopTriggerSource trigger_source,
+                       const orvyquant::TrailingStopOffset offset,
+                       const orvyquant::OrderValidity validity) {
+                        return orvyquant::OrderRequest::trailing_stop_limit(
+                                orvyquant::InstrumentId{instrument_id_value(instrument_id)}, side,
+                                quantity, limit_price, trigger_source, offset, validity);
+                    },
+                    nb::arg("instrument_id"), nb::arg("side"), nb::arg("quantity"),
+                    nb::arg("limit_price"), nb::arg("trigger_source"), nb::arg("offset"),
+                    nb::arg("validity") = orvyquant::OrderValidity::good_till_canceled())
             .def_prop_ro("instrument_id", [](const orvyquant::OrderRequest &request) {
                 return static_cast<std::uint32_t>(request.instrument_id());
             })
@@ -2140,8 +2789,14 @@ NB_MODULE(orvyquant, module) {
             .def_prop_ro("quantity", &orvyquant::OrderRequest::quantity)
             .def_prop_ro("type", &orvyquant::OrderRequest::type)
             .def_prop_ro("limit_price", &orvyquant::OrderRequest::limit_price)
+            .def_prop_ro("stop_price", &orvyquant::OrderRequest::stop_price)
+            .def_prop_ro("stop_trigger_source", &orvyquant::OrderRequest::stop_trigger_source)
+            .def_prop_ro("trailing_offset", &orvyquant::OrderRequest::trailing_offset)
+            .def_prop_ro("is_trailing", &orvyquant::OrderRequest::is_trailing)
+            .def_prop_ro("reduce_only", &orvyquant::OrderRequest::reduce_only)
             .def_prop_ro("time_in_force", &orvyquant::OrderRequest::time_in_force)
-            .def_prop_ro("expires_at", &orvyquant::OrderRequest::expires_at);
+            .def_prop_ro("expires_at", &orvyquant::OrderRequest::expires_at)
+            .def("with_reduce_only", &orvyquant::OrderRequest::with_reduce_only, nb::arg("enabled") = true);
 
     nb::class_<orvyquant::OrderSubmissionId>(module, "OrderSubmissionId")
             .def(nb::new_(&make_submission_id), nb::arg("sequence"), nb::arg("submitter"))
@@ -2152,6 +2807,67 @@ NB_MODULE(orvyquant, module) {
                 return static_cast<std::uint32_t>(key.submitter);
             });
 
+    nb::class_<orvyquant::IntentTimes>(module, "IntentTimes")
+            .def_static("make", &make_intent_times, nb::arg("known_at"),
+                        nb::arg("effective_at"))
+            .def_ro("known_at", &orvyquant::IntentTimes::known_at)
+            .def_ro("effective_at", &orvyquant::IntentTimes::effective_at);
+
+    nb::enum_<orvyquant::TargetOwnerKind>(module, "TargetOwnerKind")
+            .value("ACCOUNT", orvyquant::TargetOwnerKind::Account)
+            .value("PORTFOLIO", orvyquant::TargetOwnerKind::Portfolio);
+
+    nb::class_<orvyquant::PositionTargetKey>(module, "PositionTargetKey")
+            .def(nb::new_(&make_position_target_key), nb::arg("producer_id"),
+                 nb::arg("owner_kind"), nb::arg("owner_id"), nb::arg("target_id"))
+            .def_prop_ro("producer_id", [](const orvyquant::PositionTargetKey &key) {
+                return static_cast<std::uint32_t>(key.producer);
+            })
+            .def_prop_ro("owner_kind", [](const orvyquant::PositionTargetKey &key) {
+                return key.owner.kind();
+            })
+            .def_prop_ro("owner_id", [](const orvyquant::PositionTargetKey &key) {
+                return key.owner.value();
+            })
+            .def_prop_ro("target_id", [](const orvyquant::PositionTargetKey &key) {
+                return static_cast<std::uint64_t>(key.target);
+            });
+
+    nb::class_<orvyquant::IntentRevision>(module, "IntentRevision")
+            .def(nb::new_(&make_intent_revision), nb::arg("value"))
+            .def_prop_ro("value", &orvyquant::IntentRevision::value);
+
+    nb::class_<orvyquant::ExecutionProfileId>(module, "ExecutionProfileId")
+            .def(nb::new_(&make_execution_profile_id), nb::arg("value"))
+            .def_prop_ro("value", &orvyquant::ExecutionProfileId::value);
+
+    nb::class_<orvyquant::TargetOrderCandidate>(module, "TargetOrderCandidate")
+            .def_static("make", &make_target_order_candidate, nb::arg("request"),
+                        nb::arg("profile_id"), nb::arg("target_key"), nb::arg("revision"))
+            .def_prop_ro("request", &orvyquant::TargetOrderCandidate::request)
+            .def_prop_ro("profile_id", &orvyquant::TargetOrderCandidate::execution_profile)
+            .def_prop_ro("target_key", &orvyquant::TargetOrderCandidate::target_key)
+            .def_prop_ro("revision", &orvyquant::TargetOrderCandidate::revision);
+
+    nb::class_<orvyquant::DirectOrderIntent>(module, "DirectOrderIntent")
+            .def(nb::new_([](const orvyquant::OrderSubmissionId submission_id,
+                             const orvyquant::IntentTimes timing,
+                             const orvyquant::OrderRequest &request) {
+                     return orvyquant::DirectOrderIntent{
+                             .submission_id = submission_id,
+                             .timing = timing,
+                             .request = request};
+                 }),
+                 nb::arg("submission_id"), nb::arg("timing"), nb::arg("request"))
+            .def_ro("submission_id", &orvyquant::DirectOrderIntent::submission_id)
+            .def_ro("timing", &orvyquant::DirectOrderIntent::timing)
+            .def_ro("request", &orvyquant::DirectOrderIntent::request);
+
+    nb::class_<orvyquant::IntentConflictPair>(module, "IntentConflictPair")
+            .def(nb::new_(&make_intent_conflict), nb::arg("first"), nb::arg("second"))
+            .def_ro("first", &orvyquant::IntentConflictPair::first)
+            .def_ro("second", &orvyquant::IntentConflictPair::second);
+
     nb::class_<orvyquant::OrderCancelRequestId>(module, "OrderCancelRequestId")
             .def(nb::new_(&make_cancel_id), nb::arg("sequence"), nb::arg("submitter"))
             .def_prop_ro("sequence", [](const orvyquant::OrderCancelRequestId &key) {
@@ -2160,6 +2876,47 @@ NB_MODULE(orvyquant, module) {
             .def_prop_ro("submitter", [](const orvyquant::OrderCancelRequestId &key) {
                 return static_cast<std::uint32_t>(key.submitter);
             });
+
+    nb::class_<orvyquant::OcoGroupDefinition>(module, "OcoGroupDefinition")
+            .def(nb::new_([](const nb::int_ &group_id,
+                             const nb::int_ &instrument_id,
+                             const orvyquant::OrderSide side,
+                             const orvyquant::Quantity maximum_fill,
+                             const bool reduce_only) {
+                     return orvyquant::OcoGroupDefinition{
+                             .id = make_order_group_id(group_id),
+                             .instrument_id = orvyquant::InstrumentId{
+                                     instrument_id_value(instrument_id)},
+                             .side = side,
+                             .maximum_fill = maximum_fill,
+                             .reduce_only = reduce_only,
+                             .deferred_activation = false};
+                 }),
+                 nb::arg("id"), nb::arg("instrument_id"), nb::arg("side"),
+                 nb::arg("maximum_fill"), nb::arg("reduce_only") = false)
+            .def_prop_ro("id", [](const orvyquant::OcoGroupDefinition &group) {
+                return static_cast<std::uint64_t>(group.id);
+            })
+            .def_prop_ro("instrument_id", [](const orvyquant::OcoGroupDefinition &group) {
+                return static_cast<std::uint32_t>(group.instrument_id);
+            })
+            .def_ro("side", &orvyquant::OcoGroupDefinition::side)
+            .def_ro("maximum_fill", &orvyquant::OcoGroupDefinition::maximum_fill)
+            .def_ro("reduce_only", &orvyquant::OcoGroupDefinition::reduce_only);
+
+    nb::class_<orvyquant::BracketDefinition>(module, "BracketDefinition")
+            .def(nb::new_([](const nb::int_ &group_id,
+                             const nb::int_ &parent_order_id,
+                             const orvyquant::OrderSubmissionId first_exit_key,
+                             const orvyquant::OrderRequest &first_exit,
+                             const orvyquant::OrderSubmissionId second_exit_key,
+                             const orvyquant::OrderRequest &second_exit) {
+                     return orvyquant::BracketDefinition{
+                             make_order_group_id(group_id), make_order_id(parent_order_id), first_exit_key, first_exit,
+                             second_exit_key, second_exit};
+                 }),
+                 nb::arg("id"), nb::arg("parent_order_id"), nb::arg("first_exit_key"),
+                 nb::arg("first_exit"), nb::arg("second_exit_key"), nb::arg("second_exit"));
 
     nb::enum_<orvyquant::OrderStatus>(module, "OrderStatus")
             .value("PENDING_ACCEPTANCE", orvyquant::OrderStatus::PendingAcceptance)
@@ -2347,12 +3104,17 @@ NB_MODULE(orvyquant, module) {
             .def_prop_ro("report_delivery_timing",
                          &PythonStrategyContext::report_delivery_timing)
             .def("submit", [](const PythonStrategyContext &context, const orvyquant::OrderSubmissionId key, const orvyquant::OrderRequest &request) { return submission_outcome(context.submit(key, request)); }, nb::arg("key"), nb::arg("request"))
+            .def("submit_target_candidate", [](const PythonStrategyContext &context, const orvyquant::TargetOrderCandidate &candidate, const orvyquant::ExecutionProfileId run_profile, const orvyquant::OrderSubmissionId child_submission_id) { return target_admission_outcome(context.submit_target_candidate(candidate, run_profile, child_submission_id)); }, nb::arg("candidate"), nb::arg("run_profile"), nb::arg("child_submission_id"))
             .def("cancel", [](const PythonStrategyContext &context, const orvyquant::OrderCancelRequestId key, const nb::int_ &order_id) { return cancel_outcome(context.cancel(
                                                                                                                                                    key, orvyquant::OrderId{checked_python_unsigned_integer(order_id)})); }, nb::arg("key"), nb::arg("order_id"))
             .def("replace", [](const PythonStrategyContext &context, const orvyquant::OrderCancelRequestId cancel_key, const orvyquant::OrderSubmissionId submission_key, const nb::int_ &old_order_id, const orvyquant::OrderRequest &request) { return replace_outcome(context.replace(
                                                                                                                                                                                                                                                           cancel_key, submission_key,
                                                                                                                                                                                                                                                           orvyquant::OrderId{checked_python_unsigned_integer(old_order_id)},
                                                                                                                                                                                                                                                           request)); }, nb::arg("cancel_key"), nb::arg("submission_key"), nb::arg("old_order_id"), nb::arg("request"))
+            .def("submit_intent_batch", [](const PythonStrategyContext &context, const std::vector<orvyquant::DirectOrderIntent> &intents, const std::vector<std::vector<std::size_t>> &equivalent_groups, const std::vector<orvyquant::IntentConflictPair> &conflicts) { return intent_batch_outcome(context.submit_intent_batch(intents, equivalent_groups, conflicts)); }, nb::arg("intents"), nb::arg("equivalent_groups") = std::vector<std::vector<std::size_t>>{}, nb::arg("conflicts") = std::vector<orvyquant::IntentConflictPair>{})
+            .def("create_oco_group", [](const PythonStrategyContext &context, const orvyquant::OcoGroupDefinition &definition) { return group_outcome(context.create_oco_group(definition)); }, nb::arg("definition"))
+            .def("submit_oco_member", [](const PythonStrategyContext &context, const nb::int_ &group_id, const orvyquant::OrderSubmissionId key, const orvyquant::OrderRequest &request) { return submission_outcome(context.submit_oco_member(make_order_group_id(group_id), key, request)); }, nb::arg("group_id"), nb::arg("key"), nb::arg("request"))
+            .def("create_bracket", [](const PythonStrategyContext &context, const orvyquant::BracketDefinition &definition) { return bracket_outcome(context.create_bracket(definition)); }, nb::arg("definition"))
             .def("order", &PythonStrategyContext::order, nb::arg("order_id"))
             .def("cash", &PythonStrategyContext::cash, nb::arg("currency_id"))
             .def("position", &PythonStrategyContext::position, nb::arg("instrument_id"));
@@ -2362,6 +3124,14 @@ NB_MODULE(orvyquant, module) {
             .def_ro("order_id", &PythonSubmissionOutcome::order_id)
             .def_ro("is_new", &PythonSubmissionOutcome::is_new)
             .def_ro("error_kind", &PythonSubmissionOutcome::error_kind);
+
+    nb::class_<PythonTargetAdmissionOutcome>(module, "TargetAdmissionOutcome")
+            .def_ro("accepted", &PythonTargetAdmissionOutcome::accepted)
+            .def_ro("order_id", &PythonTargetAdmissionOutcome::order_id)
+            .def_ro("is_new", &PythonTargetAdmissionOutcome::is_new)
+            .def_ro("child_linked", &PythonTargetAdmissionOutcome::child_linked)
+            .def_ro("child_link_order_id", &PythonTargetAdmissionOutcome::child_link_order_id)
+            .def_ro("error_kind", &PythonTargetAdmissionOutcome::error_kind);
 
     nb::class_<PythonCancelOutcome>(module, "CancelOutcome")
             .def_ro("succeeded", &PythonCancelOutcome::succeeded)
@@ -2376,6 +3146,10 @@ NB_MODULE(orvyquant, module) {
             .def_ro("replaced_order_id", &PythonReplaceOutcome::replaced_order_id)
             .def_ro("filled_before_replace", &PythonReplaceOutcome::filled_before_replace)
             .def_ro("cancellation_result", &PythonReplaceOutcome::cancellation_result);
+
+    nb::class_<PythonCommandOutcome>(module, "CommandOutcome")
+            .def_ro("succeeded", &PythonCommandOutcome::succeeded)
+            .def_ro("error_kind", &PythonCommandOutcome::error_kind);
 
     nb::class_<PythonReplayOutcome>(module, "ReplayOutcome")
             .def_ro("succeeded", &PythonReplayOutcome::succeeded)
@@ -3222,6 +3996,174 @@ NB_MODULE(orvyquant, module) {
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay an owned feed and return its canonical accounted run result.");
 
+    /** @brief Captures a caller-selected L1 quote-at-touch accounted run. */
+    module.def(
+            "run_next_quote_at_touch_accounted_capture",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               nb::object valuation_provider, orvyquant::RunMetadata metadata,
+               PythonObservationSchedule schedule,
+               const orvyquant::UnknownQuoteSizeRule size_rule,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_quote_at_touch_accounted_capture(
+                        events, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), std::move(valuation_provider),
+                        std::move(metadata), schedule, size_rule, quality_action,
+                        maximum_quote_age_nanoseconds, feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("unknown_size_rule"), nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay L1 touch execution and return a canonical accounted result.");
+
+    module.def(
+            "run_next_quote_at_touch_accounted_capture",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               nb::object valuation_provider, orvyquant::RunMetadata metadata,
+               PythonObservationSchedule schedule,
+               const orvyquant::UnknownQuoteSizeRule size_rule,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return capture_from_owned_feed(
+                        feed, [&](const auto &events) {
+                            return run_next_quote_at_touch_accounted_capture(
+                                    events, std::move(strategy), ledger, std::move(cash_model),
+                                    std::move(fee_model), std::move(valuation_provider),
+                                    std::move(metadata), std::move(schedule), size_rule,
+                                    quality_action, maximum_quote_age_nanoseconds,
+                                    feed_capabilities);
+                        });
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("unknown_size_rule"), nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed with L1 touch execution and capture its result.");
+
+    /** @brief Captures a caller-selected reported-trade accounted run. */
+    module.def(
+            "run_next_trade_print_accounted_capture",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               nb::object valuation_provider, orvyquant::RunMetadata metadata,
+               PythonObservationSchedule schedule,
+               const orvyquant::TradePrintLimitRule limit_rule,
+               const orvyquant::UnknownTradeSizeRule size_rule,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_trade_print_accounted_capture(
+                        events, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), std::move(valuation_provider),
+                        std::move(metadata), schedule, limit_rule, size_rule,
+                        feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("limit_rule"), nb::arg("unknown_size_rule"),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay reported trades and return a canonical accounted result.");
+
+    module.def(
+            "run_next_trade_print_accounted_capture",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               nb::object valuation_provider, orvyquant::RunMetadata metadata,
+               PythonObservationSchedule schedule,
+               const orvyquant::TradePrintLimitRule limit_rule,
+               const orvyquant::UnknownTradeSizeRule size_rule,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return capture_from_owned_feed(
+                        feed, [&](const auto &events) {
+                            return run_next_trade_print_accounted_capture(
+                                    events, std::move(strategy), ledger,
+                                    std::move(cash_model), std::move(fee_model),
+                                    std::move(valuation_provider), std::move(metadata),
+                                    std::move(schedule), limit_rule, size_rule, feed_capabilities);
+                        });
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("limit_rule"), nb::arg("unknown_size_rule"),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed with reported trades and capture its result.");
+
+    /** @brief Captures a caller-selected L1 midpoint accounted run. */
+    module.def(
+            "run_next_quote_midpoint_accounted_capture",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               nb::object valuation_provider, orvyquant::RunMetadata metadata,
+               PythonObservationSchedule schedule,
+               std::vector<PythonInstrumentTickSize> tick_sizes,
+               const orvyquant::MidpointPriceRounding price_rounding,
+               const orvyquant::MidpointSizeRules &size_rules,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_quote_midpoint_accounted_capture(
+                        events, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), std::move(valuation_provider),
+                        std::move(metadata), schedule, std::move(tick_sizes),
+                        price_rounding, size_rules, quality_action,
+                        maximum_quote_age_nanoseconds, feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("tick_sizes"), nb::arg("price_rounding"), nb::arg("size_rules"),
+            nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay L1 midpoint execution and return a canonical accounted result.");
+
+    module.def(
+            "run_next_quote_midpoint_accounted_capture",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               nb::object valuation_provider, orvyquant::RunMetadata metadata,
+               PythonObservationSchedule schedule,
+               std::vector<PythonInstrumentTickSize> tick_sizes,
+               const orvyquant::MidpointPriceRounding price_rounding,
+               const orvyquant::MidpointSizeRules &size_rules,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return capture_from_owned_feed(
+                        feed, [&](const auto &events) {
+                            return run_next_quote_midpoint_accounted_capture(
+                                    events, std::move(strategy), ledger,
+                                    std::move(cash_model), std::move(fee_model),
+                                    std::move(valuation_provider), std::move(metadata),
+                                    std::move(schedule), std::move(tick_sizes), price_rounding,
+                                    size_rules, quality_action,
+                                    maximum_quote_age_nanoseconds, feed_capabilities);
+                        });
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("tick_sizes"), nb::arg("price_rounding"), nb::arg("size_rules"),
+            nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed with midpoint execution and capture its result.");
+
     /** @brief Runs quote-touch execution with caller-defined cash and fee models. */
     module.def(
             "run_next_quote_at_touch_accounted",
@@ -3397,4 +4339,61 @@ NB_MODULE(orvyquant, module) {
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay an owned feed with routed, accounted L2 depth execution.");
+
+    /** @brief Captures routed L2 depth replay as a canonical accounted result. */
+    module.def(
+            "run_depth_accounted_capture",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object route_callback,
+               nb::object cash_model, nb::object fee_model, nb::object valuation_provider,
+               orvyquant::RunMetadata metadata, PythonObservationSchedule schedule,
+               const PythonDepthReplenishmentRule replenishment_rule,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_depth_accounted_capture(
+                        events, std::move(strategy), ledger, std::move(route_callback),
+                        std::move(cash_model), std::move(fee_model),
+                        std::move(valuation_provider), std::move(metadata), schedule,
+                        replenishment_rule, quality_action, maximum_quote_age_nanoseconds,
+                        feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("book_router"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("replenishment_rule"), nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay L2 depth and return a canonical result with account facts.");
+
+    module.def(
+            "run_depth_accounted_capture",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object route_callback,
+               nb::object cash_model, nb::object fee_model, nb::object valuation_provider,
+               orvyquant::RunMetadata metadata, PythonObservationSchedule schedule,
+               const PythonDepthReplenishmentRule replenishment_rule,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return capture_from_owned_feed(
+                        feed, [&](const auto &events) {
+                            return run_depth_accounted_capture(
+                                    events, std::move(strategy), ledger,
+                                    std::move(route_callback), std::move(cash_model),
+                                    std::move(fee_model), std::move(valuation_provider),
+                                    std::move(metadata), std::move(schedule),
+                                    replenishment_rule, quality_action,
+                                    maximum_quote_age_nanoseconds, feed_capabilities);
+                        });
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("book_router"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("replenishment_rule"), nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned L2 feed and capture its canonical accounted result.");
 }

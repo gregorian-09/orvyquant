@@ -508,6 +508,10 @@ namespace orvyquant {
                 return execution_.lifecycle_context(phase);
             }
 
+            [[nodiscard]] const OrderSubmissions &order_submissions() const noexcept {
+                return execution_.order_submissions();
+            }
+
         private:
             template <DepthOrderRouter Router, CashPostingModel CashModel, FeeModel Model>
             [[nodiscard]] DepthAccountingOutcome
@@ -720,13 +724,27 @@ namespace orvyquant {
               typename ValidationPolicy = DefaultOrderValidationPolicy,
               typename CapitalPolicyType = UnrestrictedExecutionCapitalPolicy,
               typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
-              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy>
+              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy,
+              typename Boundary = std::nullptr_t,
+              typename OrderSnapshot = std::nullptr_t,
+              typename HistoricalInputObserver = std::nullptr_t>
         requires CashPostingModel<std::remove_reference_t<CashModel>> &&
                  OrderRequestValidationPolicy<ValidationPolicy> &&
                  CapitalExecutionPolicy<CapitalPolicyType> &&
                  OrderEligibilityPolicy<OrderEligibilityPolicyType> &&
                  ReportDeliveryPolicy<ReportDeliveryPolicyType> &&
                  FeeModel<std::remove_reference_t<Model>> &&
+                 (std::same_as<Boundary, std::nullptr_t> ||
+                  requires(Boundary &boundary, const detail::ReplayTimeGroupPhase phase,
+                           const MarketTimestamp effective_at) {
+                      { boundary(phase, effective_at) } -> std::same_as<Result<void, DepthAccountingReplayError>>;
+                  }) &&
+                 (std::same_as<OrderSnapshot, std::nullptr_t> ||
+                  std::invocable<OrderSnapshot &, const OrderSubmissions &>) &&
+                 (std::same_as<std::remove_cvref_t<HistoricalInputObserver>, std::nullptr_t> ||
+                  requires(HistoricalInputObserver &observer, const ReplayEvent &event) {
+                      { std::invoke(observer, event) } -> std::same_as<Result<void, DepthAccountingReplayError>>;
+                  }) &&
                  StrategyLifecycleHooks<Handler> &&
                  StrategySubscriptionDeclaration<Handler> &&
                  StrategyInputRequirementDeclaration<Handler> &&
@@ -753,8 +771,12 @@ namespace orvyquant {
             const CapitalPolicyType &capital_policy = {},
             const OrderEligibilityPolicyType &order_eligibility = {},
             const ReportDeliveryPolicyType &report_delivery = {},
-            const ReplayInputCapabilities input_capabilities = {}) { // NOLINT(cppcoreguidelines-missing-std-forward): validation
-                                                                    // policy is borrowed by the replay state.
+            const ReplayInputCapabilities input_capabilities = {},
+            Boundary &&result_boundary = nullptr, // NOLINT(cppcoreguidelines-missing-std-forward): invoked repeatedly.
+            OrderSnapshot &&order_snapshot =      // NOLINT(cppcoreguidelines-missing-std-forward): invoked on completion and failure.
+            nullptr,
+            HistoricalInputObserver &&historical_input_observer = // NOLINT(cppcoreguidelines-missing-std-forward): invoked for each source row.
+            nullptr) {
         using Outcome = detail::DepthAccountingOutcome;
         if (quote_quality.maximum_quote_age &&
             quote_quality.maximum_quote_age->count() < 0) {
@@ -776,33 +798,246 @@ namespace orvyquant {
                                     UnrestrictedExecutionCapitalPolicy>) {
             state.set_execution_capital_policy(capital_policy);
         }
-        return detail::run_strategy_with_lifecycle<DepthAccountingReplayError>(
-                strategy, state, input_capabilities, [&](auto &&start, auto &callback) {
-                    return detail::run_scheduled_replay<DepthAccountingReplayError>(
-                            std::forward<Events>(events),
-                            [&](const ReplayEvent &event, const ReplayContext &replay) {
-                                return state.prepare(event, replay, route, replenish,
-                                                     cash_model, fee_model,
-                                                     quote_quality);
-                            },
-                            [&](const ReplayEvent &event, const ReplayContext &replay) {
-                                return state.notify(event, replay, route, cash_model,
-                                                    fee_model, callback, quote_quality);
-                            },
-                            [](const ReplayEvent &historical) -> Outcome {
-                                if (std::holds_alternative<Fill>(historical.payload())) {
-                                    return Outcome::failure(
-                                            ExecutionReplayFailure::HistoricalFill);
-                                }
-                                return Outcome::success();
-                            },
-                            pending_capacity, true,
-                            [&](const std::optional<MarketTimestamp> run_ended_at,
-                                const ReplayContext &replay) {
-                                return state.finish_at_run_end(run_ended_at, replay);
-                            },
-                            std::forward<decltype(start)>(start));
-                });
+        auto replayed = [&] {
+            try {
+                return detail::run_strategy_with_lifecycle<DepthAccountingReplayError>(
+                        strategy, state, input_capabilities, [&](auto &&start, auto &callback) {
+                            return detail::run_scheduled_replay<DepthAccountingReplayError>(
+                                    std::forward<Events>(events),
+                                    [&](const ReplayEvent &event, const ReplayContext &replay) {
+                                        return state.prepare(event, replay, route, replenish,
+                                                             cash_model, fee_model,
+                                                             quote_quality);
+                                    },
+                                    [&](const ReplayEvent &event, const ReplayContext &replay) {
+                                        return state.notify(event, replay, route, cash_model,
+                                                            fee_model, callback, quote_quality);
+                                    },
+                                    [](const ReplayEvent &historical) -> Outcome {
+                                        if (std::holds_alternative<Fill>(historical.payload())) {
+                                            return Outcome::failure(
+                                                    ExecutionReplayFailure::HistoricalFill);
+                                        }
+                                        return Outcome::success();
+                                    },
+                                    pending_capacity, true,
+                                    [&](const std::optional<MarketTimestamp> run_ended_at,
+                                        const ReplayContext &replay) {
+                                        return state.finish_at_run_end(run_ended_at, replay);
+                                    },
+                                    std::forward<decltype(start)>(start),
+                                    std::forward<Boundary>(result_boundary),
+                                    std::forward<HistoricalInputObserver>(historical_input_observer));
+                        });
+            } catch (...) {
+                if constexpr (!std::same_as<OrderSnapshot, std::nullptr_t>) {
+                    std::invoke(order_snapshot, state.order_submissions());
+                }
+                throw;
+            }
+        }();
+        if constexpr (!std::same_as<OrderSnapshot, std::nullptr_t>) {
+            std::invoke(order_snapshot, state.order_submissions());
+        }
+        return replayed;
+    }
+
+    /// Canonical result and optional typed failure from depth-accounted replay.
+    struct DepthAccountingReplayCaptureOutcome {
+        RunResult<> result;                                       ///< Equity observations, account snapshots, and committed facts.
+        std::optional<DepthAccountingReplayError> replay_failure; ///< Set when replay stopped.
+    };
+
+    /** @brief Runs depth accounting and captures the canonical account result.
+     * @tparam Events Ordered historical feed, including owned depth frames.
+     * @tparam Router Selects a book for each accepted order.
+     * @tparam Replenishment Defines displayed-liquidity reset or carry behavior.
+     * @tparam Schedule Observation schedule recorded in run metadata.
+     * @tparam ValuationProvider Supplies marks and currency-converted equity values.
+     * @param events Historical market and depth events, unchanged during replay.
+     * @param route Selects the instrument-local book for an order.
+     * @param replenish Liquidity replenishment rule for book updates.
+     * @param cash_model Computes execution cash postings.
+     * @param fee_model Prepares and commits execution fees.
+     * @param ledger Owner-thread portfolio state and committed history.
+     * @param strategy Strategy handler and optional lifecycle hooks.
+     * @param metadata Run identity and inclusive simulation interval.
+     * @param schedule Owned observation cadence matching metadata.
+     * @param valuation_provider Read-only source of equity observations.
+     * @param pending_capacity Initial scheduler reservation.
+     * @param quote_quality Selected depth quote-quality policy.
+     * @param order_terms Optional terms used to serialize order and position scales.
+     * @param input_capabilities Feed-declared capabilities checked before replay.
+     * @return A completed or aborted result, or capture setup failure.
+     *
+     * Capture boundaries run around complete replay time groups. A typed depth
+     * failure preserves the committed account prefix in an aborted result.
+     */
+    template <ReplayEventRange Events, DepthOrderRouter Router,
+              DepthReplenishmentPolicy Replenishment, typename CashModel,
+              typename Model, typename Handler, EquityObservationSchedule Schedule,
+              EquityObservationProvider ValuationProvider,
+              typename ValidationPolicy = DefaultOrderValidationPolicy,
+              typename CapitalPolicyType = UnrestrictedExecutionCapitalPolicy,
+              typename OrderEligibilityPolicyType = ZeroLatencyOrderEligibility,
+              typename ReportDeliveryPolicyType = ImmediateReportDeliveryPolicy>
+        requires CashPostingModel<std::remove_reference_t<CashModel>> &&
+                 FeeModel<std::remove_reference_t<Model>> &&
+                 std::move_constructible<ValuationProvider>
+    [[nodiscard]] Result<DepthAccountingReplayCaptureOutcome, RunResultCaptureError>
+    replay_with_depth_accounting_capture(
+            Events &&events, Router &&route, const Replenishment &replenish,
+            CashModel &&cash_model, Model &&fee_model, PortfolioLedger &ledger,
+            Handler &&strategy, RunMetadata metadata, Schedule schedule,
+            ValuationProvider valuation_provider, const std::size_t pending_capacity = 0,
+            const QuoteQualityPolicy quote_quality = {},
+            const InstrumentTermsCatalog *order_terms = nullptr,
+            ValidationPolicy &&order_validation = {},
+            const CapitalPolicyType &capital_policy = {},
+            const OrderEligibilityPolicyType &order_eligibility = {},
+            const ReportDeliveryPolicyType &report_delivery = {},
+            const ReplayInputCapabilities input_capabilities = {}) {
+        using Provider = PortfolioRunResultProvider<ValuationProvider>;
+        using Capture = RunResultCapture<Schedule, Provider>;
+        using ReplayOutcome = Result<void, DepthAccountingReplayError>;
+        using Outcome = Result<DepthAccountingReplayCaptureOutcome, RunResultCaptureError>;
+
+        const auto run_start = metadata.simulation_start;
+        const auto run_end = metadata.simulation_end;
+        OrderSubmissions unused_external_orders;
+        auto provider = Provider{ledger, unused_external_orders,
+                                 std::move(valuation_provider), false, order_terms};
+        auto created = Capture::create(std::move(metadata), std::move(schedule),
+                                       std::move(provider));
+        if (!created) {
+            return Outcome::failure(created.error());
+        }
+        auto capture = std::move(created).value();
+        using StrategyValue = std::remove_reference_t<Handler>;
+        detail::ResultCapturingStrategy<StrategyValue, Capture> captured_strategy{
+                strategy, capture, run_start};
+
+        std::vector<RunOrderRecord> order_records;
+        bool orders_captured = false;
+        auto effective_at = run_start;
+        std::uint64_t next_event_index = 0;
+        std::uint64_t current_event_index = 0;
+        const auto boundary = [&](const detail::ReplayTimeGroupPhase phase,
+                                  const MarketTimestamp group_time) -> ReplayOutcome {
+            effective_at = group_time;
+            if (phase == detail::ReplayTimeGroupPhase::Before &&
+                (group_time < run_start || group_time > run_end)) {
+                return ReplayOutcome::failure(ReplayScheduleError::OutsideRunInterval);
+            }
+            const auto advanced = phase == detail::ReplayTimeGroupPhase::Before
+                                          ? capture.before_effective_time(group_time)
+                                          : capture.after_effective_time(group_time);
+            if (!advanced) {
+                capture.stop_after_capture_error(advanced.error(), group_time);
+            }
+            return ReplayOutcome::success();
+        };
+        const auto historical_input = [&](const ReplayEvent &event) -> ReplayOutcome {
+            effective_at = event.available_at();
+            current_event_index = next_event_index;
+            if (next_event_index != std::numeric_limits<std::uint64_t>::max()) {
+                ++next_event_index;
+            }
+            if (event.available_at() < run_start || event.available_at() > run_end) {
+                return ReplayOutcome::failure(ReplayScheduleError::OutsideRunInterval);
+            }
+            return ReplayOutcome::success();
+        };
+        const auto capture_orders = [&](const OrderSubmissions &orders) {
+            orders_captured = true;
+            order_records.clear();
+            orders.visit_orders_with_acceptance(
+                    [&](const OrderSubmissionId &submission_id, const WorkingOrder &order,
+                        const std::optional<MarketTimestamp> &accepted_at) {
+                        std::optional<PriceScale> price_scale;
+                        std::optional<std::uint8_t> quantity_scale;
+                        if (order_terms != nullptr && accepted_at) {
+                            const auto selected = order_terms->find(
+                                    order.request().instrument_id(), *accepted_at, *accepted_at);
+                            if (selected) {
+                                price_scale = selected.value()->terms.price_scale;
+                                quantity_scale =
+                                        selected.value()->terms.quantity_decimal_places;
+                            }
+                        }
+                        order_records.push_back(RunOrderRecord{
+                                .submission_id = submission_id,
+                                .order = order,
+                                .price_scale = price_scale,
+                                .quantity_decimal_places = quantity_scale});
+                    });
+        };
+
+        std::optional<DepthAccountingReplayError> replay_failure;
+        std::optional<RunFailure> callback_failure;
+        try {
+            auto replayed = replay_with_depth_accounting(
+                    std::forward<Events>(events), std::forward<Router>(route), replenish,
+                    std::forward<CashModel>(cash_model), std::forward<Model>(fee_model), ledger,
+                    captured_strategy, pending_capacity, quote_quality, order_terms,
+                    std::forward<ValidationPolicy>(order_validation), capital_policy,
+                    order_eligibility, report_delivery, input_capabilities, boundary,
+                    capture_orders, historical_input);
+            if (!replayed) {
+                replay_failure.emplace(std::move(replayed).error());
+            }
+        } catch (const detail::StrategyResultCaptureAbort &abort) {
+            callback_failure = abort.failure;
+        } catch (const std::bad_alloc &) {
+            throw;
+        } catch (const std::length_error &) {
+            throw;
+        } catch (const std::exception &) {
+            callback_failure = RunFailure{
+                    .event_index = current_event_index,
+                    .effective_at = effective_at,
+                    .callback = "depth replay processing",
+                    .diagnostic = "depth replay processing threw"};
+        } catch (...) {
+            callback_failure = RunFailure{
+                    .event_index = current_event_index,
+                    .effective_at = effective_at,
+                    .callback = "depth replay processing",
+                    .diagnostic = "depth replay processing threw a non-standard exception"};
+        }
+
+        if (callback_failure || replay_failure) {
+            const auto failure = callback_failure.value_or(RunFailure{
+                    .event_index = current_event_index,
+                    .effective_at = effective_at,
+                    .callback = "depth accounting replay",
+                    .diagnostic = "depth accounting replay returned a typed failure"});
+            const auto snapshot_at = std::clamp(failure.effective_at, run_start, run_end);
+            auto aborted = capture.abort(failure, snapshot_at);
+            if (!aborted) {
+                capture.stop_after_capture_error(aborted.error(), failure.effective_at);
+                aborted = capture.abort(failure, snapshot_at);
+            }
+            if (!aborted) {
+                return Outcome::failure(aborted.error());
+            }
+        } else if (const auto finished = capture.finish(); !finished) {
+            capture.stop_after_capture_error(finished.error(), effective_at);
+            if (const auto finalized = capture.finish(); !finalized) {
+                return Outcome::failure(finalized.error());
+            }
+        }
+
+        auto released = std::move(capture).release();
+        if (!released) {
+            return Outcome::failure(released.error());
+        }
+        auto result = std::move(released).value();
+        if (orders_captured) {
+            result.committed_facts.orders = std::move(order_records);
+        }
+        return Outcome::success(DepthAccountingReplayCaptureOutcome{
+                .result = std::move(result), .replay_failure = std::move(replay_failure)});
     }
 
 } // namespace orvyquant
