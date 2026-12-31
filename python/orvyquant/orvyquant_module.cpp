@@ -326,7 +326,7 @@ namespace {
                         "depth frames must be copied with append_depth_snapshot or "
                         "append_depth_updates");
             }
-            append_event(event, next_local_position());
+            append_event(event);
         }
 
         /**
@@ -345,19 +345,6 @@ namespace {
                 const std::uint32_t book_id,
                 std::vector<orvyquant::DepthLevel> bids,
                 std::vector<orvyquant::DepthLevel> asks) {
-            append_depth_snapshot_at(timestamp, instrument_id, available_at, book_id,
-                                     std::move(bids), std::move(asks), next_local_position());
-        }
-
-        /** @brief Appends an owned depth snapshot with an explicit source position. */
-        void append_depth_snapshot_at(
-                const orvyquant::MarketTimestamp timestamp,
-                const std::uint32_t instrument_id,
-                const orvyquant::MarketTimestamp available_at,
-                const std::uint32_t book_id,
-                std::vector<orvyquant::DepthLevel> bids,
-                std::vector<orvyquant::DepthLevel> asks,
-                const orvyquant::ReplayFeedPosition source) {
             ensure_mutable();
             auto storage = std::make_unique<DepthSnapshotStorage>(
                     DepthSnapshotStorage{.bids = std::move(bids), .asks = std::move(asks)});
@@ -370,7 +357,7 @@ namespace {
                     .book = {.instrument_id = orvyquant::InstrumentId{instrument_id},
                              .book_id = orvyquant::BookId{book_id}}};
             append_owned_depth(orvyquant::ReplayPayload{frame}, available_at,
-                               std::move(storage), source);
+                               std::move(storage));
         }
 
         /**
@@ -387,18 +374,6 @@ namespace {
                 const orvyquant::MarketTimestamp available_at,
                 const std::uint32_t book_id,
                 std::vector<orvyquant::DepthUpdate> updates) {
-            append_depth_updates_at(timestamp, instrument_id, available_at, book_id,
-                                    std::move(updates), next_local_position());
-        }
-
-        /** @brief Appends owned depth updates with an explicit source position. */
-        void append_depth_updates_at(
-                const orvyquant::MarketTimestamp timestamp,
-                const std::uint32_t instrument_id,
-                const orvyquant::MarketTimestamp available_at,
-                const std::uint32_t book_id,
-                std::vector<orvyquant::DepthUpdate> updates,
-                const orvyquant::ReplayFeedPosition source) {
             ensure_mutable();
             auto storage = std::make_unique<std::vector<orvyquant::DepthUpdate>>(
                     std::move(updates));
@@ -409,7 +384,7 @@ namespace {
                     .book = {.instrument_id = orvyquant::InstrumentId{instrument_id},
                              .book_id = orvyquant::BookId{book_id}}};
             append_owned_updates(orvyquant::ReplayPayload{frame}, available_at,
-                                 std::move(storage), source);
+                                 std::move(storage));
         }
 
         /** @brief Returns the number of envelopes currently owned by the feed. */
@@ -426,11 +401,6 @@ namespace {
                 total += source_size;
             }
             return total;
-        }
-
-        /** @brief Borrows stored envelopes while this feed's replay guard is active. */
-        [[nodiscard]] const std::vector<orvyquant::ReplayEvent> &events() const noexcept {
-            return events_;
         }
 
         /** @brief Begins read-only event iteration with source-row metadata. */
@@ -459,11 +429,6 @@ namespace {
             return merge_error_;
         }
 
-        /** @brief Returns every stored row's source identity and zero-based index. */
-        [[nodiscard]] const std::vector<orvyquant::ReplayFeedPosition> &source_positions() const noexcept {
-            return source_positions_;
-        }
-
     private:
         struct DepthSnapshotStorage {
             std::vector<orvyquant::DepthLevel> bids;
@@ -479,24 +444,7 @@ namespace {
               source_feeds_{std::move(source_feeds)}, tie_policy_{std::move(tie_policy)},
               merged_{true} {}
 
-        [[nodiscard]] orvyquant::ReplayFeedPosition next_local_position() const {
-            if (events_.size() > std::numeric_limits<std::uint64_t>::max()) {
-                throw nb::value_error("replay feed row index exceeds uint64 range");
-            }
-            return {.feed = orvyquant::ReplayFeedId{0},
-                    .row = static_cast<std::uint64_t>(events_.size())};
-        }
-
-        void append_event(const orvyquant::ReplayEvent &event,
-                          const orvyquant::ReplayFeedPosition source) {
-            source_positions_.push_back(source);
-            try {
-                events_.push_back(event);
-            } catch (...) {
-                source_positions_.pop_back();
-                throw;
-            }
-        }
+        void append_event(const orvyquant::ReplayEvent &event) { events_.push_back(event); }
 
         void ensure_mutable() const {
             if (replay_active_ || sealed_as_source_ || merged_) {
@@ -506,20 +454,12 @@ namespace {
 
         void append_owned_depth(const orvyquant::ReplayPayload &payload,
                                 const orvyquant::MarketTimestamp available_at,
-                                std::unique_ptr<DepthSnapshotStorage> storage,
-                                const orvyquant::ReplayFeedPosition source) {
+                                std::unique_ptr<DepthSnapshotStorage> storage) {
             const auto event = make_replay_event(payload, available_at);
             depth_snapshots_.push_back(std::move(storage));
             try {
-                source_positions_.push_back(source);
-            } catch (...) {
-                depth_snapshots_.pop_back();
-                throw;
-            }
-            try {
                 events_.push_back(event);
             } catch (...) {
-                source_positions_.pop_back();
                 depth_snapshots_.pop_back();
                 throw;
             }
@@ -528,20 +468,12 @@ namespace {
         void append_owned_updates(
                 const orvyquant::ReplayPayload &payload,
                 const orvyquant::MarketTimestamp available_at,
-                std::unique_ptr<std::vector<orvyquant::DepthUpdate>> storage,
-                const orvyquant::ReplayFeedPosition source) {
+                std::unique_ptr<std::vector<orvyquant::DepthUpdate>> storage) {
             const auto event = make_replay_event(payload, available_at);
             depth_updates_.push_back(std::move(storage));
             try {
-                source_positions_.push_back(source);
-            } catch (...) {
-                depth_updates_.pop_back();
-                throw;
-            }
-            try {
                 events_.push_back(event);
             } catch (...) {
-                source_positions_.pop_back();
                 depth_updates_.pop_back();
                 throw;
             }
@@ -691,13 +623,14 @@ namespace {
                          .row = static_cast<std::uint64_t>(row)}};
             }
             return orvyquant::ReplayFeedEventProxy{
-                    events_.at(direct_row_), source_positions_.at(direct_row_)};
+                    events_.at(direct_row_),
+                    {.feed = orvyquant::ReplayFeedId{0},
+                     .row = static_cast<std::uint64_t>(direct_row_)}};
         }
 
         std::vector<std::unique_ptr<DepthSnapshotStorage>> depth_snapshots_;
         std::vector<std::unique_ptr<std::vector<orvyquant::DepthUpdate>>> depth_updates_;
         std::vector<orvyquant::ReplayEvent> events_;
-        std::vector<orvyquant::ReplayFeedPosition> source_positions_;
         std::vector<orvyquant::ReplayFeedId> declared_feed_order_{orvyquant::ReplayFeedId{0}};
         std::vector<nb::object> source_owners_;
         std::vector<const PythonReplayFeed *> source_feeds_;
@@ -724,7 +657,7 @@ namespace {
      * @throws nanobind::value_error for fewer than two feeds or a feed already in use.
      */
     PythonReplayFeed merge_python_replay_feeds(const nb::iterable &feeds,
-                                                nb::object tie_policy) {
+                                               nb::object tie_policy) {
         if (!tie_policy.is_none() && PyCallable_Check(tie_policy.ptr()) == 0) {
             throw nb::type_error("tie_policy must be callable or None");
         }

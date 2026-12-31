@@ -681,6 +681,36 @@ class StrategyBindingTest(unittest.TestCase):
 
         self.assertIsInstance(lambda heads: heads[0][0], ReplayFeedOrderingPolicy)
 
+    ## @brief Detects a source regression only after its preceding row is delivered.
+    def test_merged_replay_feed_rejects_source_time_regression(self):
+        def feed_with_times(instrument_id, available_times):
+            feed = orvyquant.ReplayFeed()
+            for available_at in available_times:
+                timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(available_at)
+                market = orvyquant.MarketEvent(
+                    timestamp, orvyquant.Price.from_scaled_units(instrument_id), instrument_id
+                )
+                feed.append(orvyquant.ReplayEvent.from_market_event(market, timestamp))
+            return feed
+
+        merged = orvyquant.merge_replay_feeds(
+            [feed_with_times(1, [20, 10]), feed_with_times(2, [15])]
+        )
+
+        class Strategy:
+            def __init__(self):
+                self.sources = []
+
+            def on_event(self, event, context):
+                self.sources.append(context.metadata["source"])
+
+        strategy = Strategy()
+        outcome = orvyquant.run_next_bar_open(merged, strategy)
+
+        self.assertFalse(outcome.succeeded)
+        self.assertEqual(outcome.error_kind, "feed_merge")
+        self.assertEqual(strategy.sources, [(1, 0), (0, 0)])
+
     ## @brief Executes a market order against a fresh standing ask quote.
     def test_quote_touch_policy_executes_at_ask(self):
         first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
