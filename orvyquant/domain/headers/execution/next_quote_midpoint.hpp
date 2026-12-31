@@ -175,7 +175,7 @@ namespace orvyquant {
         operator()(const ReplayEvent &event, const WorkingOrder &order,
                    const MarketTimestamp accepted_at,
                    const OrderAcceptanceCutoff cutoff,
-                   const ExecutionId execution) noexcept {
+                   const ExecutionId execution) {
             if (quote_ == nullptr ||
                 quote_ != std::get_if<QuoteEvent>(&event.payload()) ||
                 available_at_ != event.available_at() ||
@@ -207,7 +207,7 @@ namespace orvyquant {
         }
 
     private:
-        void initialize_quote() noexcept {
+        void initialize_quote() {
             initialized_ = true;
             price_.reset();
             const auto &[bid, ask] = quote_->top_of_book;

@@ -58,6 +58,38 @@ class DepthReplenishmentPolicy(Protocol):
 
 
 @runtime_checkable
+class MidpointTickLookup(Protocol):
+    """Resolve an instrument's fixed midpoint tick, or return ``None``."""
+
+    def __call__(self, instrument_id: int) -> Any | None: ...
+
+
+@runtime_checkable
+class MidpointSizeModel(Protocol):
+    """Return a shared quantity cap, zero to wait, or ``None`` for uncapped."""
+
+    def __call__(self, bid: Any | None, ask: Any | None) -> Any | None: ...
+
+
+@runtime_checkable
+class RunMetric(Protocol):
+    """Evaluate one independently identified metric against an immutable run.
+
+    ``definition`` returns a mapping with ``name``, ``version``, ``unit``, and
+    ``scope``. Unit and scope are mappings using the stable lowercase values
+    documented by :meth:`RunResult.evaluate_custom_metrics`; ``parameters``
+    and ``requirements`` are optional mappings or sequences. ``evaluate``
+    returns a mapping with a lowercase ``status``, a Python-owned ``value``,
+    and optional diagnostic mappings. A failure in one metric is isolated from
+    the remaining metrics.
+    """
+
+    def definition(self) -> Any: ...
+
+    def evaluate(self, view: Any) -> Any: ...
+
+
+@runtime_checkable
 class FillAppliedObserver(Protocol):
     """Observe a committed fill after native execution and accounting finish."""
 

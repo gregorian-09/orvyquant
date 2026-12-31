@@ -8,11 +8,14 @@
 #include <nanobind/stl/vector.h>
 
 #include "orvyquant/engine/headers/engine.hpp"
+#include "orvyquant/domain/headers/execution/next_quote_midpoint.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -185,6 +188,79 @@ namespace {
 
         private:
             nb::object policy_;
+        };
+
+        /** @brief Resolves a midpoint tick from Python or an immutable tick table. */
+        class MidpointTickLookupAdapter {
+        public:
+            using Entry = std::pair<orvyquant::InstrumentId, orvyquant::TickSize>;
+
+            MidpointTickLookupAdapter(nb::object callback, std::vector<Entry> entries)
+                : callback_{std::move(callback)}, entries_{std::move(entries)} {
+                if (!callback_.is_none() && PyCallable_Check(callback_.ptr()) == 0) {
+                    throw nb::type_error("tick_lookup must be callable or None");
+                }
+                std::ranges::sort(entries_, {}, &Entry::first);
+                const auto duplicate = std::ranges::adjacent_find(
+                        entries_, {}, [](const Entry &entry) { return entry.first; });
+                if (duplicate != entries_.end()) {
+                    throw nb::value_error("tick_sizes contains a duplicate instrument_id");
+                }
+                if (!callback_.is_none() && !entries_.empty()) {
+                    throw nb::value_error(
+                            "tick_sizes must be empty when tick_lookup is provided");
+                }
+            }
+
+            [[nodiscard]] std::optional<orvyquant::TickSize>
+            operator()(const orvyquant::InstrumentId instrument_id) const {
+                if (!callback_.is_none()) {
+                    const auto result = callback_(nb::cast(static_cast<std::uint32_t>(instrument_id)));
+                    if (result.is_none()) {
+                        return std::nullopt;
+                    }
+                    return nb::cast<orvyquant::TickSize>(result);
+                }
+                const auto found = std::ranges::lower_bound(
+                        entries_, instrument_id, {}, &Entry::first);
+                if (found == entries_.end() || found->first != instrument_id) {
+                    return std::nullopt;
+                }
+                return found->second;
+            }
+
+        private:
+            nb::object callback_;
+            std::vector<Entry> entries_;
+        };
+
+        /** @brief Estimates a shared midpoint fill budget through Python or native rules. */
+        class MidpointSizeModelAdapter {
+        public:
+            MidpointSizeModelAdapter(nb::object callback,
+                                     const orvyquant::MidpointSizeRules rules)
+                : callback_{std::move(callback)}, rules_{rules} {
+                if (!callback_.is_none() && PyCallable_Check(callback_.ptr()) == 0) {
+                    throw nb::type_error("size_model must be callable or None");
+                }
+            }
+
+            [[nodiscard]] std::optional<orvyquant::Quantity>
+            operator()(const std::optional<orvyquant::Quantity> &bid,
+                       const std::optional<orvyquant::Quantity> &ask) const {
+                if (callback_.is_none()) {
+                    return rules_(bid, ask);
+                }
+                const auto result = callback_(nb::cast(bid), nb::cast(ask));
+                if (result.is_none()) {
+                    return std::nullopt;
+                }
+                return nb::cast<orvyquant::Quantity>(result);
+            }
+
+        private:
+            nb::object callback_;
+            orvyquant::MidpointSizeRules rules_;
         };
 
         /** @brief Produces an owned view of the common terms active at one instant. */

@@ -28,6 +28,24 @@ static_assert(!orvyquant::MidpointSizeModel<decltype([](const auto &, const auto
 #include <limits>
 #include <optional>
 #include <print>
+
+struct ThrowingMidpointTickLookup {
+    [[nodiscard]] std::optional<orvyquant::TickSize>
+    operator()(orvyquant::InstrumentId) const {
+        return std::nullopt;
+    }
+};
+
+struct ThrowingMidpointSizeModel {
+    [[nodiscard]] std::optional<orvyquant::Quantity>
+    operator()(const std::optional<orvyquant::Quantity> &,
+               const std::optional<orvyquant::Quantity> &) const {
+        return std::nullopt;
+    }
+};
+
+static_assert(orvyquant::MidpointTickLookup<ThrowingMidpointTickLookup>);
+static_assert(orvyquant::MidpointSizeModel<ThrowingMidpointSizeModel>);
 #include <ranges>
 #include <span>
 #include <utility>

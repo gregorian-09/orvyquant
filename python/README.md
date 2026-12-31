@@ -46,6 +46,8 @@ Other directly injected contracts are:
 | Report delivery | `plan(request)` | `ReportDeliveryPlan`, or `None` to reject scheduling |
 | Custom stop trigger | `prepare(order, event, metadata, state)` | `(StopTriggerDecision, next_state)` |
 | L2 replenishment | `replenishment_policy(update)` | `Quantity` consumption to retain |
+| Midpoint tick lookup | `tick_lookup(instrument_id)` | `TickSize`, or `None` to withhold the quote |
+| Midpoint size model | `size_model(bid_size, ask_size)` | `Quantity`, zero to wait, or `None` for uncapped |
 | Cash preparation | `cash_posting_model(fill, before, after)` | One `CashPosting` |
 | Fee preparation | `fee_model(fill, before, after)` | A sequence of `FeePosting`, or `None` |
 | Valuation | `valuation_provider(effective_at)` | One complete or explicitly incomplete `EquityObservation` |
@@ -80,6 +82,14 @@ displayed size. Return the amount of consumption to retain; native replay
 rejects values greater than prior consumption. A zero-size removal and a new
 level insertion bypass the callback. The built-in reset or carry-forward rule
 is used when no callback is supplied.
+
+The midpoint run functions accept optional `tick_lookup` and `size_model`
+callbacks. When `tick_lookup` is present, pass an empty `tick_sizes` list;
+otherwise the fixed table remains the default. A lookup returns a `TickSize`
+or `None` to withhold execution on that quote. The size model receives the
+optional displayed bid and ask quantities and returns one shared cap, zero to
+withhold fills, or `None` for uncapped execution. Python exceptions propagate
+from the active policy callback instead of being treated as missing data.
 
 ```python
 import orvyquant
@@ -226,6 +236,43 @@ if captured.captured:
     metrics = captured.result.calculate_metrics()
     report_json = captured.result.to_json()
 ```
+
+Python can also evaluate independently defined run metrics against the
+captured result. `definition()` returns stable identity, unit, scope, optional
+parameters, and optional completeness requirements. `evaluate(view)` returns a
+status, a Python-owned value, and optional diagnostics. One metric exception
+becomes a `failed` result and does not prevent later metrics from running.
+
+```python
+class ReturnCheck:
+    def definition(self):
+        return {
+            "name": "example.return-check",
+            "version": "1",
+            "unit": {"kind": "ratio"},
+            "scope": {"kind": "run"},
+            "parameters": [{"name": "gap_rule", "value": "reject"}],
+            "requirements": {
+                "minimum_observations": 2,
+                "accepts_aborted_prefix": False,
+                "accepts_observation_gaps": False,
+                "requires_accounting_capture": False,
+                "requires_no_external_cash_flows": False,
+                "requires_complete_capture": True,
+            },
+        }
+
+    def evaluate(self, view):
+        return {"status": "valid", "value": 0.125}
+
+
+custom_results = captured.result.evaluate_custom_metrics([ReturnCheck()])
+```
+
+The result list preserves the declared metric name/version, unit, scope,
+parameters, status, value, and diagnostics. The run view is read-only by
+contract; it exposes the same retained run object used by `calculate_metrics`,
+`terminal_summary`, and `to_json`.
 
 Python callers can inspect balances, positions, and committed trades after the
 run, including when a later replay operation fails. For depth replay,

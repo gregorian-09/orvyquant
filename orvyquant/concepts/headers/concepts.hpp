@@ -390,14 +390,14 @@ namespace orvyquant {
     /// Resolves an instrument's fixed tick size, or returns empty if unavailable.
     template <typename Lookup>
     concept MidpointTickLookup = requires(Lookup &lookup, InstrumentId instrument) {
-        { std::invoke(lookup, InstrumentId{instrument}) } noexcept -> std::same_as<std::optional<TickSize>>;
+        { std::invoke(lookup, InstrumentId{instrument}) } -> std::same_as<std::optional<TickSize>>;
     };
 
     /// Estimates a quote's shared midpoint size. Empty permits an uncapped fill.
     template <typename Model>
     concept MidpointSizeModel = requires(Model &model, const std::optional<Quantity> &bid,
                                          const std::optional<Quantity> &ask) {
-        { std::invoke(model, bid, ask) } noexcept -> std::same_as<std::optional<Quantity>>;
+        { std::invoke(model, bid, ask) } -> std::same_as<std::optional<Quantity>>;
     };
 
     /// Computes how much prior consumption to retain after a positive size update.

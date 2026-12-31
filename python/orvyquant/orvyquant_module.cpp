@@ -735,6 +735,314 @@ namespace {
         return "unknown";
     }
 
+    /** @brief Converts metric unit kinds to stable Python result labels. */
+    std::string_view metric_unit_kind_name(const orvyquant::MetricUnitKind kind) noexcept {
+        switch (kind) {
+        case orvyquant::MetricUnitKind::Currency:
+            return "currency";
+        case orvyquant::MetricUnitKind::Ratio:
+            return "ratio";
+        case orvyquant::MetricUnitKind::Percentage:
+            return "percentage";
+        case orvyquant::MetricUnitKind::Count:
+            return "count";
+        case orvyquant::MetricUnitKind::Duration:
+            return "duration";
+        case orvyquant::MetricUnitKind::Custom:
+            return "custom";
+        }
+        return "unknown";
+    }
+
+    /** @brief Converts metric scopes to stable Python result labels. */
+    std::string_view metric_scope_kind_name(const orvyquant::MetricScopeKind kind) noexcept {
+        switch (kind) {
+        case orvyquant::MetricScopeKind::Run:
+            return "run";
+        case orvyquant::MetricScopeKind::Instrument:
+            return "instrument";
+        case orvyquant::MetricScopeKind::Currency:
+            return "currency";
+        case orvyquant::MetricScopeKind::Custom:
+            return "custom";
+        }
+        return "unknown";
+    }
+
+    using PythonCustomMetricResult = orvyquant::MetricResult<nb::object>;
+
+    /** @brief Reads one field from a mapping or attribute-based Python value. */
+    nb::object metric_field(const nb::handle source, const char *name) {
+        if (PyMapping_Check(source.ptr()) != 0) {
+            PyObject *const value = PyMapping_GetItemString(source.ptr(), name);
+            if (value == nullptr) {
+                if (PyErr_ExceptionMatches(PyExc_KeyError) != 0) {
+                    PyErr_Clear();
+                    throw nb::value_error("metric mapping is missing a required field");
+                }
+                throw nb::python_error();
+            }
+            return nb::steal<nb::object>(value);
+        }
+        if (nb::hasattr(source, name)) {
+            return source.attr(name);
+        }
+        throw nb::value_error("metric object is missing a required field");
+    }
+
+    /** @brief Reads an optional field and preserves Python's explicit None value. */
+    nb::object optional_metric_field(const nb::handle source, const char *name) {
+        if (PyMapping_Check(source.ptr()) != 0) {
+            PyObject *const value = PyMapping_GetItemString(source.ptr(), name);
+            if (value == nullptr) {
+                if (PyErr_ExceptionMatches(PyExc_KeyError) != 0) {
+                    PyErr_Clear();
+                    return nb::none();
+                }
+                throw nb::python_error();
+            }
+            return nb::steal<nb::object>(value);
+        }
+        return nb::hasattr(source, name) ? source.attr(name) : nb::none();
+    }
+
+    /** @brief Reads one optional string field with an empty default. */
+    std::string optional_metric_string(const nb::handle source, const char *name) {
+        const auto value = optional_metric_field(source, name);
+        return value.is_none() ? std::string{} : nb::cast<std::string>(value);
+    }
+
+    /** @brief Parses a stable metric status name from a Python definition or result. */
+    orvyquant::MetricStatus parse_metric_status(const nb::handle value) {
+        const auto name = nb::cast<std::string>(value);
+        if (name == "valid") {
+            return orvyquant::MetricStatus::Valid;
+        }
+        if (name == "incomplete") {
+            return orvyquant::MetricStatus::Incomplete;
+        }
+        if (name == "insufficient_input") {
+            return orvyquant::MetricStatus::InsufficientInput;
+        }
+        if (name == "not_applicable") {
+            return orvyquant::MetricStatus::NotApplicable;
+        }
+        if (name == "failed") {
+            return orvyquant::MetricStatus::Failed;
+        }
+        throw nb::value_error("metric status must be valid, incomplete, insufficient_input, not_applicable, or failed");
+    }
+
+    /** @brief Parses a stable metric unit name. */
+    orvyquant::MetricUnitKind parse_metric_unit_kind(const nb::handle value) {
+        const auto name = nb::cast<std::string>(value);
+        if (name == "currency") {
+            return orvyquant::MetricUnitKind::Currency;
+        }
+        if (name == "ratio") {
+            return orvyquant::MetricUnitKind::Ratio;
+        }
+        if (name == "percentage") {
+            return orvyquant::MetricUnitKind::Percentage;
+        }
+        if (name == "count") {
+            return orvyquant::MetricUnitKind::Count;
+        }
+        if (name == "duration") {
+            return orvyquant::MetricUnitKind::Duration;
+        }
+        if (name == "custom") {
+            return orvyquant::MetricUnitKind::Custom;
+        }
+        throw nb::value_error("unknown metric unit kind");
+    }
+
+    /** @brief Parses a stable metric scope name. */
+    orvyquant::MetricScopeKind parse_metric_scope_kind(const nb::handle value) {
+        const auto name = nb::cast<std::string>(value);
+        if (name == "run") {
+            return orvyquant::MetricScopeKind::Run;
+        }
+        if (name == "instrument") {
+            return orvyquant::MetricScopeKind::Instrument;
+        }
+        if (name == "currency") {
+            return orvyquant::MetricScopeKind::Currency;
+        }
+        if (name == "custom") {
+            return orvyquant::MetricScopeKind::Custom;
+        }
+        throw nb::value_error("unknown metric scope kind");
+    }
+
+    /** @brief Parses Python metric metadata into the native validation contract. */
+    orvyquant::MetricDefinition parse_metric_definition(const nb::handle value) {
+        const auto unit_value = metric_field(value, "unit");
+        const auto scope_value = metric_field(value, "scope");
+        const auto unit_currency = optional_metric_field(unit_value, "currency_id");
+        const auto scope_instrument = optional_metric_field(scope_value, "instrument_id");
+        const auto scope_currency = optional_metric_field(scope_value, "currency_id");
+
+        auto definition = orvyquant::MetricDefinition{
+                .identity = {.name = nb::cast<std::string>(metric_field(value, "name")),
+                             .version = nb::cast<std::string>(metric_field(value, "version"))},
+                .unit = {.kind = parse_metric_unit_kind(metric_field(unit_value, "kind")),
+                         .currency = unit_currency.is_none()
+                                             ? std::nullopt
+                                             : std::optional{currency_id_value(
+                                                       nb::cast<nb::int_>(unit_currency))},
+                         .label = optional_metric_string(unit_value, "label")},
+                .scope = {.kind = parse_metric_scope_kind(metric_field(scope_value, "kind")),
+                          .instrument_id = scope_instrument.is_none()
+                                                   ? std::nullopt
+                                                   : std::optional{orvyquant::InstrumentId{
+                                                             instrument_id_value(nb::cast<nb::int_>(
+                                                                     scope_instrument))}},
+                          .currency_id = scope_currency.is_none()
+                                                 ? std::nullopt
+                                                 : std::optional{currency_id_value(
+                                                           nb::cast<nb::int_>(scope_currency))},
+                          .label = optional_metric_string(scope_value, "label")},
+        };
+
+        const auto parameters = optional_metric_field(value, "parameters");
+        if (!parameters.is_none()) {
+            for (const nb::handle parameter : nb::borrow<nb::iterable>(parameters)) {
+                definition.parameters.push_back(
+                        {.name = nb::cast<std::string>(metric_field(parameter, "name")),
+                         .value = nb::cast<std::string>(metric_field(parameter, "value"))});
+            }
+        }
+
+        const auto requirements = optional_metric_field(value, "requirements");
+        if (!requirements.is_none()) {
+            const auto minimum = optional_metric_field(requirements, "minimum_observations");
+            if (!minimum.is_none()) {
+                const auto count = checked_python_unsigned_integer(nb::cast<nb::int_>(minimum));
+                if (count > std::numeric_limits<std::size_t>::max()) {
+                    throw nb::value_error("minimum_observations exceeds the platform size range");
+                }
+                definition.requirements.minimum_observations = static_cast<std::size_t>(count);
+            }
+            const auto read_flag = [&](const char *name, const bool fallback) {
+                const auto field = optional_metric_field(requirements, name);
+                if (field.is_none()) {
+                    return fallback;
+                }
+                if (!nb::isinstance<nb::bool_>(field)) {
+                    throw nb::type_error("metric requirement flags must be booleans");
+                }
+                return nb::cast<bool>(field);
+            };
+            definition.requirements.accepts_aborted_prefix =
+                    read_flag("accepts_aborted_prefix", false);
+            definition.requirements.accepts_observation_gaps =
+                    read_flag("accepts_observation_gaps", false);
+            definition.requirements.requires_accounting_capture =
+                    read_flag("requires_accounting_capture", false);
+            definition.requirements.requires_no_external_cash_flows =
+                    read_flag("requires_no_external_cash_flows", false);
+            definition.requirements.requires_complete_capture =
+                    read_flag("requires_complete_capture", true);
+        }
+        return definition;
+    }
+
+    /** @brief Parses a Python metric's typed status, value, and diagnostics. */
+    PythonCustomMetricResult parse_custom_metric_result(
+            const nb::handle value, const orvyquant::MetricDefinition &definition) {
+        PythonCustomMetricResult result{
+                .identity = definition.identity,
+                .unit = definition.unit,
+                .scope = definition.scope,
+                .status = parse_metric_status(metric_field(value, "status")),
+                .value = std::nullopt,
+                .parameters = definition.parameters,
+        };
+        const auto metric_value = optional_metric_field(value, "value");
+        if (!metric_value.is_none()) {
+            result.value = nb::borrow<nb::object>(metric_value);
+        }
+        const auto diagnostics = optional_metric_field(value, "diagnostics");
+        if (!diagnostics.is_none()) {
+            for (const nb::handle diagnostic : nb::borrow<nb::iterable>(diagnostics)) {
+                result.diagnostics.push_back(
+                        {.code = nb::cast<std::string>(metric_field(diagnostic, "code")),
+                         .message = nb::cast<std::string>(metric_field(diagnostic, "message"))});
+            }
+        }
+        return result;
+    }
+
+    /** @brief Builds a failed custom metric while preserving its declared metadata. */
+    PythonCustomMetricResult failed_custom_metric(
+            const orvyquant::MetricDefinition &definition,
+            const orvyquant::MetricStatus status, const std::string_view code,
+            const std::string_view message) {
+        return PythonCustomMetricResult{
+                .identity = definition.identity,
+                .unit = definition.unit,
+                .scope = definition.scope,
+                .status = status,
+                .value = std::nullopt,
+                .parameters = definition.parameters,
+                .diagnostics = {{.code = std::string{code}, .message = std::string{message}}},
+        };
+    }
+
+    /** @brief Serializes a custom metric result with its full interpretation metadata. */
+    nb::dict custom_metric_result_object(const PythonCustomMetricResult &metric) {
+        auto output = nb::dict();
+        set_python_dict_item(output, "name", metric.identity.name);
+        set_python_dict_item(output, "version", metric.identity.version);
+        set_python_dict_item(output, "status", std::string{metric_status_name(metric.status)});
+        set_python_dict_item(output, "value", metric.value ? *metric.value : nb::none());
+
+        auto unit = nb::dict();
+        set_python_dict_item(unit, "kind", std::string{metric_unit_kind_name(metric.unit.kind)});
+        set_python_dict_item(unit, "currency_id",
+                             metric.unit.currency
+                                     ? nb::cast(static_cast<std::uint32_t>(
+                                               *metric.unit.currency))
+                                     : nb::none());
+        set_python_dict_item(unit, "label", metric.unit.label);
+        set_python_dict_item(output, "unit", std::move(unit));
+
+        auto scope = nb::dict();
+        set_python_dict_item(scope, "kind", std::string{metric_scope_kind_name(metric.scope.kind)});
+        set_python_dict_item(scope, "instrument_id",
+                             metric.scope.instrument_id
+                                     ? nb::cast(static_cast<std::uint32_t>(
+                                               *metric.scope.instrument_id))
+                                     : nb::none());
+        set_python_dict_item(scope, "currency_id",
+                             metric.scope.currency_id
+                                     ? nb::cast(static_cast<std::uint32_t>(
+                                               *metric.scope.currency_id))
+                                     : nb::none());
+        set_python_dict_item(scope, "label", metric.scope.label);
+        set_python_dict_item(output, "scope", std::move(scope));
+
+        auto parameters = nb::list();
+        for (const auto &parameter : metric.parameters) {
+            auto entry = nb::dict();
+            set_python_dict_item(entry, "name", parameter.name);
+            set_python_dict_item(entry, "value", parameter.value);
+            parameters.append(std::move(entry));
+        }
+        set_python_dict_item(output, "parameters", std::move(parameters));
+
+        auto diagnostics = nb::list();
+        for (const auto &diagnostic : metric.diagnostics) {
+            auto entry = nb::dict();
+            set_python_dict_item(entry, "code", diagnostic.code);
+            set_python_dict_item(entry, "message", diagnostic.message);
+            diagnostics.append(std::move(entry));
+        }
+        set_python_dict_item(output, "diagnostics", std::move(diagnostics));
+        return output;
+    }
+
     /** @brief Converts the built-in drawdown payload without losing timestamps. */
     nb::object metric_value_object(const orvyquant::DrawdownSummary &value) {
         auto output = nb::dict();
@@ -923,6 +1231,124 @@ namespace {
                 return "incomplete";
             }
             return "unknown";
+        }
+
+        /** @brief Evaluates Python metrics independently with the native completeness rules. */
+        [[nodiscard]] nb::list evaluate_custom_metrics(const nb::iterable &metrics) {
+            const orvyquant::RunResultView<> view{result_};
+            const auto run_view = nb::cast(this, nb::rv_policy::reference);
+            auto output = nb::list();
+            for (const nb::handle item : metrics) {
+                auto selected = nb::borrow<nb::object>(item);
+                auto definition = orvyquant::MetricDefinition{
+                        .identity = {.name = "custom.metric", .version = "unknown"},
+                        .unit = {.kind = orvyquant::MetricUnitKind::Custom,
+                                 .currency = std::nullopt,
+                                 .label = "unknown"},
+                        .scope = {.kind = orvyquant::MetricScopeKind::Custom,
+                                  .instrument_id = std::nullopt,
+                                  .currency_id = std::nullopt,
+                                  .label = "unknown"},
+                };
+                bool has_definition = false;
+                auto append_failure = [&](const orvyquant::MetricStatus status,
+                                          const std::string_view code,
+                                          const std::string_view message) {
+                    output.append(custom_metric_result_object(
+                            failed_custom_metric(definition, status, code, message)));
+                };
+                try {
+                    if (!nb::hasattr(selected, "definition") ||
+                        PyCallable_Check(selected.attr("definition").ptr()) == 0 ||
+                        !nb::hasattr(selected, "evaluate") ||
+                        PyCallable_Check(selected.attr("evaluate").ptr()) == 0) {
+                        append_failure(orvyquant::MetricStatus::Failed, "metric-contract",
+                                       "Metric must provide callable definition() and evaluate().");
+                        continue;
+                    }
+                    definition = parse_metric_definition(selected.attr("definition")());
+                    has_definition = true;
+                    if (!definition.is_valid()) {
+                        append_failure(orvyquant::MetricStatus::Failed,
+                                       "invalid-metric-definition",
+                                       "Metric definition has invalid identity, units, scope, or parameters.");
+                        continue;
+                    }
+
+                    const auto &required = definition.requirements;
+                    if (!required.accepts_aborted_prefix &&
+                        view.completion() != orvyquant::SimulationCompletion::Completed) {
+                        append_failure(orvyquant::MetricStatus::InsufficientInput,
+                                       "run-aborted",
+                                       "Metric does not accept an aborted run prefix.");
+                        continue;
+                    }
+                    if (view.observations().size() < required.minimum_observations) {
+                        append_failure(orvyquant::MetricStatus::InsufficientInput,
+                                       "observation-count",
+                                       "Run does not contain the minimum observations required.");
+                        continue;
+                    }
+                    if (required.requires_complete_capture &&
+                        view.capture_status() != orvyquant::RunCaptureStatus::Complete) {
+                        append_failure(orvyquant::MetricStatus::Incomplete,
+                                       "capture-incomplete",
+                                       "Run observation capture is incomplete.");
+                        continue;
+                    }
+                    if (required.requires_accounting_capture &&
+                        view.accounting_capture() !=
+                                orvyquant::RunAccountingCaptureStatus::Complete) {
+                        const auto status =
+                                view.accounting_capture() ==
+                                                orvyquant::RunAccountingCaptureStatus::Incomplete
+                                        ? orvyquant::MetricStatus::Incomplete
+                                        : orvyquant::MetricStatus::InsufficientInput;
+                        append_failure(status, "accounting-capture",
+                                       "Complete accounting capture is required.");
+                        continue;
+                    }
+                    if (required.requires_no_external_cash_flows &&
+                        !view.committed_facts().cash_transfers.empty()) {
+                        append_failure(orvyquant::MetricStatus::NotApplicable,
+                                       "external-cash-flow",
+                                       "Metric requires a run without external cash flows.");
+                        continue;
+                    }
+                    if (!required.accepts_observation_gaps &&
+                        std::ranges::any_of(view.observations(), [](const auto &sample) {
+                            return sample.status !=
+                                   orvyquant::EquityObservationStatus::Complete;
+                        })) {
+                        append_failure(orvyquant::MetricStatus::Incomplete,
+                                       "incomplete-observation",
+                                       "Metric does not define gap handling for incomplete observations.");
+                        continue;
+                    }
+
+                    auto evaluated = parse_custom_metric_result(
+                            selected.attr("evaluate")(run_view), definition);
+                    evaluated.identity = definition.identity;
+                    evaluated.unit = definition.unit;
+                    evaluated.scope = definition.scope;
+                    evaluated.parameters = definition.parameters;
+                    if (evaluated.status == orvyquant::MetricStatus::Valid &&
+                        !evaluated.value) {
+                        append_failure(orvyquant::MetricStatus::Failed,
+                                       "missing-valid-value",
+                                       "A valid metric result must contain a value.");
+                        continue;
+                    }
+                    output.append(custom_metric_result_object(evaluated));
+                } catch (...) {
+                    append_failure(orvyquant::MetricStatus::Failed,
+                                   has_definition ? "metric-exception"
+                                                  : "metric-definition-exception",
+                                   has_definition ? "Metric evaluation raised an exception."
+                                                  : "Metric definition could not be read.");
+                }
+            }
+            return output;
         }
 
         [[nodiscard]] nb::object failure() const {
@@ -1991,25 +2417,20 @@ namespace {
     /** @brief Builds a midpoint policy with a checked, sorted tick lookup. */
     auto make_midpoint_policy(std::vector<PythonInstrumentTickSize> tick_sizes,
                               const orvyquant::MidpointPriceRounding price_rounding,
-                              const orvyquant::MidpointSizeRules &size_rules) {
-        std::ranges::sort(tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
-        const auto duplicate = std::ranges::adjacent_find(
-                tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
-        if (duplicate != tick_sizes.end()) {
-            throw nb::value_error("tick_sizes contains a duplicate instrument_id");
+                              const orvyquant::MidpointSizeRules &size_rules,
+                              nb::object tick_lookup = nb::none(),
+                              nb::object size_model = nb::none()) {
+        using TickEntry = policy_detail::MidpointTickLookupAdapter::Entry;
+        std::vector<TickEntry> entries;
+        entries.reserve(tick_sizes.size());
+        for (const auto &entry : tick_sizes) {
+            entries.emplace_back(entry.instrument_id, entry.tick_size);
         }
-        const auto tick_lookup = [ticks = std::move(tick_sizes)](
-                                         const orvyquant::InstrumentId instrument_id) noexcept
-                -> std::optional<orvyquant::TickSize> {
-            const auto found = std::ranges::lower_bound(
-                    ticks, instrument_id, {}, &PythonInstrumentTickSize::instrument_id);
-            if (found == ticks.end() || found->instrument_id != instrument_id) {
-                return std::nullopt;
-            }
-            return found->tick_size;
-        };
+        policy_detail::MidpointTickLookupAdapter lookup{std::move(tick_lookup),
+                                                        std::move(entries)};
+        policy_detail::MidpointSizeModelAdapter model{std::move(size_model), size_rules};
         return orvyquant::NextQuoteMidpointPolicy{
-                std::move(tick_lookup), price_rounding, size_rules};
+                std::move(lookup), price_rounding, std::move(model)};
     }
 
     /** @brief Captures accounted L1 touch replay with explicit quote assumptions. */
@@ -2072,8 +2493,10 @@ namespace {
             const orvyquant::MidpointSizeRules &size_rules,
             const orvyquant::QuoteQualityAction quote_quality_action,
             const nb::handle maximum_quote_age_nanoseconds,
-            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
-        auto policy = make_midpoint_policy(std::move(tick_sizes), price_rounding, size_rules);
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+            nb::object tick_lookup = nb::none(), nb::object size_model = nb::none()) {
+        auto policy = make_midpoint_policy(std::move(tick_sizes), price_rounding, size_rules,
+                                           std::move(tick_lookup), std::move(size_model));
         const orvyquant::QuoteQualityPolicy quality{
                 .invalid_quote_action = quote_quality_action,
                 .maximum_quote_age = maximum_quote_age(maximum_quote_age_nanoseconds)};
@@ -2129,26 +2552,10 @@ namespace {
             const orvyquant::MidpointSizeRules &size_rules,
             const orvyquant::QuoteQualityAction quote_quality_action,
             const nb::handle maximum_quote_age_nanoseconds,
-            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
-        std::ranges::sort(tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
-        const auto duplicate = std::ranges::adjacent_find(
-                tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
-        if (duplicate != tick_sizes.end()) {
-            throw nb::value_error("tick_sizes contains a duplicate instrument_id");
-        }
-
-        const auto tick_lookup = [ticks = std::move(tick_sizes)](
-                                         const orvyquant::InstrumentId instrument_id) noexcept
-                -> std::optional<orvyquant::TickSize> {
-            const auto found = std::ranges::lower_bound(
-                    ticks, instrument_id, {}, &PythonInstrumentTickSize::instrument_id);
-            if (found == ticks.end() || found->instrument_id != instrument_id) {
-                return std::nullopt;
-            }
-            return found->tick_size;
-        };
-        auto policy = orvyquant::NextQuoteMidpointPolicy{
-                std::move(tick_lookup), price_rounding, size_rules};
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+            nb::object tick_lookup = nb::none(), nb::object size_model = nb::none()) {
+        auto policy = make_midpoint_policy(std::move(tick_sizes), price_rounding, size_rules,
+                                           std::move(tick_lookup), std::move(size_model));
         const auto max_age = maximum_quote_age(maximum_quote_age_nanoseconds);
         const orvyquant::QuoteQualityPolicy quality{
                 .invalid_quote_action = quote_quality_action,
@@ -2219,25 +2626,10 @@ namespace {
             const orvyquant::MidpointSizeRules &size_rules,
             const orvyquant::QuoteQualityAction quote_quality_action,
             const nb::handle maximum_quote_age_nanoseconds,
-            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
-        std::ranges::sort(tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
-        const auto duplicate = std::ranges::adjacent_find(
-                tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
-        if (duplicate != tick_sizes.end()) {
-            throw nb::value_error("tick_sizes contains a duplicate instrument_id");
-        }
-        const auto tick_lookup = [ticks = std::move(tick_sizes)](
-                                         const orvyquant::InstrumentId instrument_id) noexcept
-                -> std::optional<orvyquant::TickSize> {
-            const auto found = std::ranges::lower_bound(
-                    ticks, instrument_id, {}, &PythonInstrumentTickSize::instrument_id);
-            if (found == ticks.end() || found->instrument_id != instrument_id) {
-                return std::nullopt;
-            }
-            return found->tick_size;
-        };
-        auto policy = orvyquant::NextQuoteMidpointPolicy{
-                std::move(tick_lookup), price_rounding, size_rules};
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+            nb::object tick_lookup = nb::none(), nb::object size_model = nb::none()) {
+        auto policy = make_midpoint_policy(std::move(tick_sizes), price_rounding, size_rules,
+                                           std::move(tick_lookup), std::move(size_model));
         const orvyquant::QuoteQualityPolicy quality{
                 .invalid_quote_action = quote_quality_action,
                 .maximum_quote_age = maximum_quote_age(maximum_quote_age_nanoseconds)};
@@ -4029,7 +4421,10 @@ NB_MODULE(orvyquant, module) {
             .def("terminal_summary", &PythonRunResult::terminal_summary)
             .def("calculate_metrics", &PythonRunResult::calculate_metrics,
                  nb::arg("risk_free_returns") = std::vector<double>{},
-                 nb::arg("target_returns") = std::vector<double>{});
+                 nb::arg("target_returns") = std::vector<double>{})
+            .def("evaluate_custom_metrics", &PythonRunResult::evaluate_custom_metrics,
+                 nb::arg("metrics"),
+                 "Evaluate independent Python metrics against this immutable run result.");
 
     nb::class_<PythonRunCaptureOutcome>(module, "RunCaptureOutcome")
             .def_ro("captured", &PythonRunCaptureOutcome::captured)
@@ -4553,11 +4948,13 @@ NB_MODULE(orvyquant, module) {
                const orvyquant::MidpointSizeRules &size_rules,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object tick_lookup, nb::object size_model) {
                 return run_next_quote_midpoint(
                         events, std::move(strategy), std::move(tick_sizes), price_rounding,
                         size_rules, quality_action,
-                        maximum_quote_age_nanoseconds, feed_capabilities);
+                        maximum_quote_age_nanoseconds, feed_capabilities,
+                        std::move(tick_lookup), std::move(size_model));
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("tick_sizes"),
             nb::arg("price_rounding"), nb::arg("size_rules"),
@@ -4565,6 +4962,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("tick_lookup") = nb::none(), nb::arg("size_model") = nb::none(),
             "Replay quotes with the configured tick-rounded midpoint policy.");
 
     module.def(
@@ -4575,11 +4973,13 @@ NB_MODULE(orvyquant, module) {
                const orvyquant::MidpointSizeRules &size_rules,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object tick_lookup, nb::object size_model) {
                 return run_next_quote_midpoint(
                         feed, std::move(strategy), std::move(tick_sizes), price_rounding,
                         size_rules, quality_action,
-                        maximum_quote_age_nanoseconds, feed_capabilities);
+                        maximum_quote_age_nanoseconds, feed_capabilities,
+                        std::move(tick_lookup), std::move(size_model));
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("tick_sizes"),
             nb::arg("price_rounding"), nb::arg("size_rules"),
@@ -4587,6 +4987,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("tick_lookup") = nb::none(), nb::arg("size_model") = nb::none(),
             "Replay an owned feed with tick-rounded midpoint execution.");
 
     /** @brief Runs next-bar-open execution with caller-defined cash and fee models. */
@@ -4902,13 +5303,15 @@ NB_MODULE(orvyquant, module) {
                const orvyquant::MidpointSizeRules &size_rules,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object tick_lookup, nb::object size_model) {
                 return run_next_quote_midpoint_accounted_capture(
                         events, std::move(strategy), ledger, std::move(cash_model),
                         std::move(fee_model), std::move(valuation_provider),
                         std::move(metadata), schedule, std::move(tick_sizes),
                         price_rounding, size_rules, quality_action,
-                        maximum_quote_age_nanoseconds, feed_capabilities);
+                        maximum_quote_age_nanoseconds, feed_capabilities,
+                        std::move(tick_lookup), std::move(size_model));
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
             nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -4918,6 +5321,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("tick_lookup") = nb::none(), nb::arg("size_model") = nb::none(),
             "Replay L1 midpoint execution and return a canonical accounted result.");
 
     module.def(
@@ -4931,7 +5335,8 @@ NB_MODULE(orvyquant, module) {
                const orvyquant::MidpointSizeRules &size_rules,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object tick_lookup, nb::object size_model) {
                 return capture_from_owned_feed(
                         feed, [&](const auto &events) {
                             return run_next_quote_midpoint_accounted_capture(
@@ -4940,7 +5345,8 @@ NB_MODULE(orvyquant, module) {
                                     std::move(valuation_provider), std::move(metadata),
                                     std::move(schedule), std::move(tick_sizes), price_rounding,
                                     size_rules, quality_action,
-                                    maximum_quote_age_nanoseconds, feed_capabilities);
+                                    maximum_quote_age_nanoseconds, feed_capabilities,
+                                    std::move(tick_lookup), std::move(size_model));
                         });
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
@@ -4951,6 +5357,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("tick_lookup") = nb::none(), nb::arg("size_model") = nb::none(),
             "Replay an owned feed with midpoint execution and capture its result.");
 
     /** @brief Runs quote-touch execution with caller-defined cash and fee models. */
@@ -5043,12 +5450,13 @@ NB_MODULE(orvyquant, module) {
                const orvyquant::MidpointSizeRules &size_rules,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object tick_lookup, nb::object size_model) {
                 return run_next_quote_midpoint_accounted(
                         events, std::move(strategy), ledger, std::move(cash_model),
                         std::move(fee_model), std::move(tick_sizes), price_rounding,
                         size_rules, quality_action, maximum_quote_age_nanoseconds,
-                        feed_capabilities);
+                        feed_capabilities, std::move(tick_lookup), std::move(size_model));
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
             nb::arg("cash_posting_model"), nb::arg("fee_model"), nb::arg("tick_sizes"),
@@ -5057,6 +5465,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("tick_lookup") = nb::none(), nb::arg("size_model") = nb::none(),
             "Replay midpoint fills and post their ledger effects.");
 
     module.def(
@@ -5068,12 +5477,13 @@ NB_MODULE(orvyquant, module) {
                const orvyquant::MidpointSizeRules &size_rules,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object tick_lookup, nb::object size_model) {
                 return run_next_quote_midpoint_accounted(
                         feed, std::move(strategy), ledger, std::move(cash_model),
                         std::move(fee_model), std::move(tick_sizes), price_rounding,
                         size_rules, quality_action, maximum_quote_age_nanoseconds,
-                        feed_capabilities);
+                        feed_capabilities, std::move(tick_lookup), std::move(size_model));
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
             nb::arg("cash_posting_model"), nb::arg("fee_model"), nb::arg("tick_sizes"),
@@ -5082,6 +5492,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("tick_lookup") = nb::none(), nb::arg("size_model") = nb::none(),
             "Replay an owned feed with accounted midpoint execution.");
 
     /** @brief Runs L2 execution against a book chosen by the Python route callback. */

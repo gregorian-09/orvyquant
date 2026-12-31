@@ -27,6 +27,9 @@ FillAppliedObserver = policy_contracts.FillAppliedObserver
 OrderArrivalExecutionPolicy = policy_contracts.OrderArrivalExecutionPolicy
 StopTriggerPolicy = policy_contracts.StopTriggerPolicy
 DepthReplenishmentPolicy = policy_contracts.DepthReplenishmentPolicy
+MidpointTickLookup = policy_contracts.MidpointTickLookup
+MidpointSizeModel = policy_contracts.MidpointSizeModel
+RunMetric = policy_contracts.RunMetric
 
 
 def load_orvyquant_extension():
@@ -779,6 +782,151 @@ class StrategyBindingTest(unittest.TestCase):
         self.assertIsNotNone(strategy.fill)
         self.assertEqual(strategy.fill.price.scaled_units, 10001)
         self.assertEqual(strategy.fill.quantity.scaled_units, 3)
+
+    ## @brief Lets Python supply the midpoint tick lookup and shared-size estimate.
+    def test_quote_midpoint_policy_accepts_python_tick_and_size_models(self):
+        first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        second_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+
+        def quote(timestamp):
+            top = orvyquant.TopOfBook(
+                orvyquant.QuoteSide(
+                    orvyquant.Price.from_scaled_units(10000),
+                    orvyquant.Quantity.from_scaled_units(5),
+                ),
+                orvyquant.QuoteSide(
+                    orvyquant.Price.from_scaled_units(10001),
+                    orvyquant.Quantity.from_scaled_units(3),
+                ),
+            )
+            return orvyquant.ReplayEvent.from_quote_event(
+                orvyquant.QuoteEvent(top, timestamp, 7), timestamp
+            )
+
+        class Strategy:
+            def __init__(self):
+                self.submission = None
+                self.fill = None
+
+            ## @brief Submits at the first quote and observes the later midpoint fill.
+            def on_event(self, event, context):
+                if event.payload_kind == "quote":
+                    observed = event.quote_event()
+                    if observed.timestamp.unix_nanoseconds == 10:
+                        self.submission = context.submit(
+                            orvyquant.OrderSubmissionId(1, 4),
+                            orvyquant.OrderRequest.market(
+                                7,
+                                orvyquant.OrderSide.BUY,
+                                orvyquant.Quantity.from_scaled_units(3),
+                            ),
+                        )
+                elif event.payload_kind == "fill":
+                    self.fill = event.fill()
+
+        class TickLookup:
+            ## @brief Returns the fixed tick selected for the requested instrument.
+            def __init__(self):
+                self.instruments = []
+
+            def __call__(self, instrument_id):
+                self.instruments.append(instrument_id)
+                return orvyquant.TickSize.from_increment(
+                    orvyquant.Price.from_scaled_units(1)
+                )
+
+        class SizeModel:
+            ## @brief Caps shared midpoint liquidity at two scaled quantity units.
+            def __init__(self):
+                self.sizes = []
+
+            def __call__(self, bid, ask):
+                self.sizes.append((bid.scaled_units, ask.scaled_units))
+                return orvyquant.Quantity.from_scaled_units(2)
+
+        strategy = Strategy()
+        tick_lookup = TickLookup()
+        size_model = SizeModel()
+        self.assertIsInstance(tick_lookup, MidpointTickLookup)
+        self.assertIsInstance(size_model, MidpointSizeModel)
+        rules = orvyquant.MidpointSizeRules(
+            orvyquant.BothMidpointSizes.AVERAGE_DOWN,
+            orvyquant.OneMidpointSize.USE_KNOWN,
+            orvyquant.NoMidpointSizes.WAIT,
+        )
+        outcome = orvyquant.run_next_quote_midpoint(
+            [quote(first_time), quote(second_time)],
+            strategy,
+            [],
+            orvyquant.MidpointPriceRounding.HALF_UP,
+            rules,
+            orvyquant.QuoteQualityAction.SKIP_FOR_EXECUTION,
+            tick_lookup=tick_lookup,
+            size_model=size_model,
+        )
+
+        self.assertTrue(outcome.succeeded, outcome.error_kind)
+        self.assertTrue(strategy.submission.accepted, strategy.submission.error_kind)
+        self.assertEqual(tick_lookup.instruments, [7])
+        self.assertEqual(size_model.sizes, [(5, 3)])
+        self.assertEqual(strategy.fill.price.scaled_units, 10001)
+        self.assertEqual(strategy.fill.quantity.scaled_units, 2)
+
+    ## @brief Propagates a Python midpoint model exception instead of hiding it as no fill.
+    def test_quote_midpoint_policy_propagates_python_model_exception(self):
+        at = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        later = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+
+        def quote(timestamp):
+            return orvyquant.ReplayEvent.from_quote_event(
+                orvyquant.QuoteEvent(
+                    orvyquant.TopOfBook(
+                        orvyquant.QuoteSide(
+                            orvyquant.Price.from_scaled_units(10000),
+                            orvyquant.Quantity.from_scaled_units(1),
+                        ),
+                        orvyquant.QuoteSide(
+                            orvyquant.Price.from_scaled_units(10001),
+                            orvyquant.Quantity.from_scaled_units(1),
+                        ),
+                    ),
+                    timestamp,
+                    7,
+                ),
+                timestamp,
+            )
+
+        class Strategy:
+            ## @brief Submits at the first quote so the next lookup runs the model.
+            def on_event(self, event, context):
+                if event.available_at.unix_nanoseconds == 10:
+                    context.submit(
+                        orvyquant.OrderSubmissionId(1, 4),
+                        orvyquant.OrderRequest.market(
+                            7,
+                            orvyquant.OrderSide.BUY,
+                            orvyquant.Quantity.from_scaled_units(1),
+                        ),
+                    )
+
+        def failing_lookup(_instrument_id):
+            raise RuntimeError("tick data unavailable")
+
+        rules = orvyquant.MidpointSizeRules(
+            orvyquant.BothMidpointSizes.AVERAGE_DOWN,
+            orvyquant.OneMidpointSize.USE_KNOWN,
+            orvyquant.NoMidpointSizes.WAIT,
+        )
+        with self.assertRaisesRegex(RuntimeError, "tick data unavailable"):
+            orvyquant.run_next_quote_midpoint(
+                [quote(at), quote(later)],
+                Strategy(),
+                [],
+                orvyquant.MidpointPriceRounding.HALF_UP,
+                rules,
+                orvyquant.QuoteQualityAction.SKIP_FOR_EXECUTION,
+                tick_lookup=failing_lookup,
+            )
 
     ## @brief Rejects missing declared feed capabilities before strategy hooks.
     def test_required_input_capabilities_fail_before_start(self):
@@ -1836,6 +1984,89 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(metrics["starting_equity"]["status"], "valid")
         self.assertEqual(metrics["ending_equity"]["value"].scaled_units, 969_400)
         self.assertEqual(metrics["equity_change"]["value"].scaled_units, -30_600)
+
+        class CustomReturnMetric:
+            ## @brief Declares a run-level ratio metric requiring two complete samples.
+            def definition(self):
+                return {
+                    "name": "python.return-check",
+                    "version": "1",
+                    "unit": {"kind": "ratio"},
+                    "scope": {"kind": "run"},
+                    "parameters": [{"name": "sample_rule", "value": "all"}],
+                    "requirements": {"minimum_observations": 2},
+                }
+
+            ## @brief Reads the immutable run and returns a Python-owned metric value.
+            def evaluate(self, view):
+                self.observations = view.observation_count
+                report = json.loads(view.to_json())
+                self.execution_count = len(report["accounting"]["facts"]["executions"])
+                return {"status": "valid", "value": 0.25}
+
+        class FailingMetric:
+            ## @brief Declares an independent diagnostic-only test metric.
+            def definition(self):
+                return {
+                    "name": "python.failing-check",
+                    "version": "1",
+                    "unit": {"kind": "count"},
+                    "scope": {"kind": "run"},
+                }
+
+            ## @brief Raises to verify one metric failure does not stop its peers.
+            def evaluate(self, _view):
+                raise RuntimeError("custom metric failure")
+
+        class InsufficientMetric:
+            ## @brief Declares a metric that needs more samples than this run has.
+            def definition(self):
+                return {
+                    "name": "python.insufficient-check",
+                    "version": "1",
+                    "unit": {"kind": "count"},
+                    "scope": {"kind": "run"},
+                    "requirements": {"minimum_observations": 3},
+                }
+
+            ## @brief Fails the test if completeness preflight calls evaluation.
+            def evaluate(self, _view):
+                raise AssertionError("insufficient metric must not be evaluated")
+
+        class InvalidDefinitionMetric:
+            ## @brief Declares an invalid instrument scope without an instrument ID.
+            def definition(self):
+                return {
+                    "name": "python.invalid-scope",
+                    "version": "1",
+                    "unit": {"kind": "ratio"},
+                    "scope": {"kind": "instrument"},
+                }
+
+            ## @brief Fails the test if native definition validation is bypassed.
+            def evaluate(self, _view):
+                raise AssertionError("invalid metric definition must not be evaluated")
+
+        custom_metric = CustomReturnMetric()
+        self.assertIsInstance(custom_metric, RunMetric)
+        custom_results = result.evaluate_custom_metrics(
+            [custom_metric, FailingMetric(), InsufficientMetric(), InvalidDefinitionMetric()]
+        )
+        self.assertEqual(custom_metric.observations, 2)
+        self.assertEqual(custom_metric.execution_count, 1)
+        self.assertEqual(custom_results[0]["name"], "python.return-check")
+        self.assertEqual(custom_results[0]["parameters"][0]["value"], "all")
+        self.assertEqual(custom_results[0]["status"], "valid")
+        self.assertEqual(custom_results[0]["value"], 0.25)
+        self.assertEqual(custom_results[1]["status"], "failed")
+        self.assertEqual(custom_results[1]["diagnostics"][0]["code"], "metric-exception")
+        self.assertEqual(custom_results[2]["status"], "insufficient_input")
+        self.assertEqual(custom_results[2]["diagnostics"][0]["code"], "observation-count")
+        self.assertEqual(custom_results[3]["status"], "failed")
+        self.assertEqual(
+            custom_results[3]["diagnostics"][0]["code"], "invalid-metric-definition"
+        )
+
         self.assertIn("python-capture-1", result.terminal_summary())
         report = json.loads(result.to_json())
         self.assertEqual(report["run"]["run_id"], "python-capture-1")
