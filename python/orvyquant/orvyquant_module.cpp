@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -43,6 +44,7 @@
 #include "orvyquant/domain/headers/orders/target_order_template.hpp"
 #include "orvyquant/domain/headers/orders/trailing_stop_offset.hpp"
 #include "orvyquant/domain/headers/replay/replay_event.hpp"
+#include "orvyquant/domain/headers/replay/replay_feed_merge.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 #include "orvyquant/domain/headers/results/observation_schedule.hpp"
@@ -236,6 +238,43 @@ namespace {
      */
     class PythonReplayFeed {
     public:
+        class Sentinel {};
+
+        class Iterator {
+        public:
+            using iterator_concept = std::input_iterator_tag;
+            using value_type = orvyquant::ReplayEvent;
+            using difference_type = std::ptrdiff_t;
+
+            Iterator() = default;
+            Iterator(const PythonReplayFeed &owner, const bool selected) noexcept
+                : owner_{std::addressof(owner)}, selected_{selected} {}
+
+            [[nodiscard]] orvyquant::ReplayFeedEventProxy operator*() const {
+                return owner_->current_proxy();
+            }
+
+            Iterator &operator++() {
+                owner_->advance();
+                selected_ = !owner_->at_end();
+                return *this;
+            }
+
+            void operator++(int) { ++*this; }
+
+            friend bool operator==(const Iterator &iterator, Sentinel /*unused*/) noexcept {
+                return !iterator.owner_ || !iterator.selected_ || iterator.owner_->at_end();
+            }
+
+            friend bool operator==(Sentinel sentinel, const Iterator &iterator) noexcept {
+                return iterator == sentinel;
+            }
+
+        private:
+            const PythonReplayFeed *owner_{};
+            bool selected_{};
+        };
+
         PythonReplayFeed() = default;
         PythonReplayFeed(const PythonReplayFeed &) = delete;
         PythonReplayFeed &operator=(const PythonReplayFeed &) = delete;
@@ -245,11 +284,35 @@ namespace {
 
         /** @brief Acquires exclusive iteration for one synchronous replay call. */
         [[nodiscard]] bool try_begin_replay() const noexcept {
-            return !std::exchange(replay_active_, true);
+            if (std::exchange(replay_active_, true)) {
+                return false;
+            }
+            if (!merged_) {
+                return true;
+            }
+            std::size_t locked = 0;
+            for (const auto *const source : source_feeds_) {
+                if (!source->try_begin_replay()) {
+                    for (std::size_t index = 0; index < locked; ++index) {
+                        source_feeds_.at(index)->end_replay();
+                    }
+                    replay_active_ = false;
+                    return false;
+                }
+                ++locked;
+            }
+            return true;
         }
 
         /** @brief Releases the read lock after replay and all Python hooks finish. */
-        void end_replay() const noexcept { replay_active_ = false; }
+        void end_replay() const noexcept {
+            if (merged_) {
+                for (const auto *const source : source_feeds_) {
+                    source->end_replay();
+                }
+            }
+            replay_active_ = false;
+        }
 
         /**
          * @brief Appends one validated replay envelope without borrowed depth data.
@@ -263,7 +326,7 @@ namespace {
                         "depth frames must be copied with append_depth_snapshot or "
                         "append_depth_updates");
             }
-            events_.push_back(event);
+            append_event(event, next_local_position());
         }
 
         /**
@@ -282,6 +345,19 @@ namespace {
                 const std::uint32_t book_id,
                 std::vector<orvyquant::DepthLevel> bids,
                 std::vector<orvyquant::DepthLevel> asks) {
+            append_depth_snapshot_at(timestamp, instrument_id, available_at, book_id,
+                                     std::move(bids), std::move(asks), next_local_position());
+        }
+
+        /** @brief Appends an owned depth snapshot with an explicit source position. */
+        void append_depth_snapshot_at(
+                const orvyquant::MarketTimestamp timestamp,
+                const std::uint32_t instrument_id,
+                const orvyquant::MarketTimestamp available_at,
+                const std::uint32_t book_id,
+                std::vector<orvyquant::DepthLevel> bids,
+                std::vector<orvyquant::DepthLevel> asks,
+                const orvyquant::ReplayFeedPosition source) {
             ensure_mutable();
             auto storage = std::make_unique<DepthSnapshotStorage>(
                     DepthSnapshotStorage{.bids = std::move(bids), .asks = std::move(asks)});
@@ -294,7 +370,7 @@ namespace {
                     .book = {.instrument_id = orvyquant::InstrumentId{instrument_id},
                              .book_id = orvyquant::BookId{book_id}}};
             append_owned_depth(orvyquant::ReplayPayload{frame}, available_at,
-                               std::move(storage));
+                               std::move(storage), source);
         }
 
         /**
@@ -311,6 +387,18 @@ namespace {
                 const orvyquant::MarketTimestamp available_at,
                 const std::uint32_t book_id,
                 std::vector<orvyquant::DepthUpdate> updates) {
+            append_depth_updates_at(timestamp, instrument_id, available_at, book_id,
+                                    std::move(updates), next_local_position());
+        }
+
+        /** @brief Appends owned depth updates with an explicit source position. */
+        void append_depth_updates_at(
+                const orvyquant::MarketTimestamp timestamp,
+                const std::uint32_t instrument_id,
+                const orvyquant::MarketTimestamp available_at,
+                const std::uint32_t book_id,
+                std::vector<orvyquant::DepthUpdate> updates,
+                const orvyquant::ReplayFeedPosition source) {
             ensure_mutable();
             auto storage = std::make_unique<std::vector<orvyquant::DepthUpdate>>(
                     std::move(updates));
@@ -321,22 +409,60 @@ namespace {
                     .book = {.instrument_id = orvyquant::InstrumentId{instrument_id},
                              .book_id = orvyquant::BookId{book_id}}};
             append_owned_updates(orvyquant::ReplayPayload{frame}, available_at,
-                                 std::move(storage));
+                                 std::move(storage), source);
         }
 
         /** @brief Returns the number of envelopes currently owned by the feed. */
-        [[nodiscard]] std::size_t size() const noexcept { return events_.size(); }
+        [[nodiscard]] std::size_t size() const noexcept {
+            if (!merged_) {
+                return events_.size();
+            }
+            std::size_t total = 0;
+            for (const auto *const source : source_feeds_) {
+                const auto source_size = source->size();
+                if (source_size > std::numeric_limits<std::size_t>::max() - total) {
+                    return std::numeric_limits<std::size_t>::max();
+                }
+                total += source_size;
+            }
+            return total;
+        }
 
         /** @brief Borrows stored envelopes while this feed's replay guard is active. */
         [[nodiscard]] const std::vector<orvyquant::ReplayEvent> &events() const noexcept {
             return events_;
         }
 
-        /** @brief Begins read-only iteration for the C++ replay range contract. */
-        [[nodiscard]] auto begin() const noexcept { return events_.begin(); }
+        /** @brief Begins read-only event iteration with source-row metadata. */
+        [[nodiscard]] Iterator begin() const {
+            if (merged_) {
+                initialize_merge();
+            } else {
+                direct_row_ = 0;
+                direct_selected_ = !events_.empty();
+            }
+            return Iterator{*this, !at_end()};
+        }
 
-        /** @brief Ends read-only iteration for the C++ replay range contract. */
-        [[nodiscard]] auto end() const noexcept { return events_.end(); }
+        /** @brief Ends read-only event iteration. */
+        [[nodiscard]] Sentinel end() const noexcept { return {}; }
+
+        /** @brief Returns feed identities in their declared priority order. */
+        [[nodiscard]] std::span<const orvyquant::ReplayFeedId>
+        declared_feed_order() const noexcept {
+            return declared_feed_order_;
+        }
+
+        /** @brief Returns a merge error produced while selecting a tied feed head. */
+        [[nodiscard]] const std::optional<orvyquant::ReplayFeedMergeDiagnostic> &
+        merge_error() const noexcept {
+            return merge_error_;
+        }
+
+        /** @brief Returns every stored row's source identity and zero-based index. */
+        [[nodiscard]] const std::vector<orvyquant::ReplayFeedPosition> &source_positions() const noexcept {
+            return source_positions_;
+        }
 
     private:
         struct DepthSnapshotStorage {
@@ -344,20 +470,56 @@ namespace {
             std::vector<orvyquant::DepthLevel> asks;
         };
 
+        PythonReplayFeed(std::vector<nb::object> source_owners,
+                         std::vector<const PythonReplayFeed *> source_feeds,
+                         nb::object tie_policy,
+                         std::vector<orvyquant::ReplayFeedId> declared_feed_order)
+            : declared_feed_order_{std::move(declared_feed_order)},
+              source_owners_{std::move(source_owners)},
+              source_feeds_{std::move(source_feeds)}, tie_policy_{std::move(tie_policy)},
+              merged_{true} {}
+
+        [[nodiscard]] orvyquant::ReplayFeedPosition next_local_position() const {
+            if (events_.size() > std::numeric_limits<std::uint64_t>::max()) {
+                throw nb::value_error("replay feed row index exceeds uint64 range");
+            }
+            return {.feed = orvyquant::ReplayFeedId{0},
+                    .row = static_cast<std::uint64_t>(events_.size())};
+        }
+
+        void append_event(const orvyquant::ReplayEvent &event,
+                          const orvyquant::ReplayFeedPosition source) {
+            source_positions_.push_back(source);
+            try {
+                events_.push_back(event);
+            } catch (...) {
+                source_positions_.pop_back();
+                throw;
+            }
+        }
+
         void ensure_mutable() const {
-            if (replay_active_) {
-                throw nb::value_error("a replay feed cannot be changed while replay is active");
+            if (replay_active_ || sealed_as_source_ || merged_) {
+                throw nb::value_error("a replay feed cannot be changed while replay is active or merged");
             }
         }
 
         void append_owned_depth(const orvyquant::ReplayPayload &payload,
                                 const orvyquant::MarketTimestamp available_at,
-                                std::unique_ptr<DepthSnapshotStorage> storage) {
+                                std::unique_ptr<DepthSnapshotStorage> storage,
+                                const orvyquant::ReplayFeedPosition source) {
             const auto event = make_replay_event(payload, available_at);
             depth_snapshots_.push_back(std::move(storage));
             try {
+                source_positions_.push_back(source);
+            } catch (...) {
+                depth_snapshots_.pop_back();
+                throw;
+            }
+            try {
                 events_.push_back(event);
             } catch (...) {
+                source_positions_.pop_back();
                 depth_snapshots_.pop_back();
                 throw;
             }
@@ -366,22 +528,242 @@ namespace {
         void append_owned_updates(
                 const orvyquant::ReplayPayload &payload,
                 const orvyquant::MarketTimestamp available_at,
-                std::unique_ptr<std::vector<orvyquant::DepthUpdate>> storage) {
+                std::unique_ptr<std::vector<orvyquant::DepthUpdate>> storage,
+                const orvyquant::ReplayFeedPosition source) {
             const auto event = make_replay_event(payload, available_at);
             depth_updates_.push_back(std::move(storage));
             try {
+                source_positions_.push_back(source);
+            } catch (...) {
+                depth_updates_.pop_back();
+                throw;
+            }
+            try {
                 events_.push_back(event);
             } catch (...) {
+                source_positions_.pop_back();
                 depth_updates_.pop_back();
                 throw;
             }
         }
 
+        void initialize_merge() const {
+            merge_rows_.assign(source_feeds_.size(), 0);
+            merge_previous_times_.assign(source_feeds_.size(), std::nullopt);
+            merge_error_.reset();
+            selected_feed_.reset();
+            select_next();
+        }
+
+        void select_next() const {
+            std::optional<orvyquant::MarketTimestamp> earliest;
+            std::vector<std::size_t> tied;
+            for (std::size_t index = 0; index < source_feeds_.size(); ++index) {
+                const auto row = merge_rows_.at(index);
+                if (row >= source_feeds_.at(index)->events_.size()) {
+                    continue;
+                }
+                const auto available = source_feeds_.at(index)->events_.at(row).available_at();
+                if (!earliest || available < *earliest) {
+                    earliest = available;
+                    tied.clear();
+                    tied.push_back(index);
+                } else if (available == *earliest) {
+                    tied.push_back(index);
+                }
+            }
+            if (tied.empty()) {
+                selected_feed_.reset();
+                return;
+            }
+
+            auto selected = tied.front();
+            if (tied.size() > 1 && !tie_policy_.is_none()) {
+                auto heads = nb::list();
+                for (const auto index : tied) {
+                    heads.append(nb::make_tuple(
+                            static_cast<std::uint32_t>(index),
+                            static_cast<std::uint64_t>(merge_rows_.at(index))));
+                }
+                const auto choice = tie_policy_(heads);
+                if (choice.is_none()) {
+                    merge_error_ = orvyquant::ReplayFeedMergeDiagnostic{
+                            .issue = orvyquant::ReplayFeedMergeIssue::AmbiguousTie,
+                            .available_at = *earliest,
+                            .source = std::nullopt,
+                            .competing_feeds = tied.size()};
+                    selected_feed_.reset();
+                    return;
+                }
+                if (!nb::isinstance<nb::int_>(choice) || nb::isinstance<nb::bool_>(choice)) {
+                    merge_error_ = orvyquant::ReplayFeedMergeDiagnostic{
+                            .issue = orvyquant::ReplayFeedMergeIssue::InvalidPolicyChoice,
+                            .available_at = *earliest,
+                            .source = std::nullopt,
+                            .competing_feeds = tied.size()};
+                    selected_feed_.reset();
+                    return;
+                }
+                const auto choice_value = PyLong_AsUnsignedLongLong(choice.ptr());
+                if (PyErr_Occurred() != nullptr) {
+                    PyErr_Clear();
+                    merge_error_ = orvyquant::ReplayFeedMergeDiagnostic{
+                            .issue = orvyquant::ReplayFeedMergeIssue::InvalidPolicyChoice,
+                            .available_at = *earliest,
+                            .source = std::nullopt,
+                            .competing_feeds = tied.size()};
+                    selected_feed_.reset();
+                    return;
+                }
+                if (choice_value > std::numeric_limits<std::uint32_t>::max()) {
+                    merge_error_ = orvyquant::ReplayFeedMergeDiagnostic{
+                            .issue = orvyquant::ReplayFeedMergeIssue::InvalidPolicyChoice,
+                            .available_at = *earliest,
+                            .source = std::nullopt,
+                            .competing_feeds = tied.size()};
+                    selected_feed_.reset();
+                    return;
+                }
+                const auto selected_index = static_cast<std::size_t>(choice_value);
+                const auto found = std::ranges::find(tied, selected_index);
+                if (found == tied.end()) {
+                    merge_error_ = orvyquant::ReplayFeedMergeDiagnostic{
+                            .issue = orvyquant::ReplayFeedMergeIssue::InvalidPolicyChoice,
+                            .available_at = *earliest,
+                            .source = std::nullopt,
+                            .competing_feeds = tied.size()};
+                    selected_feed_.reset();
+                    return;
+                }
+                selected = *found;
+            }
+            selected_feed_ = selected;
+        }
+
+        void advance() const {
+            if (merged_) {
+                if (!selected_feed_) {
+                    return;
+                }
+                const auto selected = *selected_feed_;
+                const auto row = merge_rows_.at(selected);
+                const auto available = source_feeds_.at(selected)->events_.at(row).available_at();
+                merge_previous_times_.at(selected) = available;
+                ++merge_rows_.at(selected);
+                if (merge_rows_.at(selected) < source_feeds_.at(selected)->events_.size()) {
+                    const auto next_time = source_feeds_.at(selected)
+                                                   ->events_.at(merge_rows_.at(selected))
+                                                   .available_at();
+                    if (next_time < available) {
+                        merge_error_ = orvyquant::ReplayFeedMergeDiagnostic{
+                                .issue = orvyquant::ReplayFeedMergeIssue::AvailabilityRegression,
+                                .available_at = next_time,
+                                .source = orvyquant::ReplayFeedPosition{
+                                        .feed = orvyquant::ReplayFeedId{
+                                                static_cast<std::uint32_t>(selected)},
+                                        .row = static_cast<std::uint64_t>(merge_rows_.at(selected))},
+                                .competing_feeds = 0};
+                        selected_feed_.reset();
+                        return;
+                    }
+                }
+                select_next();
+                return;
+            }
+            if (direct_selected_ && direct_row_ < events_.size()) {
+                ++direct_row_;
+                direct_selected_ = direct_row_ < events_.size();
+            }
+        }
+
+        [[nodiscard]] bool at_end() const noexcept {
+            return merged_ ? !selected_feed_.has_value() || merge_error_.has_value()
+                           : !direct_selected_;
+        }
+
+        [[nodiscard]] orvyquant::ReplayFeedEventProxy current_proxy() const {
+            if (merged_) {
+                const auto selected = *selected_feed_;
+                const auto row = merge_rows_.at(selected);
+                return orvyquant::ReplayFeedEventProxy{
+                        source_feeds_.at(selected)->events_.at(row),
+                        {.feed = orvyquant::ReplayFeedId{static_cast<std::uint32_t>(selected)},
+                         .row = static_cast<std::uint64_t>(row)}};
+            }
+            return orvyquant::ReplayFeedEventProxy{
+                    events_.at(direct_row_), source_positions_.at(direct_row_)};
+        }
+
         std::vector<std::unique_ptr<DepthSnapshotStorage>> depth_snapshots_;
         std::vector<std::unique_ptr<std::vector<orvyquant::DepthUpdate>>> depth_updates_;
         std::vector<orvyquant::ReplayEvent> events_;
+        std::vector<orvyquant::ReplayFeedPosition> source_positions_;
+        std::vector<orvyquant::ReplayFeedId> declared_feed_order_{orvyquant::ReplayFeedId{0}};
+        std::vector<nb::object> source_owners_;
+        std::vector<const PythonReplayFeed *> source_feeds_;
+        nb::object tie_policy_;
+        mutable std::vector<std::size_t> merge_rows_;
+        mutable std::vector<std::optional<orvyquant::MarketTimestamp>> merge_previous_times_;
+        mutable std::optional<std::size_t> selected_feed_;
+        mutable std::optional<orvyquant::ReplayFeedMergeDiagnostic> merge_error_;
         mutable bool replay_active_{false};
+        mutable bool sealed_as_source_{};
+        bool merged_{};
+        mutable std::size_t direct_row_{};
+        mutable bool direct_selected_{};
+
+        friend PythonReplayFeed merge_python_replay_feeds(const nb::iterable &, nb::object);
     };
+
+    /**
+     * @brief Creates a lazy, availability-ordered feed from owned Python feeds.
+     * @param feeds Iterable of distinct, unmerged ReplayFeed objects.
+     * @param tie_policy Optional callable receiving tied `(feed_id, row)` pairs.
+     * @return A feed whose cursor selects one eligible source head at a time.
+     * @throws nanobind::type_error for non-feed elements or a non-callable policy.
+     * @throws nanobind::value_error for fewer than two feeds or a feed already in use.
+     */
+    PythonReplayFeed merge_python_replay_feeds(const nb::iterable &feeds,
+                                                nb::object tie_policy) {
+        if (!tie_policy.is_none() && PyCallable_Check(tie_policy.ptr()) == 0) {
+            throw nb::type_error("tie_policy must be callable or None");
+        }
+
+        std::vector<nb::object> source_owners;
+        std::vector<const PythonReplayFeed *> source_feeds;
+        for (const nb::handle item : feeds) {
+            if (!nb::isinstance<PythonReplayFeed>(item)) {
+                throw nb::type_error("feeds must contain only ReplayFeed objects");
+            }
+            auto *const source = nb::cast<PythonReplayFeed *>(item);
+            if (source->merged_ || source->sealed_as_source_ || source->replay_active_) {
+                throw nb::value_error("a replay feed can be merged only once while idle");
+            }
+            if (std::ranges::find(source_feeds, source) != source_feeds.end()) {
+                throw nb::value_error("a replay feed cannot appear twice in one merge");
+            }
+            source_owners.push_back(nb::borrow<nb::object>(item));
+            source_feeds.push_back(source);
+        }
+        if (source_feeds.size() < 2) {
+            throw nb::value_error("merge_replay_feeds requires at least two feeds");
+        }
+        if (source_feeds.size() > std::numeric_limits<std::uint32_t>::max()) {
+            throw nb::value_error("feed count exceeds the ReplayFeedId range");
+        }
+
+        std::vector<orvyquant::ReplayFeedId> declared_feed_order;
+        declared_feed_order.reserve(source_feeds.size());
+        for (std::size_t index = 0; index < source_feeds.size(); ++index) {
+            declared_feed_order.emplace_back(static_cast<std::uint32_t>(index));
+        }
+        PythonReplayFeed merged{std::move(source_owners), std::move(source_feeds),
+                                std::move(tie_policy), std::move(declared_feed_order)};
+        for (const auto *const source : merged.source_feeds_) {
+            source->sealed_as_source_ = true;
+        }
+        return merged;
+    }
 
     /** @brief Holds a Python feed stable while its borrowed replay iterators are active. */
     template <typename Events>
@@ -1368,6 +1750,18 @@ namespace {
             return orvyquant::run_result_json(view);
         }
 
+        /** @brief Adds JSON-compatible custom metric results to the Python report. */
+        [[nodiscard]] std::string json_with_custom_metrics(
+                const nb::object &custom_metrics) const {
+            auto json_module = nb::module_::import_("json");
+            auto report = nb::cast<nb::dict>(json_module.attr("loads")(json()));
+            set_python_dict_item(report, "python_custom_metrics", custom_metrics);
+            const auto separators = nb::make_tuple(",", ":");
+            return nb::cast<std::string>(json_module.attr("dumps")(
+                    report, nb::arg("separators") = separators,
+                    nb::arg("allow_nan") = false));
+        }
+
         [[nodiscard]] std::string terminal_summary() const {
             const orvyquant::RunResultView<> view{result_};
             return orvyquant::run_result_terminal_summary(view);
@@ -2102,12 +2496,8 @@ namespace {
             nb::object hard_risk_gate, nb::object order_eligibility,
             nb::object report_delivery, nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
-        const PythonReplayRangeGuard feed_guard{feed};
-        if (!feed_guard.acquired()) {
-            return PythonReplayOutcome{.succeeded = false, .error_kind = "feed_in_use"};
-        }
         return run_with_python_policies(
-                feed.events(), std::move(strategy), std::move(execution_policy),
+                feed, std::move(strategy), std::move(execution_policy),
                 std::move(order_validation_policy), std::move(hard_risk_gate),
                 std::move(order_eligibility), std::move(report_delivery),
                 std::move(stop_trigger_policy), feed_capabilities);
@@ -2170,12 +2560,8 @@ namespace {
             nb::object capital_execution_policy, nb::object order_eligibility,
             nb::object report_delivery, nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
-        const PythonReplayRangeGuard feed_guard{feed};
-        if (!feed_guard.acquired()) {
-            return PythonReplayOutcome{.succeeded = false, .error_kind = "feed_in_use"};
-        }
         return run_with_python_policies_accounted(
-                feed.events(), std::move(strategy), std::move(execution_policy), ledger,
+                feed, std::move(strategy), std::move(execution_policy), ledger,
                 std::move(cash_posting_model), std::move(fee_model),
                 std::move(order_validation_policy), std::move(hard_risk_gate),
                 std::move(capital_execution_policy), std::move(order_eligibility),
@@ -2338,12 +2724,8 @@ namespace {
             nb::object order_eligibility, nb::object report_delivery,
             nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
-        const PythonReplayRangeGuard feed_guard{feed};
-        if (!feed_guard.acquired()) {
-            return PythonRunCaptureOutcome{.captured = false, .error_kind = "feed_in_use"};
-        }
         return run_with_python_policies_accounted_capture(
-                feed.events(), std::move(strategy), std::move(execution_policy), ledger,
+                feed, std::move(strategy), std::move(execution_policy), ledger,
                 std::move(cash_posting_model), std::move(fee_model),
                 std::move(valuation_callback), std::move(metadata), std::move(schedule),
                 std::move(order_validation_policy), std::move(hard_risk_gate),
@@ -2375,12 +2757,8 @@ namespace {
             orvyquant::RunMetadata metadata,
             const PythonObservationSchedule observation_schedule,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
-        const PythonReplayRangeGuard feed_guard{feed};
-        if (!feed_guard.acquired()) {
-            return PythonRunCaptureOutcome{.captured = false, .error_kind = "feed_in_use"};
-        }
         return run_next_bar_open_accounted_capture(
-                feed.events(), std::move(strategy), ledger,
+                feed, std::move(strategy), ledger,
                 std::move(cash_posting_callback), std::move(fee_postings_callback),
                 std::move(valuation_callback), std::move(metadata), observation_schedule,
                 feed_capabilities);
@@ -2403,15 +2781,11 @@ namespace {
         return std::chrono::nanoseconds{count};
     }
 
-    /** @brief Acquires an owned feed for one result-capture callback. */
+    /** @brief Passes an owned feed to a capture helper that acquires its replay guard. */
     template <typename Callback>
     PythonRunCaptureOutcome capture_from_owned_feed(const PythonReplayFeed &feed,
                                                     Callback callback) {
-        const PythonReplayRangeGuard feed_guard{feed};
-        if (!feed_guard.acquired()) {
-            return PythonRunCaptureOutcome{.captured = false, .error_kind = "feed_in_use"};
-        }
-        return std::invoke(callback, feed.events());
+        return std::invoke(callback, feed);
     }
 
     /** @brief Builds a midpoint policy with a checked, sorted tick lookup. */
@@ -4417,7 +4791,18 @@ NB_MODULE(orvyquant, module) {
             .def_prop_ro("initial_equity", &PythonRunResult::initial_equity,
                          nb::rv_policy::reference_internal)
             .def_prop_ro("failure", &PythonRunResult::failure)
-            .def("to_json", &PythonRunResult::json)
+            .def("to_json",
+                 [](const PythonRunResult &result, const nb::object &custom_metrics) {
+                     if (custom_metrics.is_none()) {
+                         return result.json();
+                     }
+                     if (PyList_Check(custom_metrics.ptr()) == 0 &&
+                         PyTuple_Check(custom_metrics.ptr()) == 0) {
+                         throw nb::type_error("custom_metrics must be a list or tuple or None");
+                     }
+                     return result.json_with_custom_metrics(custom_metrics);
+                 },
+                 nb::arg("custom_metrics") = nb::none())
             .def("terminal_summary", &PythonRunResult::terminal_summary)
             .def("calculate_metrics", &PythonRunResult::calculate_metrics,
                  nb::arg("risk_free_returns") = std::vector<double>{},
@@ -4792,6 +5177,11 @@ NB_MODULE(orvyquant, module) {
                                                                                                                                                                                                                                                                                                 available_at, book_id_value(book_id),
                                                                                                                                                                                                                                                                                                 std::move(updates)); }, nb::arg("timestamp"), nb::arg("available_at"), nb::arg("instrument_id"), nb::arg("book_id"), nb::arg("updates"))
             .def("__len__", &PythonReplayFeed::size);
+
+    /** @brief Merges source feeds without materializing or reordering their events eagerly. */
+    module.def("merge_replay_feeds", &merge_python_replay_feeds,
+               nb::arg("feeds"), nb::arg("tie_policy") = nb::none(),
+               "Merge owned replay feeds by availability time; tie_policy receives tied (feed_id, row) pairs.");
 
     module.def(
             "parse_decimal_price",

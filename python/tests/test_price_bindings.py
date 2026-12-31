@@ -29,6 +29,7 @@ StopTriggerPolicy = policy_contracts.StopTriggerPolicy
 DepthReplenishmentPolicy = policy_contracts.DepthReplenishmentPolicy
 MidpointTickLookup = policy_contracts.MidpointTickLookup
 MidpointSizeModel = policy_contracts.MidpointSizeModel
+ReplayFeedOrderingPolicy = policy_contracts.ReplayFeedOrderingPolicy
 RunMetric = policy_contracts.RunMetric
 
 
@@ -601,6 +602,84 @@ class StrategyBindingTest(unittest.TestCase):
         self.assertEqual(strategy.frames[1]["updates"], [("bid", 100, 0)])
         self.assertTrue(strategy.append_rejected)
         self.assertEqual(strategy.nested_replay_error, "feed_in_use")
+
+    ## @brief Merges feeds lazily by availability and records source positions on ties.
+    def test_merged_replay_feed_orders_ties_and_preserves_provenance(self):
+        def append_market(feed, available_at, instrument_id):
+            timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(available_at)
+            market = orvyquant.MarketEvent(
+                timestamp, orvyquant.Price.from_scaled_units(instrument_id), instrument_id
+            )
+            feed.append(orvyquant.ReplayEvent.from_market_event(market, timestamp))
+
+        first = orvyquant.ReplayFeed()
+        second = orvyquant.ReplayFeed()
+        append_market(first, 10, 11)
+        append_market(first, 30, 12)
+        append_market(second, 20, 21)
+        append_market(second, 30, 22)
+        tie_calls = []
+
+        def prefer_second(heads):
+            tie_calls.append(tuple(heads))
+            return 1
+
+        merged = orvyquant.merge_replay_feeds([first, second], prefer_second)
+        with self.assertRaisesRegex(ValueError, "cannot be changed"):
+            first.append(
+                orvyquant.ReplayEvent.from_market_event(
+                    orvyquant.MarketEvent(
+                        orvyquant.MarketTimestamp.from_unix_nanoseconds(40),
+                        orvyquant.Price.from_scaled_units(13),
+                        13,
+                    ),
+                    orvyquant.MarketTimestamp.from_unix_nanoseconds(40),
+                )
+            )
+
+        class Strategy:
+            def __init__(self):
+                self.sources = []
+
+            def on_event(self, event, context):
+                self.sources.append(context.metadata["source"])
+
+        strategy = Strategy()
+        del first, second
+        outcome = orvyquant.run_next_bar_open(merged, strategy)
+
+        self.assertTrue(outcome.succeeded)
+        self.assertEqual(strategy.sources, [(0, 0), (1, 0), (1, 1), (0, 1)])
+        self.assertEqual(tie_calls, [((0, 1), (1, 1))])
+
+    ## @brief Stops replay with a typed merge diagnostic for an invalid tie choice.
+    def test_merged_replay_feed_rejects_untied_policy_choice(self):
+        def one_event(instrument_id):
+            timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+            market = orvyquant.MarketEvent(
+                timestamp, orvyquant.Price.from_scaled_units(instrument_id), instrument_id
+            )
+            feed = orvyquant.ReplayFeed()
+            feed.append(orvyquant.ReplayEvent.from_market_event(market, timestamp))
+            return feed
+
+        merged = orvyquant.merge_replay_feeds([one_event(1), one_event(2)], lambda heads: 99)
+
+        class Strategy:
+            def __init__(self):
+                self.calls = 0
+
+            def on_event(self, event, context):
+                self.calls += 1
+
+        strategy = Strategy()
+        outcome = orvyquant.run_next_bar_open(merged, strategy)
+
+        self.assertFalse(outcome.succeeded)
+        self.assertEqual(outcome.error_kind, "feed_merge")
+        self.assertEqual(strategy.calls, 0)
+
+        self.assertIsInstance(lambda heads: heads[0][0], ReplayFeedOrderingPolicy)
 
     ## @brief Executes a market order against a fresh standing ask quote.
     def test_quote_touch_policy_executes_at_ask(self):
@@ -2065,6 +2144,10 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(custom_results[3]["status"], "failed")
         self.assertEqual(
             custom_results[3]["diagnostics"][0]["code"], "invalid-metric-definition"
+        )
+        custom_report = json.loads(result.to_json(custom_results))
+        self.assertEqual(
+            custom_report["python_custom_metrics"][0]["name"], "python.return-check"
         )
 
         self.assertIn("python-capture-1", result.terminal_summary())

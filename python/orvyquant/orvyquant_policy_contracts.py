@@ -7,7 +7,7 @@ registry, YAML, imports by name, or runtime plugin discovery.
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, Sequence, runtime_checkable
 
 
 @runtime_checkable
@@ -69,6 +69,18 @@ class MidpointSizeModel(Protocol):
     """Return a shared quantity cap, zero to wait, or ``None`` for uncapped."""
 
     def __call__(self, bid: Any | None, ask: Any | None) -> Any | None: ...
+
+
+@runtime_checkable
+class ReplayFeedOrderingPolicy(Protocol):
+    """Choose a feed ID among heads tied at the earliest availability time.
+
+    ``tied_heads`` contains ``(feed_id, source_row)`` pairs and never exposes
+    event payloads. Return one listed feed ID, or ``None`` to stop replay with
+    an ambiguous-feed-order diagnostic.
+    """
+
+    def __call__(self, tied_heads: Sequence[tuple[int, int]]) -> int | None: ...
 
 
 @runtime_checkable

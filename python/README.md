@@ -14,6 +14,17 @@ storage, so Python-provided depth arrays cannot dangle during replay. The
 uses an explicit replenishment rule, and commits each level fill through the
 portfolio ledger.
 
+`merge_replay_feeds([feed_a, feed_b, ...], tie_policy=None)` lazily merges
+multiple owned feeds by `available_at`. Each source feed must be idle, distinct,
+and unmerged; after it becomes a merge source, it is sealed against further
+appends. A custom `tie_policy` is called only when current feed heads share the
+earliest availability time. It receives `(feed_id, source_row)` pairs, cannot
+inspect event payloads, and returns one listed feed ID or `None` to stop with a
+typed feed-merge error. The selected source and row are available in
+`context.metadata["source"]`, and `declared_feed_order` is the input order.
+Per-feed availability regressions are rejected without looking ahead within a
+feed beyond its next row.
+
 ## User-defined policies
 
 Pass policy objects directly to `run_with_policies`,
@@ -48,6 +59,7 @@ Other directly injected contracts are:
 | L2 replenishment | `replenishment_policy(update)` | `Quantity` consumption to retain |
 | Midpoint tick lookup | `tick_lookup(instrument_id)` | `TickSize`, or `None` to withhold the quote |
 | Midpoint size model | `size_model(bid_size, ask_size)` | `Quantity`, zero to wait, or `None` for uncapped |
+| Replay feed tie ordering | `tie_policy(tied_heads)` | One listed feed ID, or `None` to reject the tie |
 | Cash preparation | `cash_posting_model(fill, before, after)` | One `CashPosting` |
 | Fee preparation | `fee_model(fill, before, after)` | A sequence of `FeePosting`, or `None` |
 | Valuation | `valuation_provider(effective_at)` | One complete or explicitly incomplete `EquityObservation` |
@@ -267,12 +279,14 @@ class ReturnCheck:
 
 
 custom_results = captured.result.evaluate_custom_metrics([ReturnCheck()])
+report_json = captured.result.to_json(custom_metrics=custom_results)
 ```
 
 The result list preserves the declared metric name/version, unit, scope,
-parameters, status, value, and diagnostics. The run view is read-only by
-contract; it exposes the same retained run object used by `calculate_metrics`,
-`terminal_summary`, and `to_json`.
+parameters, status, value, and diagnostics. Values included in JSON must be
+JSON-compatible; `to_json()` without that argument remains the canonical native
+report. The run view is read-only by contract and exposes the same retained run
+object used by `calculate_metrics`, `terminal_summary`, and `to_json`.
 
 Python callers can inspect balances, positions, and committed trades after the
 run, including when a later replay operation fails. For depth replay,
