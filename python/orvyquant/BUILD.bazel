@@ -1,0 +1,19 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
+
+cc_library(
+    name = "orvyquant_python_impl",
+    srcs = ["orvyquant_module.cpp"],
+    deps = [
+        "//:engine",
+        "@nanobind//:nanobind",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+cc_shared_library(
+    name = "orvyquant_python",
+    deps = [":orvyquant_python_impl"],
+    shared_lib_name = "orvyquant.so",
+    visibility = ["//visibility:public"],
+)

@@ -1,4 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 _ACCOUNTING_HEADERS = glob(["orvyquant/domain/headers/accounting/*.hpp"])
 _COMMON_HEADERS = glob(["orvyquant/domain/headers/common/*.hpp"])
@@ -878,6 +879,14 @@ cc_test(
         "orvyquant/domain/tests/test_support.hpp",
     ],
     deps = [":engine"],
+)
+
+py_test(
+    name = "python_binding_test",
+    srcs = ["python/tests/test_price_bindings.py"],
+    main = "python/tests/test_price_bindings.py",
+    data = ["//python/orvyquant:orvyquant_python"],
+    python_version = "3.14",
 )
 
 cc_test(

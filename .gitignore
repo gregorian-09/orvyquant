@@ -18,5 +18,13 @@
 *.obj
 /build/
 
+# Python
+__pycache__/
+*.py[cod]
+.ruff_cache/
+*.so
+*.pyd
+dist/
+
 # OS metadata
 .DS_Store

@@ -1,3 +1,10 @@
 module(name = "orvyquant", version = "0.1.0")
 
 bazel_dep(name = "rules_cc", version = "0.2.28")
+bazel_dep(name = "nanobind", version = "3.1.0")
+bazel_dep(name = "rules_python", version = "1.7.0")
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.defaults(python_version = "3.14")
+python.toolchain(python_version = "3.14")
+use_repo(python, "python_3_14")
