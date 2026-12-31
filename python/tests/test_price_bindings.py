@@ -25,6 +25,8 @@ policy_contracts = load_policy_contracts()
 ExecutionPolicy = policy_contracts.ExecutionPolicy
 FillAppliedObserver = policy_contracts.FillAppliedObserver
 OrderArrivalExecutionPolicy = policy_contracts.OrderArrivalExecutionPolicy
+StopTriggerPolicy = policy_contracts.StopTriggerPolicy
+DepthReplenishmentPolicy = policy_contracts.DepthReplenishmentPolicy
 
 
 def load_orvyquant_extension():
@@ -1251,6 +1253,132 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(policy.retained_quote.timestamp.unix_nanoseconds, 10)
         self.assertEqual(policy.retained_order.id, strategy.receipt.order_id)
 
+    ## @brief Stages Python trigger state and prevents a stop using its trigger event to fill.
+    def test_custom_stop_trigger_policy_stages_state_before_later_fill(self):
+        event_times = (10, 20, 30, 40)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(
+                    orvyquant.MarketTimestamp.from_unix_nanoseconds(event_time),
+                    orvyquant.Price.from_scaled_units(100 - event_time // 10),
+                    7,
+                ),
+                orvyquant.MarketTimestamp.from_unix_nanoseconds(event_time),
+            )
+            for event_time in event_times
+        ]
+
+        class Strategy:
+            ## @brief Submits one custom-trigger stop before later observations arrive.
+            def on_event(self, event, context):
+                if event.available_at.unix_nanoseconds != 10:
+                    return
+                self.receipt = context.submit(
+                    orvyquant.OrderSubmissionId(1, 4),
+                    orvyquant.OrderRequest.stop_market(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(1),
+                        orvyquant.Price.from_scaled_units(95),
+                        orvyquant.StopTriggerSource.CUSTOM,
+                    ),
+                )
+
+        class StopPolicy:
+            required_capability = orvyquant.ReplayDataCapability.BAR_OPEN_EVENTS
+            initial_state = 0
+
+            def __init__(self):
+                self.seen_states = []
+                self.sequences = []
+
+            ## @brief Triggers at the third event and stages a new counter each time.
+            def prepare(self, order, event, metadata, state):
+                self.seen_states.append(state)
+                self.sequences.append(metadata.processing_sequence)
+                if event.available_at.unix_nanoseconds == 30:
+                    decision = orvyquant.StopTriggerDecision.triggered_by(
+                        event.bar_open_event().price,
+                        orvyquant.Price.from_scaled_units(97),
+                    )
+                else:
+                    decision = orvyquant.StopTriggerDecision.no_trigger()
+                return decision, state + 1
+
+        class FillPolicy:
+            ## @brief Fills only after activation, never on the triggering observation.
+            def __call__(self, event, order, _accepted_at, _cutoff, execution_id):
+                if event.available_at.unix_nanoseconds != 40:
+                    return None
+                return orvyquant.Fill.from_execution(
+                    execution_id,
+                    order.id,
+                    order.request.instrument_id,
+                    order.request.side,
+                    event.bar_open_event().price,
+                    order.open_quantity,
+                    event.available_at,
+                )
+
+        strategy = Strategy()
+        trigger_policy = StopPolicy()
+        self.assertIsInstance(trigger_policy, StopTriggerPolicy)
+        self.assertFalse(orvyquant.StopTriggerDecision.no_trigger().should_trigger)
+        outcome = orvyquant.run_with_policies(
+            events,
+            strategy,
+            FillPolicy(),
+            stop_trigger_policy=trigger_policy,
+            feed_capabilities=[
+                orvyquant.InstrumentReplayCapabilities(
+                    7, [orvyquant.ReplayDataCapability.BAR_OPEN_EVENTS]
+                )
+            ],
+        )
+
+        self.assertTrue(outcome.succeeded, outcome.error_kind)
+        self.assertTrue(strategy.receipt.accepted, strategy.receipt.error_kind)
+        self.assertEqual(trigger_policy.seen_states, [0, 1])
+        self.assertEqual(trigger_policy.sequences, sorted(trigger_policy.sequences))
+
+    ## @brief Rejects a custom stop when its required Python trigger policy is absent.
+    def test_custom_stop_trigger_without_policy_returns_typed_failure(self):
+        at = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        later = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(at, orvyquant.Price.from_scaled_units(100), 7), at
+            ),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(later, orvyquant.Price.from_scaled_units(99), 7), later
+            ),
+        ]
+
+        class Strategy:
+            ## @brief Submits a custom stop that cannot be evaluated without a policy.
+            def on_event(self, event, context):
+                if event.available_at.unix_nanoseconds == 10:
+                    request = orvyquant.OrderRequest.stop_market(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(1),
+                        orvyquant.Price.from_scaled_units(95),
+                        orvyquant.StopTriggerSource.CUSTOM,
+                    )
+                    self.receipt = context.submit(orvyquant.OrderSubmissionId(1, 4), request)
+
+        class FillPolicy:
+            ## @brief No fill is proposed in the absence of stop-trigger support.
+            def __call__(self, _event, _order, _accepted_at, _cutoff, _execution_id):
+                return None
+
+        strategy = Strategy()
+        outcome = orvyquant.run_with_policies(events, strategy, FillPolicy())
+
+        self.assertTrue(outcome.succeeded, outcome.error_kind)
+        self.assertFalse(strategy.receipt.accepted)
+        self.assertEqual(strategy.receipt.error_kind, "missing_trigger_capability")
+
     ## @brief Keeps a committed fill when its post-commit Python hook raises.
     def test_custom_fill_hook_failure_keeps_committed_accounting(self):
         first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
@@ -1501,6 +1629,113 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(trade.fill.quantity.scaled_units, 3)
         self.assertEqual(trade.fill.executed_at.unix_nanoseconds, 20)
         self.assertEqual(ledger.cash(840).scaled_units, 969_400)
+
+    ## @brief Lets a Python replenishment policy retain only part of consumed L2 size.
+    def test_depth_replenishment_policy_receives_owned_update_values(self):
+        snapshot_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        first_order_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        update_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(30)
+        second_order_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(40)
+        price = orvyquant.Price.from_scaled_units(10_200)
+        feed = orvyquant.ReplayFeed()
+        feed.append_depth_snapshot(
+            snapshot_time,
+            snapshot_time,
+            7,
+            3,
+            [orvyquant.DepthLevel(orvyquant.Price.from_scaled_units(10_100),
+                                 orvyquant.Quantity.from_scaled_units(5))],
+            [orvyquant.DepthLevel(price, orvyquant.Quantity.from_scaled_units(2))],
+        )
+        feed.append(
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(first_order_time, price, 7), first_order_time
+            )
+        )
+        feed.append_depth_updates(
+            update_time,
+            update_time,
+            7,
+            3,
+            [
+                orvyquant.DepthUpdate(
+                    orvyquant.BookSide.ASK, price, orvyquant.Quantity.from_scaled_units(4)
+                )
+            ],
+        )
+        feed.append(
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(second_order_time, price, 7), second_order_time
+            )
+        )
+
+        class Strategy:
+            ## @brief Submits one buy before and one after the displayed-size update.
+            def on_event(self, event, context):
+                at = event.available_at.unix_nanoseconds
+                if at == 20:
+                    quantity = 2
+                    key = 1
+                elif at == 40:
+                    quantity = 3
+                    key = 2
+                else:
+                    return
+                context.submit(
+                    orvyquant.OrderSubmissionId(key, 4),
+                    orvyquant.OrderRequest.market(
+                        7, orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(quantity),
+                    ),
+                )
+
+        class Replenishment:
+            ## @brief Retains one consumed unit when a level is refreshed.
+            def __init__(self):
+                self.inputs = []
+
+            def __call__(self, update):
+                self.inputs.append(
+                    (
+                        update.previous_displayed.scaled_units,
+                        update.consumed.scaled_units,
+                        update.updated_displayed.scaled_units,
+                    )
+                )
+                return orvyquant.Quantity.from_scaled_units(1)
+
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(
+            ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2))
+        )
+
+        def cash_posting_model(fill, _before, _after):
+            amount = orvyquant.Money.from_scaled_units(
+                840, -fill.price.scaled_units * fill.quantity.scaled_units, 2
+            )
+            return orvyquant.CashPosting.for_execution(
+                amount, fill.execution_id, fill.executed_at
+            )
+
+        replenishment = Replenishment()
+        self.assertIsInstance(replenishment, DepthReplenishmentPolicy)
+        outcome = orvyquant.run_depth_accounted(
+            feed,
+            Strategy(),
+            ledger,
+            lambda _order: 3,
+            cash_posting_model,
+            lambda _fill, _before, _after: [],
+            orvyquant.DepthReplenishmentRule.RESET,
+            orvyquant.QuoteQualityAction.STOP_REPLAY,
+            replenishment_policy=replenishment,
+        )
+
+        self.assertTrue(outcome.succeeded, outcome.error_kind)
+        self.assertEqual(replenishment.inputs, [(2, 2, 4)])
+        self.assertEqual(
+            [trade.fill.quantity.scaled_units for trade in ledger.posted_trades()], [2, 3]
+        )
 
     ## @brief Captures a canonical result with opening equity, metrics, and JSON.
     def test_accounted_capture_exposes_result_metrics_and_report(self):

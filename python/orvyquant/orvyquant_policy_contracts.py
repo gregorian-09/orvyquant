@@ -34,6 +34,30 @@ class OrderArrivalExecutionPolicy(Protocol):
 
 
 @runtime_checkable
+class StopTriggerPolicy(Protocol):
+    """Stage custom stop-trigger state and return its next immutable value.
+
+    ``required_capability`` is a fixed input requirement for this adapter.
+    ``prepare`` receives a deep copy of the previously committed state and
+    returns ``(decision, next_state)``. OrvyQuant publishes the next state only
+    after the native trigger transition has been accepted.
+    """
+
+    required_capability: Any
+
+    def prepare(
+        self, order: Any, event: Any, metadata: Any, state: Any
+    ) -> tuple[Any, Any]: ...
+
+
+@runtime_checkable
+class DepthReplenishmentPolicy(Protocol):
+    """Return retained simulated consumption after an absolute level update."""
+
+    def __call__(self, update: Any) -> Any: ...
+
+
+@runtime_checkable
 class FillAppliedObserver(Protocol):
     """Observe a committed fill after native execution and accounting finish."""
 

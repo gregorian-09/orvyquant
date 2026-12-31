@@ -1611,16 +1611,19 @@ namespace {
 
     /** @brief Selects the native event-matching or quote-arrival policy shape. */
     template <typename Callback>
-    auto with_python_execution_policy(nb::object policy, Callback &&callback) {
+    auto with_python_execution_policy(nb::object policy, nb::object stop_trigger_policy,
+                                      Callback &&callback) {
         if (nb::hasattr(policy, "on_order_arrival")) {
             if (PyCallable_Check(policy.ptr()) != 0) {
                 throw nb::type_error(
                         "execution policy must be either callable or provide on_order_arrival(), not both");
             }
-            policy_detail::OrderArrivalExecutionPolicyAdapter execution{std::move(policy)};
+            policy_detail::OrderArrivalExecutionPolicyAdapter execution{
+                    std::move(policy), std::move(stop_trigger_policy)};
             return std::invoke(std::forward<Callback>(callback), execution);
         }
-        policy_detail::ExecutionPolicyAdapter execution{std::move(policy)};
+        policy_detail::ExecutionPolicyAdapter execution{std::move(policy),
+                                                        std::move(stop_trigger_policy)};
         return std::invoke(std::forward<Callback>(callback), execution);
     }
 
@@ -1630,13 +1633,15 @@ namespace {
             const Events &events, nb::object strategy, nb::object execution_policy,
             nb::object order_validation_policy, nb::object hard_risk_gate,
             nb::object order_eligibility, nb::object report_delivery,
+            nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{events};
         if (!feed_guard.acquired()) {
             return PythonReplayOutcome{.succeeded = false, .error_kind = "feed_in_use"};
         }
         return with_python_execution_policy(
-                std::move(execution_policy), [&](auto &execution) {
+                std::move(execution_policy), std::move(stop_trigger_policy),
+                [&](auto &execution) {
                     policy_detail::OrderValidationPolicyAdapter validation{
                             std::move(order_validation_policy)};
                     policy_detail::HardRiskGateAdapter risk{std::move(hard_risk_gate)};
@@ -1669,7 +1674,7 @@ namespace {
             const PythonReplayFeed &feed, nb::object strategy,
             nb::object execution_policy, nb::object order_validation_policy,
             nb::object hard_risk_gate, nb::object order_eligibility,
-            nb::object report_delivery,
+            nb::object report_delivery, nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{feed};
         if (!feed_guard.acquired()) {
@@ -1678,7 +1683,8 @@ namespace {
         return run_with_python_policies(
                 feed.events(), std::move(strategy), std::move(execution_policy),
                 std::move(order_validation_policy), std::move(hard_risk_gate),
-                std::move(order_eligibility), std::move(report_delivery), feed_capabilities);
+                std::move(order_eligibility), std::move(report_delivery),
+                std::move(stop_trigger_policy), feed_capabilities);
     }
 
     /** @brief Runs custom Python execution and admission policies with native atomic accounting. */
@@ -1688,14 +1694,15 @@ namespace {
             PythonPortfolioLedger &ledger, nb::object cash_posting_model, nb::object fee_model,
             nb::object order_validation_policy, nb::object hard_risk_gate,
             nb::object capital_execution_policy, nb::object order_eligibility,
-            nb::object report_delivery,
+            nb::object report_delivery, nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{events};
         if (!feed_guard.acquired()) {
             return PythonReplayOutcome{.succeeded = false, .error_kind = "feed_in_use"};
         }
         return with_python_execution_policy(
-                std::move(execution_policy), [&](auto &execution) {
+                std::move(execution_policy), std::move(stop_trigger_policy),
+                [&](auto &execution) {
                     policy_detail::OrderValidationPolicyAdapter validation{
                             std::move(order_validation_policy)};
                     policy_detail::HardRiskGateAdapter risk{std::move(hard_risk_gate)};
@@ -1735,7 +1742,7 @@ namespace {
             nb::object cash_posting_model, nb::object fee_model,
             nb::object order_validation_policy, nb::object hard_risk_gate,
             nb::object capital_execution_policy, nb::object order_eligibility,
-            nb::object report_delivery,
+            nb::object report_delivery, nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{feed};
         if (!feed_guard.acquired()) {
@@ -1746,7 +1753,7 @@ namespace {
                 std::move(cash_posting_model), std::move(fee_model),
                 std::move(order_validation_policy), std::move(hard_risk_gate),
                 std::move(capital_execution_policy), std::move(order_eligibility),
-                std::move(report_delivery), feed_capabilities);
+                std::move(report_delivery), std::move(stop_trigger_policy), feed_capabilities);
     }
 
     /** @brief Runs execution and atomic ledger accounting with Python prepare adapters. */
@@ -1837,6 +1844,7 @@ namespace {
             PythonObservationSchedule schedule, nb::object order_validation_policy,
             nb::object hard_risk_gate, nb::object capital_execution_policy,
             nb::object order_eligibility, nb::object report_delivery,
+            nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{events};
         if (!feed_guard.acquired()) {
@@ -1844,7 +1852,8 @@ namespace {
         }
         metadata.observation_schedule = schedule.descriptor();
         return with_python_execution_policy(
-                std::move(execution_policy), [&](auto &execution) {
+                std::move(execution_policy), std::move(stop_trigger_policy),
+                [&](auto &execution) {
                     policy_detail::OrderValidationPolicyAdapter validation{
                             std::move(order_validation_policy)};
                     policy_detail::HardRiskGateAdapter risk{std::move(hard_risk_gate)};
@@ -1901,6 +1910,7 @@ namespace {
             PythonObservationSchedule schedule, nb::object order_validation_policy,
             nb::object hard_risk_gate, nb::object capital_execution_policy,
             nb::object order_eligibility, nb::object report_delivery,
+            nb::object stop_trigger_policy,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{feed};
         if (!feed_guard.acquired()) {
@@ -1912,7 +1922,7 @@ namespace {
                 std::move(valuation_callback), std::move(metadata), std::move(schedule),
                 std::move(order_validation_policy), std::move(hard_risk_gate),
                 std::move(capital_execution_policy), std::move(order_eligibility),
-                std::move(report_delivery), feed_capabilities);
+                std::move(report_delivery), std::move(stop_trigger_policy), feed_capabilities);
     }
 
     /** @brief Runs accounted next-bar-open replay and returns its canonical result. */
@@ -2323,10 +2333,20 @@ namespace {
             const PythonDepthReplenishmentRule replenishment_rule,
             const orvyquant::QuoteQualityAction quality_action,
             const nb::handle maximum_quote_age_nanoseconds,
-            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+            nb::object custom_replenishment_policy) {
         const orvyquant::QuoteQualityPolicy quality{
                 .invalid_quote_action = quality_action,
                 .maximum_quote_age = maximum_quote_age(maximum_quote_age_nanoseconds)};
+        if (!custom_replenishment_policy.is_none()) {
+            policy_detail::DepthReplenishmentPolicyAdapter replenishment{
+                    std::move(custom_replenishment_policy)};
+            return run_python_depth_accounted_capture(
+                    events, std::move(strategy), ledger, std::move(route_callback),
+                    std::move(cash_posting_model), std::move(fee_model),
+                    std::move(valuation_callback), std::move(metadata), std::move(schedule),
+                    replenishment, quality, feed_capabilities);
+        }
         switch (replenishment_rule) {
         case PythonDepthReplenishmentRule::Reset: {
             constexpr orvyquant::ResetDepthReplenishment replenishment;
@@ -2356,11 +2376,20 @@ namespace {
             const PythonDepthReplenishmentRule replenishment_rule,
             const orvyquant::QuoteQualityAction quality_action,
             const nb::handle maximum_quote_age_nanoseconds,
-            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+            nb::object custom_replenishment_policy) {
         const auto maximum_age = maximum_quote_age(maximum_quote_age_nanoseconds);
         const orvyquant::QuoteQualityPolicy quality{
                 .invalid_quote_action = quality_action,
                 .maximum_quote_age = maximum_age};
+        if (!custom_replenishment_policy.is_none()) {
+            policy_detail::DepthReplenishmentPolicyAdapter replenishment{
+                    std::move(custom_replenishment_policy)};
+            return run_python_depth_accounted(
+                    events, std::move(strategy), ledger, std::move(route_callback),
+                    std::move(cash_posting_model), std::move(fee_model), replenishment, quality,
+                    feed_capabilities);
+        }
         switch (replenishment_rule) {
         case PythonDepthReplenishmentRule::Reset: {
             constexpr orvyquant::ResetDepthReplenishment replenishment;
@@ -2687,9 +2716,63 @@ namespace {
     const char *risk_submission_error_kind(
             const orvyquant::RiskSubmissionError &error) noexcept {
         return std::visit(
-                []<typename Error>(const Error &) -> const char * {
+                []<typename Error>(const Error &selected) -> const char * {
                     if constexpr (std::same_as<Error, orvyquant::OrderSubmissionError>) {
-                        return "order_submission";
+                        switch (selected) {
+                        case orvyquant::OrderSubmissionError::ConflictingRequest:
+                            return "conflicting_request";
+                        case orvyquant::OrderSubmissionError::InProgress:
+                            return "submission_in_progress";
+                        case orvyquant::OrderSubmissionError::OrderIdsExhausted:
+                            return "order_ids_exhausted";
+                        case orvyquant::OrderSubmissionError::UnsupportedOrderType:
+                            return "unsupported_order_type";
+                        case orvyquant::OrderSubmissionError::MissingTriggerCapability:
+                            return "missing_trigger_capability";
+                        case orvyquant::OrderSubmissionError::UnresolvedTimeInForce:
+                            return "unresolved_time_in_force";
+                        case orvyquant::OrderSubmissionError::InvalidExpiry:
+                            return "invalid_expiry";
+                        case orvyquant::OrderSubmissionError::MissingSessionCalendar:
+                            return "missing_session_calendar";
+                        case orvyquant::OrderSubmissionError::OutsideActiveSession:
+                            return "outside_active_session";
+                        case orvyquant::OrderSubmissionError::UnsupportedTimeInForce:
+                            return "unsupported_time_in_force";
+                        case orvyquant::OrderSubmissionError::ReduceOnlyRequiresAccounting:
+                            return "reduce_only_requires_accounting";
+                        case orvyquant::OrderSubmissionError::ReduceOnlyPositionUnavailable:
+                            return "reduce_only_position_unavailable";
+                        case orvyquant::OrderSubmissionError::ReduceOnlyWrongSide:
+                            return "reduce_only_wrong_side";
+                        case orvyquant::OrderSubmissionError::ReduceOnlyExceedsAvailable:
+                            return "reduce_only_exceeds_available";
+                        case orvyquant::OrderSubmissionError::UnknownOrderGroup:
+                            return "unknown_order_group";
+                        case orvyquant::OrderSubmissionError::InvalidOrderGroupMember:
+                            return "invalid_order_group_member";
+                        case orvyquant::OrderSubmissionError::OrderGroupCapacityReached:
+                            return "order_group_capacity_reached";
+                        case orvyquant::OrderSubmissionError::PriceOffTick:
+                            return "price_off_tick";
+                        case orvyquant::OrderSubmissionError::QuantityOffIncrement:
+                            return "quantity_off_increment";
+                        case orvyquant::OrderSubmissionError::MissingInstrumentTerms:
+                            return "missing_instrument_terms";
+                        case orvyquant::OrderSubmissionError::InvalidEffectiveRequest:
+                            return "invalid_effective_request";
+                        case orvyquant::OrderSubmissionError::OrderValidationRejected:
+                            return "order_validation_rejected";
+                        case orvyquant::OrderSubmissionError::InstrumentClosed:
+                            return "instrument_closed";
+                        case orvyquant::OrderSubmissionError::LifecycleFeePostingFailed:
+                            return "lifecycle_fee_posting_failed";
+                        case orvyquant::OrderSubmissionError::OrderEligibilityTimeInvalid:
+                            return "order_eligibility_time_invalid";
+                        case orvyquant::OrderSubmissionError::ReportDeliveryFailed:
+                            return "report_delivery_failed";
+                        }
+                        return "unknown_order_submission_error";
                     } else if constexpr (std::same_as<Error, orvyquant::HardRiskGateError>) {
                         return "hard_risk_gate";
                     } else if constexpr (std::same_as<Error, orvyquant::RiskGateDecision>) {
@@ -3014,6 +3097,24 @@ NB_MODULE(orvyquant, module) {
             .value("EXECUTABLE_QUOTE", orvyquant::StopTriggerSource::ExecutableQuote)
             .value("COMPLETED_BAR_RANGE", orvyquant::StopTriggerSource::CompletedBarRange)
             .value("CUSTOM", orvyquant::StopTriggerSource::Custom);
+
+    nb::class_<orvyquant::StopTriggerDecision>(module, "StopTriggerDecision")
+            .def_static("no_trigger", &orvyquant::StopTriggerDecision::no_trigger)
+            .def_static("triggered_by", &orvyquant::StopTriggerDecision::triggered_by,
+                        nb::arg("observed_price"), nb::arg("trigger_level"))
+            .def_prop_ro("observed_price", [](const orvyquant::StopTriggerDecision &decision) {
+                return decision.observed_price;
+            })
+            .def_prop_ro("trigger_level", [](const orvyquant::StopTriggerDecision &decision) {
+                return decision.trigger_level;
+            })
+            .def_prop_ro("should_trigger", [](const orvyquant::StopTriggerDecision &decision) {
+                return decision.should_trigger;
+            })
+            .def_prop_ro("has_trigger_level", [](const orvyquant::StopTriggerDecision &decision) {
+                return decision.has_trigger_level;
+            })
+            .def("triggered", &orvyquant::StopTriggerDecision::triggered);
 
     nb::enum_<orvyquant::TrailingOffsetKind>(module, "TrailingOffsetKind")
             .value("NONE", orvyquant::TrailingOffsetKind::None)
@@ -3568,6 +3669,7 @@ NB_MODULE(orvyquant, module) {
                                                                                                              std::vector<orvyquant::StrategyEventSubscription>{items}); }, nb::arg("subscriptions"));
 
     nb::enum_<orvyquant::ReplayDataCapability>(module, "ReplayDataCapability")
+            .value("NONE", orvyquant::ReplayDataCapability::None)
             .value("COMPLETED_BARS", orvyquant::ReplayDataCapability::CompletedBars)
             .value("TOP_OF_BOOK_QUOTES", orvyquant::ReplayDataCapability::TopOfBookQuotes)
             .value("TRADE_PRINTS", orvyquant::ReplayDataCapability::TradePrints)
@@ -3584,6 +3686,16 @@ NB_MODULE(orvyquant, module) {
                 return static_cast<std::uint32_t>(value.instrument_id);
             })
             .def("includes", [](const orvyquant::InstrumentReplayCapabilities &value, const orvyquant::ReplayDataCapability capability) { return value.includes(capability); }, nb::arg("capability"));
+
+    nb::class_<orvyquant_python_detail::StopTriggerMetadataView>(module,
+                                                                 "StopTriggerMetadata")
+            .def_ro("declared_feed_order",
+                    &orvyquant_python_detail::StopTriggerMetadataView::declared_feed_order)
+            .def_ro("source_feed_id",
+                    &orvyquant_python_detail::StopTriggerMetadataView::source_feed_id)
+            .def_ro("source_row", &orvyquant_python_detail::StopTriggerMetadataView::source_row)
+            .def_ro("processing_sequence",
+                    &orvyquant_python_detail::StopTriggerMetadataView::processing_sequence);
 
     nb::class_<orvyquant::StrategyInputRequirements>(module, "StrategyInputRequirements")
             .def_static("none", &orvyquant::StrategyInputRequirements::none)
@@ -4136,6 +4248,18 @@ NB_MODULE(orvyquant, module) {
             .def_prop_ro("price", &orvyquant::DepthUpdate::price)
             .def_prop_ro("displayed_size", &orvyquant::DepthUpdate::displayed_size);
 
+    nb::class_<orvyquant::DepthReplenishmentInput>(module, "DepthReplenishmentInput")
+            .def_prop_ro("previous_displayed",
+                         [](const orvyquant::DepthReplenishmentInput &input) {
+                             return input.previous_displayed;
+                         })
+            .def_prop_ro("consumed", [](const orvyquant::DepthReplenishmentInput &input) {
+                return input.consumed;
+            })
+            .def_prop_ro("updated_displayed", [](const orvyquant::DepthReplenishmentInput &input) {
+                return input.updated_displayed;
+            });
+
     nb::class_<orvyquant::BarEvent>(module, "BarEvent")
             .def_static("from_observation", &make_bar_event, nb::arg("instrument_id"),
                         nb::arg("interval"), nb::arg("available_at"), nb::arg("bar"))
@@ -4311,19 +4435,20 @@ NB_MODULE(orvyquant, module) {
             [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
                nb::object execution_policy, nb::object order_validation_policy,
                nb::object hard_risk_gate, nb::object order_eligibility,
-               nb::object report_delivery,
+               nb::object report_delivery, nb::object stop_trigger_policy,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies(
                         events, std::move(strategy), std::move(execution_policy),
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(order_eligibility), std::move(report_delivery),
-                        feed_capabilities);
+                        std::move(stop_trigger_policy), feed_capabilities);
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("order_validation_policy") = nb::none(),
             nb::arg("hard_risk_gate") = nb::none(),
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
+            nb::arg("stop_trigger_policy") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay with Python policy objects implementing the documented callback contracts.");
@@ -4333,19 +4458,20 @@ NB_MODULE(orvyquant, module) {
             [](const PythonReplayFeed &feed, nb::object strategy,
                nb::object execution_policy, nb::object order_validation_policy,
                nb::object hard_risk_gate, nb::object order_eligibility,
-               nb::object report_delivery,
+               nb::object report_delivery, nb::object stop_trigger_policy,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_feed(
                         feed, std::move(strategy), std::move(execution_policy),
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(order_eligibility), std::move(report_delivery),
-                        feed_capabilities);
+                        std::move(stop_trigger_policy), feed_capabilities);
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("order_validation_policy") = nb::none(),
             nb::arg("hard_risk_gate") = nb::none(),
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
+            nb::arg("stop_trigger_policy") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay an owned feed with caller-injected Python policies.");
@@ -4502,14 +4628,15 @@ NB_MODULE(orvyquant, module) {
                nb::object cash_posting_model, nb::object fee_model,
                nb::object order_validation_policy, nb::object hard_risk_gate,
                nb::object capital_execution_policy, nb::object order_eligibility,
-               nb::object report_delivery,
+               nb::object report_delivery, nb::object stop_trigger_policy,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_accounted(
                         events, std::move(strategy), std::move(execution_policy), ledger,
                         std::move(cash_posting_model), std::move(fee_model),
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(capital_execution_policy), std::move(order_eligibility),
-                        std::move(report_delivery), feed_capabilities);
+                        std::move(report_delivery), std::move(stop_trigger_policy),
+                        feed_capabilities);
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("ledger"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -4518,6 +4645,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("capital_execution_policy") = nb::none(),
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
+            nb::arg("stop_trigger_policy") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay caller-defined policies while retaining native accounting transactions.");
@@ -4529,14 +4657,15 @@ NB_MODULE(orvyquant, module) {
                nb::object cash_posting_model, nb::object fee_model,
                nb::object order_validation_policy, nb::object hard_risk_gate,
                nb::object capital_execution_policy, nb::object order_eligibility,
-               nb::object report_delivery,
+               nb::object report_delivery, nb::object stop_trigger_policy,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_accounted_feed(
                         feed, std::move(strategy), std::move(execution_policy), ledger,
                         std::move(cash_posting_model), std::move(fee_model),
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(capital_execution_policy), std::move(order_eligibility),
-                        std::move(report_delivery), feed_capabilities);
+                        std::move(report_delivery), std::move(stop_trigger_policy),
+                        feed_capabilities);
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("ledger"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -4545,6 +4674,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("capital_execution_policy") = nb::none(),
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
+            nb::arg("stop_trigger_policy") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay an owned feed with caller-defined policies and native accounting.");
@@ -4559,6 +4689,7 @@ NB_MODULE(orvyquant, module) {
                PythonObservationSchedule schedule, nb::object order_validation_policy,
                nb::object hard_risk_gate, nb::object capital_execution_policy,
                nb::object order_eligibility, nb::object report_delivery,
+               nb::object stop_trigger_policy,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_accounted_capture(
                         events, std::move(strategy), std::move(execution_policy), ledger,
@@ -4566,7 +4697,8 @@ NB_MODULE(orvyquant, module) {
                         std::move(valuation_provider), std::move(metadata), std::move(schedule),
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(capital_execution_policy), std::move(order_eligibility),
-                        std::move(report_delivery), feed_capabilities);
+                        std::move(report_delivery), std::move(stop_trigger_policy),
+                        feed_capabilities);
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("ledger"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -4576,6 +4708,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("capital_execution_policy") = nb::none(),
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
+            nb::arg("stop_trigger_policy") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay custom policies, account committed fills, and capture a RunResult.");
@@ -4588,6 +4721,7 @@ NB_MODULE(orvyquant, module) {
                PythonObservationSchedule schedule, nb::object order_validation_policy,
                nb::object hard_risk_gate, nb::object capital_execution_policy,
                nb::object order_eligibility, nb::object report_delivery,
+               nb::object stop_trigger_policy,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_accounted_capture_feed(
                         feed, std::move(strategy), std::move(execution_policy), ledger,
@@ -4595,7 +4729,8 @@ NB_MODULE(orvyquant, module) {
                         std::move(valuation_provider), std::move(metadata), std::move(schedule),
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(capital_execution_policy), std::move(order_eligibility),
-                        std::move(report_delivery), feed_capabilities);
+                        std::move(report_delivery), std::move(stop_trigger_policy),
+                        feed_capabilities);
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("ledger"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -4605,6 +4740,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("capital_execution_policy") = nb::none(),
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
+            nb::arg("stop_trigger_policy") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay custom policies from an owned feed and capture a RunResult.");
@@ -4957,11 +5093,13 @@ NB_MODULE(orvyquant, module) {
                const PythonDepthReplenishmentRule replenishment_rule,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object custom_replenishment_policy) {
                 return run_depth_accounted(
                         events, std::move(strategy), ledger, std::move(route_callback),
                         std::move(cash_model), std::move(fee_model), replenishment_rule,
-                        quality_action, maximum_quote_age_nanoseconds, feed_capabilities);
+                        quality_action, maximum_quote_age_nanoseconds, feed_capabilities,
+                        std::move(custom_replenishment_policy));
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
             nb::arg("book_router"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -4969,6 +5107,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("replenishment_policy") = nb::none(),
             "Replay L2 depth snapshots and updates with explicit routing and accounting.");
 
     module.def(
@@ -4979,11 +5118,13 @@ NB_MODULE(orvyquant, module) {
                const PythonDepthReplenishmentRule replenishment_rule,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object custom_replenishment_policy) {
                 return run_depth_accounted(
                         feed, std::move(strategy), ledger, std::move(route_callback),
                         std::move(cash_model), std::move(fee_model), replenishment_rule,
-                        quality_action, maximum_quote_age_nanoseconds, feed_capabilities);
+                        quality_action, maximum_quote_age_nanoseconds, feed_capabilities,
+                        std::move(custom_replenishment_policy));
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
             nb::arg("book_router"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -4991,6 +5132,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("replenishment_policy") = nb::none(),
             "Replay an owned feed with routed, accounted L2 depth execution.");
 
     /** @brief Captures routed L2 depth replay as a canonical accounted result. */
@@ -5003,13 +5145,14 @@ NB_MODULE(orvyquant, module) {
                const PythonDepthReplenishmentRule replenishment_rule,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object custom_replenishment_policy) {
                 return run_depth_accounted_capture(
                         events, std::move(strategy), ledger, std::move(route_callback),
                         std::move(cash_model), std::move(fee_model),
                         std::move(valuation_provider), std::move(metadata), schedule,
                         replenishment_rule, quality_action, maximum_quote_age_nanoseconds,
-                        feed_capabilities);
+                        feed_capabilities, std::move(custom_replenishment_policy));
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
             nb::arg("book_router"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -5018,6 +5161,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("replenishment_policy") = nb::none(),
             "Replay L2 depth and return a canonical result with account facts.");
 
     module.def(
@@ -5029,7 +5173,8 @@ NB_MODULE(orvyquant, module) {
                const PythonDepthReplenishmentRule replenishment_rule,
                const orvyquant::QuoteQualityAction quality_action,
                const nb::object &maximum_quote_age_nanoseconds,
-               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities,
+               nb::object custom_replenishment_policy) {
                 return capture_from_owned_feed(
                         feed, [&](const auto &events) {
                             return run_depth_accounted_capture(
@@ -5038,7 +5183,8 @@ NB_MODULE(orvyquant, module) {
                                     std::move(fee_model), std::move(valuation_provider),
                                     std::move(metadata), std::move(schedule),
                                     replenishment_rule, quality_action,
-                                    maximum_quote_age_nanoseconds, feed_capabilities);
+                                    maximum_quote_age_nanoseconds, feed_capabilities,
+                                    std::move(custom_replenishment_policy));
                         });
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
@@ -5048,5 +5194,6 @@ NB_MODULE(orvyquant, module) {
             nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            nb::arg("replenishment_policy") = nb::none(),
             "Replay an owned L2 feed and capture its canonical accounted result.");
 }

@@ -4,6 +4,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
 #include "orvyquant/engine/headers/engine.hpp"
@@ -14,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -52,6 +54,139 @@ namespace {
             orvyquant::OrderAcceptanceCutoff cutoff_;
         };
 
+        /** @brief Owned source metadata supplied to a Python stop-trigger policy. */
+        struct StopTriggerMetadataView {
+            std::vector<std::uint32_t> declared_feed_order;
+            std::optional<std::uint32_t> source_feed_id;
+            std::optional<std::uint64_t> source_row;
+            std::uint64_t processing_sequence{};
+        };
+
+        /** @brief Adapts staged Python trigger proposals with native no-throw commit. */
+        class StopTriggerPolicyAdapter {
+        public:
+            struct Proposal {
+                orvyquant::StopTriggerDecision selected_decision;
+                nb::object next_state;
+
+                [[nodiscard]] orvyquant::StopTriggerDecision decision() const noexcept {
+                    return selected_decision;
+                }
+            };
+
+            explicit StopTriggerPolicyAdapter(nb::object policy) : policy_{std::move(policy)} {
+                if (policy_.is_none()) {
+                    return;
+                }
+                if (!nb::hasattr(policy_, "prepare") ||
+                    PyCallable_Check(policy_.attr("prepare").ptr()) == 0 ||
+                    !nb::hasattr(policy_, "required_capability")) {
+                    throw nb::type_error(
+                            "stop_trigger_policy must provide prepare() and required_capability");
+                }
+                required_capability_ = nb::cast<orvyquant::ReplayDataCapability>(
+                        policy_.attr("required_capability"));
+                if (!valid_capability(required_capability_)) {
+                    throw nb::value_error("stop_trigger_policy.required_capability is invalid");
+                }
+                state_ = nb::hasattr(policy_, "initial_state")
+                                 ? nb::borrow<nb::object>(policy_.attr("initial_state"))
+                                 : nb::none();
+            }
+
+            [[nodiscard]] orvyquant::ReplayDataCapability
+            required_capabilities(const orvyquant::OrderRequest &) const noexcept {
+                return required_capability_;
+            }
+
+            [[nodiscard]] orvyquant::Result<Proposal, orvyquant::StopTriggerPolicyFailure>
+            prepare(const orvyquant::WorkingOrder &order, const orvyquant::ReplayEvent &event,
+                    const orvyquant::ReplayDispatchMetadata &metadata) {
+                using Outcome =
+                        orvyquant::Result<Proposal, orvyquant::StopTriggerPolicyFailure>;
+                if (policy_.is_none()) {
+                    return Outcome::failure(orvyquant::StopTriggerPolicyFailure::ModelFailure);
+                }
+                auto owned_order = order;
+                auto owned_event = event;
+                auto owned_metadata = metadata_view(metadata);
+                auto copied_state = nb::module_::import_("copy").attr("deepcopy")(state_);
+                const auto prepared = policy_.attr("prepare")(
+                        nb::cast(std::move(owned_order)), nb::cast(std::move(owned_event)),
+                        nb::cast(std::move(owned_metadata)), std::move(copied_state));
+                if (prepared.is_none() || !nb::isinstance<nb::tuple>(prepared) ||
+                    nb::len(prepared) != 2) {
+                    return Outcome::failure(orvyquant::StopTriggerPolicyFailure::ModelFailure);
+                }
+                const auto values = nb::cast<nb::tuple>(prepared);
+                return Outcome::success(Proposal{
+                        .selected_decision = nb::cast<orvyquant::StopTriggerDecision>(values[0]),
+                        .next_state = nb::borrow<nb::object>(values[1]),
+                });
+            }
+
+            void commit(Proposal &&proposal) noexcept {
+                static_assert(std::is_nothrow_move_assignable_v<nb::object>);
+                state_ = std::move(proposal.next_state);
+            }
+
+        private:
+            [[nodiscard]] static bool valid_capability(
+                    const orvyquant::ReplayDataCapability capability) noexcept {
+                switch (capability) {
+                case orvyquant::ReplayDataCapability::None:
+                case orvyquant::ReplayDataCapability::CompletedBars:
+                case orvyquant::ReplayDataCapability::TopOfBookQuotes:
+                case orvyquant::ReplayDataCapability::TradePrints:
+                case orvyquant::ReplayDataCapability::DepthBooks:
+                case orvyquant::ReplayDataCapability::MarketObservations:
+                case orvyquant::ReplayDataCapability::BarOpenEvents:
+                case orvyquant::ReplayDataCapability::InstrumentLifecycleEvents:
+                    return true;
+                }
+                return false;
+            }
+
+            [[nodiscard]] static StopTriggerMetadataView metadata_view(
+                    const orvyquant::ReplayDispatchMetadata &metadata) {
+                StopTriggerMetadataView view{};
+                view.declared_feed_order.reserve(metadata.declared_feed_order.size());
+                for (const auto feed : metadata.declared_feed_order) {
+                    view.declared_feed_order.push_back(feed.value());
+                }
+                if (metadata.source) {
+                    view.source_feed_id = metadata.source->feed.value();
+                    view.source_row = metadata.source->row;
+                }
+                view.processing_sequence = metadata.processing_sequence;
+                return view;
+            }
+
+            nb::object policy_;
+            nb::object state_{nb::none()};
+            orvyquant::ReplayDataCapability required_capability_{
+                    orvyquant::ReplayDataCapability::None};
+        };
+
+        /** @brief Adapts the pure custom L2 replenishment function to the native contract. */
+        class DepthReplenishmentPolicyAdapter {
+        public:
+            explicit DepthReplenishmentPolicyAdapter(nb::object policy)
+                : policy_{std::move(policy)} {
+                if (PyCallable_Check(policy_.ptr()) == 0) {
+                    throw nb::type_error("replenishment_policy must be callable");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Quantity operator()(
+                    const orvyquant::DepthReplenishmentInput &input) const {
+                return nb::cast<orvyquant::Quantity>(policy_(nb::cast(input)));
+            }
+
+        private:
+            nb::object policy_;
+        };
+
         /** @brief Produces an owned view of the common terms active at one instant. */
         inline InstrumentTermsView terms_view(const orvyquant::InstrumentTermsRevision &revision,
                                               const orvyquant::MarketTimestamp at) {
@@ -77,7 +212,9 @@ namespace {
         /** @brief Adapts a callable Python policy to C++ fill-proposal semantics. */
         class ExecutionPolicyAdapter {
         public:
-            explicit ExecutionPolicyAdapter(nb::object policy) : policy_{std::move(policy)} {
+            explicit ExecutionPolicyAdapter(nb::object policy, nb::object stop_trigger_policy)
+                : policy_{std::move(policy)},
+                  stop_trigger_{std::move(stop_trigger_policy)} {
                 if (PyCallable_Check(policy_.ptr()) == 0) {
                     throw nb::type_error("execution_policy must be callable");
                 }
@@ -111,6 +248,10 @@ namespace {
                 }
             }
 
+            [[nodiscard]] StopTriggerPolicyAdapter &stop_trigger_policy() noexcept {
+                return stop_trigger_;
+            }
+
         private:
             [[nodiscard]] static std::optional<orvyquant::Fill> optional_fill(const nb::handle result) {
                 if (result.is_none()) {
@@ -120,13 +261,16 @@ namespace {
             }
 
             nb::object policy_;
+            StopTriggerPolicyAdapter stop_trigger_;
         };
 
         /** @brief Adapts a Python quote-arrival policy without event matching. */
         class OrderArrivalExecutionPolicyAdapter {
         public:
-            explicit OrderArrivalExecutionPolicyAdapter(nb::object policy)
-                : policy_{std::move(policy)} {
+            explicit OrderArrivalExecutionPolicyAdapter(nb::object policy,
+                                                        nb::object stop_trigger_policy)
+                : policy_{std::move(policy)},
+                  stop_trigger_{std::move(stop_trigger_policy)} {
                 if (!nb::hasattr(policy_, "on_order_arrival") ||
                     PyCallable_Check(policy_.attr("on_order_arrival").ptr()) == 0) {
                     throw nb::type_error(
@@ -162,8 +306,13 @@ namespace {
                 }
             }
 
+            [[nodiscard]] StopTriggerPolicyAdapter &stop_trigger_policy() noexcept {
+                return stop_trigger_;
+            }
+
         private:
             nb::object policy_;
+            StopTriggerPolicyAdapter stop_trigger_;
         };
 
         /** @brief Adapts validation callbacks without allowing them to mutate orders. */

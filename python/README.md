@@ -44,6 +44,8 @@ Other directly injected contracts are:
 | Order eligibility | `order_effective_at(decision_ready_at, request)` | Effective `MarketTimestamp` |
 | Cancellation eligibility | Optional `cancellation_effective_at(decision_ready_at, request)` | Effective `MarketTimestamp`; otherwise order timing is reused |
 | Report delivery | `plan(request)` | `ReportDeliveryPlan`, or `None` to reject scheduling |
+| Custom stop trigger | `prepare(order, event, metadata, state)` | `(StopTriggerDecision, next_state)` |
+| L2 replenishment | `replenishment_policy(update)` | `Quantity` consumption to retain |
 | Cash preparation | `cash_posting_model(fill, before, after)` | One `CashPosting` |
 | Fee preparation | `fee_model(fill, before, after)` | A sequence of `FeePosting`, or `None` |
 | Valuation | `valuation_provider(effective_at)` | One complete or explicitly incomplete `EquityObservation` |
@@ -60,6 +62,24 @@ native no-throw transaction contract. Python order-eligibility callback errors
 are converted to typed replay failures because that native callback is
 `noexcept`; other policy callback exceptions propagate through uncaptured
 replay.
+
+Custom stop-trigger policies declare one fixed `required_capability` and may
+provide `initial_state`. Their `prepare` callback receives owned order and
+event values, a `StopTriggerMetadata` value, and a deep copy of the last
+committed state. It returns a `StopTriggerDecision` plus the next state.
+OrvyQuant validates the decision and applies the native trigger transition
+before publishing the new state through a no-throw native move. A triggering
+observation cannot also fill the newly activated order. The declared
+capability must be present in `feed_capabilities` for the order's instrument;
+otherwise admission is rejected before assigning an order ID.
+
+`run_depth_accounted` and its capture form accept an optional
+`replenishment_policy(update)` callback. The owned `DepthReplenishmentInput`
+reports previous displayed size, prior simulated consumption, and the new
+displayed size. Return the amount of consumption to retain; native replay
+rejects values greater than prior consumption. A zero-size removal and a new
+level insertion bypass the callback. The built-in reset or carry-forward rule
+is used when no callback is supplied.
 
 ```python
 import orvyquant
