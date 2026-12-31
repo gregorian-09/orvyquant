@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -184,6 +185,40 @@ namespace {
             [[nodiscard]] orvyquant::Quantity operator()(
                     const orvyquant::DepthReplenishmentInput &input) const {
                 return nb::cast<orvyquant::Quantity>(policy_(nb::cast(input)));
+            }
+
+        private:
+            nb::object policy_;
+        };
+
+        /** @brief Converts a Python batch arbitration callback to the native no-throw contract. */
+        class IntentArbitratorAdapter {
+        public:
+            explicit IntentArbitratorAdapter(nb::object policy) : policy_{std::move(policy)} {
+                if (!nb::hasattr(policy_, "resolve") ||
+                    PyCallable_Check(policy_.attr("resolve").ptr()) == 0) {
+                    throw nb::type_error("arbitrator must provide callable resolve()");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Result<std::vector<std::size_t>,
+                                            orvyquant::IntentArbitrationError>
+            resolve(const std::span<const orvyquant::RiskCandidate> candidates,
+                    const std::span<const orvyquant::IntentConflictPair> conflicts) const noexcept {
+                using Outcome = orvyquant::Result<std::vector<std::size_t>,
+                                                  orvyquant::IntentArbitrationError>;
+                try {
+                    const auto candidate_values = std::vector<orvyquant::RiskCandidate>{
+                            candidates.begin(), candidates.end()};
+                    const auto conflict_values = std::vector<orvyquant::IntentConflictPair>{
+                            conflicts.begin(), conflicts.end()};
+                    const auto selected = policy_.attr("resolve")(
+                            nb::cast(candidate_values), nb::cast(conflict_values));
+                    return Outcome::success(nb::cast<std::vector<std::size_t>>(selected));
+                } catch (...) {
+                    PyErr_Clear();
+                    return Outcome::failure(orvyquant::IntentArbitrationError::PolicyFailure);
+                }
             }
 
         private:

@@ -84,6 +84,20 @@ class ReplayFeedOrderingPolicy(Protocol):
 
 
 @runtime_checkable
+class IntentArbitrator(Protocol):
+    """Select compatible candidate indices from one preflighted order batch.
+
+    ``resolve`` receives immutable risk candidates and declared conflict pairs.
+    It returns selected indices in the original candidate space. Native code
+    validates bounds, uniqueness, and conflict compatibility before admission.
+    Exceptions become a typed arbitration failure; they do not partially admit
+    candidates.
+    """
+
+    def resolve(self, candidates: Sequence[Any], conflicts: Sequence[Any]) -> Sequence[int]: ...
+
+
+@runtime_checkable
 class RunMetric(Protocol):
     """Evaluate one independently identified metric against an immutable run.
 

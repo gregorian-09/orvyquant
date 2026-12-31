@@ -162,6 +162,13 @@ source indices; OrvyQuant's generic default excludes every candidate on an
 edge and returns those decisions in the arbitration diagnostics. Selected
 admissions remain individually committed.
 
+An optional `IntentArbitrator` object can replace that generic decision. Its
+`resolve(candidates, conflicts)` method returns candidate indices in the input
+space. OrvyQuant checks the result for duplicate or out-of-range indices and
+rejects selections that include both sides of a declared conflict before any
+candidate is admitted. A raised exception or malformed result produces a
+typed arbitration failure without partially admitting the batch.
+
 Persistent position targets stay caller-owned. Python can construct a
 `PositionTargetKey`, choose an `ExecutionProfileId`, create a
 `TargetOrderCandidate` from an explicit order request and revision, then submit

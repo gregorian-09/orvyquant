@@ -490,6 +490,108 @@ class StrategyBindingTest(unittest.TestCase):
             len(strategy.conflicted_batch["arbitration"]["diagnostics"]), 2
         )
 
+    ## @brief Runs a Python arbitrator before native batch admission and validates its choice.
+    def test_strategy_uses_custom_batch_arbitrator(self):
+        timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(timestamp, orvyquant.Price.from_scaled_units(100), 7),
+                timestamp,
+            )
+        ]
+
+        class PickSecond:
+            def resolve(self, candidates, conflicts):
+                self.candidate_ids = [candidate.source_identity for candidate in candidates]
+                self.conflicts = [(pair.first, pair.second) for pair in conflicts]
+                return [1]
+
+        class Strategy:
+            def __init__(self):
+                self.batch = None
+
+            def on_event(self, event, context):
+                if event.payload_kind != "bar_open":
+                    return
+                timing = orvyquant.IntentTimes.make(context.now, context.now)
+                intents = [
+                    orvyquant.DirectOrderIntent(
+                        orvyquant.OrderSubmissionId(11, 4),
+                        timing,
+                        orvyquant.OrderRequest.market(
+                            7,
+                            orvyquant.OrderSide.BUY,
+                            orvyquant.Quantity.from_scaled_units(2),
+                        ),
+                    ),
+                    orvyquant.DirectOrderIntent(
+                        orvyquant.OrderSubmissionId(12, 4),
+                        timing,
+                        orvyquant.OrderRequest.market(
+                            8,
+                            orvyquant.OrderSide.SELL,
+                            orvyquant.Quantity.from_scaled_units(3),
+                        ),
+                    ),
+                ]
+                self.batch = context.submit_intent_batch(
+                    intents,
+                    conflicts=[orvyquant.IntentConflictPair(0, 1)],
+                    arbitrator=PickSecond(),
+                )
+
+        strategy = Strategy()
+        outcome = orvyquant.run_next_bar_open(events, strategy)
+
+        self.assertTrue(outcome.succeeded)
+        self.assertTrue(strategy.batch["succeeded"])
+        self.assertEqual(len(strategy.batch["submissions"]), 1)
+        self.assertEqual(strategy.batch["submissions"][0]["representative_index"], 1)
+        self.assertTrue(strategy.batch["submissions"][0]["result"].accepted)
+
+    ## @brief Converts a raised Python arbitration exception into a typed batch failure.
+    def test_strategy_arbitrator_exception_rejects_batch_without_partial_admission(self):
+        timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(timestamp, orvyquant.Price.from_scaled_units(100), 7),
+                timestamp,
+            )
+        ]
+
+        class BrokenArbitrator:
+            def resolve(self, candidates, conflicts):
+                raise RuntimeError("policy failure")
+
+        class Strategy:
+            def __init__(self):
+                self.batch = None
+
+            def on_event(self, event, context):
+                if event.payload_kind != "bar_open":
+                    return
+                timing = orvyquant.IntentTimes.make(context.now, context.now)
+                intent = orvyquant.DirectOrderIntent(
+                    orvyquant.OrderSubmissionId(13, 4),
+                    timing,
+                    orvyquant.OrderRequest.market(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(2),
+                    ),
+                )
+                self.batch = context.submit_intent_batch(
+                    [intent], arbitrator=BrokenArbitrator()
+                )
+
+        strategy = Strategy()
+        outcome = orvyquant.run_next_bar_open(events, strategy)
+
+        self.assertTrue(outcome.succeeded)
+        self.assertFalse(strategy.batch["succeeded"])
+        self.assertEqual(strategy.batch["error_kind"], "intent_arbitration")
+        self.assertEqual(strategy.batch["submissions"], [])
+
     ## @brief Filters strategy callbacks while replay itself still completes.
     def test_strategy_subscriptions_filter_callback_delivery(self):
         timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)

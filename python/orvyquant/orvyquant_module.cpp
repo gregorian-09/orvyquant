@@ -2040,7 +2040,8 @@ namespace {
         submit_intent_batch(
                 const std::vector<orvyquant::DirectOrderIntent> &intents,
                 const std::vector<std::vector<std::size_t>> &equivalent_groups,
-                const std::vector<orvyquant::IntentConflictPair> &conflicts) const {
+                const std::vector<orvyquant::IntentConflictPair> &conflicts,
+                const nb::object &arbitrator = nb::none()) const {
             check_active();
             if (state_->execution == nullptr) {
                 raise_runtime_error("intent batches can be submitted only during event callbacks");
@@ -2051,7 +2052,11 @@ namespace {
                 groups.push_back(orvyquant::IntentEquivalentCandidateGroup{
                         .candidate_indices = std::span<const std::size_t>{indices}});
             }
-            return state_->execution->submit_intent_batch(intents, groups, conflicts);
+            if (arbitrator.is_none()) {
+                return state_->execution->submit_intent_batch(intents, groups, conflicts);
+            }
+            policy_detail::IntentArbitratorAdapter adapter{nb::borrow<nb::object>(arbitrator)};
+            return state_->execution->submit_intent_batch(intents, groups, conflicts, adapter);
         }
 
         /** @brief Declares a shared-capacity OCO relationship for future members. */
@@ -4415,7 +4420,7 @@ NB_MODULE(orvyquant, module) {
                                                                                                                                                                                                                                                           cancel_key, submission_key,
                                                                                                                                                                                                                                                           orvyquant::OrderId{checked_python_unsigned_integer(old_order_id)},
                                                                                                                                                                                                                                                           request)); }, nb::arg("cancel_key"), nb::arg("submission_key"), nb::arg("old_order_id"), nb::arg("request"))
-            .def("submit_intent_batch", [](const PythonStrategyContext &context, const std::vector<orvyquant::DirectOrderIntent> &intents, const std::vector<std::vector<std::size_t>> &equivalent_groups, const std::vector<orvyquant::IntentConflictPair> &conflicts) { return intent_batch_outcome(context.submit_intent_batch(intents, equivalent_groups, conflicts)); }, nb::arg("intents"), nb::arg("equivalent_groups") = std::vector<std::vector<std::size_t>>{}, nb::arg("conflicts") = std::vector<orvyquant::IntentConflictPair>{})
+            .def("submit_intent_batch", [](const PythonStrategyContext &context, const std::vector<orvyquant::DirectOrderIntent> &intents, const std::vector<std::vector<std::size_t>> &equivalent_groups, const std::vector<orvyquant::IntentConflictPair> &conflicts, const nb::object &arbitrator) { return intent_batch_outcome(context.submit_intent_batch(intents, equivalent_groups, conflicts, arbitrator)); }, nb::arg("intents"), nb::arg("equivalent_groups") = std::vector<std::vector<std::size_t>>{}, nb::arg("conflicts") = std::vector<orvyquant::IntentConflictPair>{}, nb::arg("arbitrator") = nb::none())
             .def("create_oco_group", [](const PythonStrategyContext &context, const orvyquant::OcoGroupDefinition &definition) { return group_outcome(context.create_oco_group(definition)); }, nb::arg("definition"))
             .def("submit_oco_member", [](const PythonStrategyContext &context, const nb::int_ &group_id, const orvyquant::OrderSubmissionId key, const orvyquant::OrderRequest &request) { return submission_outcome(context.submit_oco_member(make_order_group_id(group_id), key, request)); }, nb::arg("group_id"), nb::arg("key"), nb::arg("request"))
             .def("create_bracket", [](const PythonStrategyContext &context, const orvyquant::BracketDefinition &definition) { return bracket_outcome(context.create_bracket(definition)); }, nb::arg("definition"))
