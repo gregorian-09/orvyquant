@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import sys
 import unittest
@@ -657,6 +658,286 @@ class StrategyBindingTest(unittest.TestCase):
             strategy.order_states,
             [orvyquant.OrderStatus.CANCELED, orvyquant.OrderStatus.CANCELED],
         )
+
+
+class AccountingBindingTest(unittest.TestCase):
+    ## @brief Runs one fill through Python cash/fee callbacks and the native ledger.
+    def test_accounted_replay_posts_cash_fee_and_position(self):
+        first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        fill_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(first_time, orvyquant.Price.from_scaled_units(10_200), 7),
+                first_time,
+            ),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(fill_time, orvyquant.Price.from_scaled_units(10_200), 7),
+                fill_time,
+            ),
+        ]
+
+        class Strategy:
+            ## @brief Submits one market order before the later opening event.
+            def on_event(self, event, context):
+                if (
+                    event.payload_kind == "bar_open"
+                    and event.bar_open_event().starts_at.unix_nanoseconds == 10
+                ):
+                    request = orvyquant.OrderRequest.market(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(3),
+                    )
+                    context.submit(orvyquant.OrderSubmissionId(1, 4), request)
+
+        ledger = orvyquant.PortfolioLedger()
+        opening_cash = orvyquant.Money.from_scaled_units(840, 1_000_000, 2)
+        self.assertTrue(ledger.open_cash_balance(opening_cash))
+        self.assertFalse(ledger.open_cash_balance(opening_cash))
+
+        def cash_posting_model(fill, _before, _after):
+            notional = -fill.price.scaled_units * fill.quantity.scaled_units
+            amount = orvyquant.Money.from_scaled_units(840, notional, 2)
+            return orvyquant.CashPosting.for_execution(
+                amount, fill.execution_id, fill.executed_at
+            )
+
+        def fee_model(fill, _before, _after):
+            fee = orvyquant.Money.from_scaled_units(840, 50, 2)
+            return [
+                orvyquant.FeePosting.for_order(
+                    fee, fill.executed_at, fill.order_id, 1
+                )
+            ]
+
+        outcome = orvyquant.run_next_bar_open_accounted(
+            events, Strategy(), ledger, cash_posting_model, fee_model
+        )
+
+        self.assertTrue(outcome.succeeded)
+        self.assertEqual(outcome.error_kind, "")
+        balance = ledger.cash(840)
+        self.assertIsNotNone(balance)
+        self.assertEqual(balance.scaled_units, 969_350)
+        positions = ledger.positions()
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0].instrument_id, 7)
+        self.assertEqual(positions[0].quantity.scaled_units, 3)
+        trades = ledger.posted_trades()
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades[0].fill.price.scaled_units, 10_200)
+        self.assertEqual(trades[0].cash_posting.amount.scaled_units, -30_600)
+        self.assertEqual(len(trades[0].fees), 1)
+        self.assertEqual(trades[0].fees[0].amount.scaled_units, 50)
+
+    ## @brief Rejects non-callable accounting policies before replay mutates a ledger.
+    def test_accounted_replay_requires_callable_models(self):
+        timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(timestamp, orvyquant.Price.from_scaled_units(100), 7),
+                timestamp,
+            )
+        ]
+        ledger = orvyquant.PortfolioLedger()
+        opening_cash = orvyquant.Money.from_scaled_units(840, 1_000, 2)
+        self.assertTrue(ledger.open_cash_balance(opening_cash))
+
+        class NotCallable:
+            ## @brief Represents an invalid user-provided accounting policy.
+            pass
+
+        with self.assertRaisesRegex(TypeError, "cash_posting_model must be callable"):
+            orvyquant.run_next_bar_open_accounted(
+                events, object(), ledger, NotCallable(), lambda *_: []
+            )
+
+        balance = ledger.cash(840)
+        self.assertIsNotNone(balance)
+        self.assertEqual(balance.scaled_units, 1_000)
+        self.assertEqual(ledger.posted_trades(), [])
+
+    ## @brief Sweeps a selected L2 level and posts its fill through the same ledger.
+    def test_depth_replay_routes_and_accounts_visible_levels(self):
+        snapshot_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        order_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        feed = orvyquant.ReplayFeed()
+        feed.append_depth_snapshot(
+            snapshot_time,
+            snapshot_time,
+            7,
+            3,
+            [
+                orvyquant.DepthLevel(
+                    orvyquant.Price.from_scaled_units(10_100),
+                    orvyquant.Quantity.from_scaled_units(5),
+                )
+            ],
+            [
+                orvyquant.DepthLevel(
+                    orvyquant.Price.from_scaled_units(10_200),
+                    orvyquant.Quantity.from_scaled_units(4),
+                )
+            ],
+        )
+        feed.append(
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(order_time, orvyquant.Price.from_scaled_units(10_150), 7),
+                order_time,
+            )
+        )
+
+        class Strategy:
+            ## @brief Places a buy after the snapshot has become visible to replay.
+            def on_event(self, event, context):
+                if event.payload_kind == "bar_open":
+                    request = orvyquant.OrderRequest.market(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(3),
+                    )
+                    context.submit(orvyquant.OrderSubmissionId(1, 4), request)
+
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(
+            ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2))
+        )
+
+        def cash_posting_model(fill, _before, _after):
+            amount = orvyquant.Money.from_scaled_units(
+                840, -fill.price.scaled_units * fill.quantity.scaled_units, 2
+            )
+            return orvyquant.CashPosting.for_execution(
+                amount, fill.execution_id, fill.executed_at
+            )
+
+        outcome = orvyquant.run_depth_accounted(
+            feed,
+            Strategy(),
+            ledger,
+            lambda _order: 3,
+            cash_posting_model,
+            lambda _fill, _before, _after: [],
+            orvyquant.DepthReplenishmentRule.RESET,
+            orvyquant.QuoteQualityAction.STOP_REPLAY,
+        )
+
+        self.assertTrue(outcome.succeeded)
+        self.assertEqual(len(ledger.posted_trades()), 1)
+        trade = ledger.posted_trades()[0]
+        self.assertEqual(trade.fill.price.scaled_units, 10_200)
+        self.assertEqual(trade.fill.quantity.scaled_units, 3)
+        self.assertEqual(trade.fill.executed_at.unix_nanoseconds, 20)
+        self.assertEqual(ledger.cash(840).scaled_units, 969_400)
+
+    ## @brief Captures a canonical result with opening equity, metrics, and JSON.
+    def test_accounted_capture_exposes_result_metrics_and_report(self):
+        first_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        fill_time = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        events = [
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(first_time, orvyquant.Price.from_scaled_units(10_200), 7),
+                first_time,
+            ),
+            orvyquant.ReplayEvent.from_bar_open_event(
+                orvyquant.BarOpenEvent(fill_time, orvyquant.Price.from_scaled_units(10_200), 7),
+                fill_time,
+            ),
+        ]
+
+        class Strategy:
+            ## @brief Submits one order before its later bar-open execution.
+            def on_event(self, event, context):
+                if (
+                    event.payload_kind == "bar_open"
+                    and event.bar_open_event().starts_at.unix_nanoseconds == 10
+                ):
+                    request = orvyquant.OrderRequest.market(
+                        7,
+                        orvyquant.OrderSide.BUY,
+                        orvyquant.Quantity.from_scaled_units(3),
+                    )
+                    context.submit(orvyquant.OrderSubmissionId(1, 4), request)
+
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(
+            ledger.register_scale_metadata(7, 840, 2, 1, 0, first_time, first_time)
+        )
+        self.assertTrue(
+            ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2))
+        )
+
+        def cash_posting_model(fill, _before, _after):
+            amount = orvyquant.Money.from_scaled_units(
+                840, -fill.price.scaled_units * fill.quantity.scaled_units, 2
+            )
+            return orvyquant.CashPosting.for_execution(
+                amount, fill.execution_id, fill.executed_at
+            )
+
+        def valuation_provider(effective_at):
+            amount = ledger.cash(840)
+            component = orvyquant.EquityObservationComponent(
+                orvyquant.EquityComponentKind.CASH, 840, None, amount, amount
+            )
+            return orvyquant.EquityObservation(
+                effective_at,
+                orvyquant.EquityObservationStatus.COMPLETE,
+                amount,
+                [component],
+            )
+
+        metadata = orvyquant.RunMetadata(
+            1,
+            "python-capture-1",
+            "0.1.0",
+            first_time,
+            fill_time,
+            840,
+            orvyquant.ResultComponentDescriptor("python-strategy", "1"),
+        )
+        captured = orvyquant.run_next_bar_open_accounted_capture(
+            events,
+            Strategy(),
+            ledger,
+            cash_posting_model,
+            lambda _fill, _before, _after: [],
+            valuation_provider,
+            metadata,
+            orvyquant.ObservationSchedule.every_effective_timestamp(),
+        )
+
+        self.assertTrue(captured.captured)
+        self.assertEqual(captured.error_kind, "")
+        self.assertIsNotNone(captured.result)
+        result = captured.result
+        self.assertEqual(result.completion, "completed")
+        self.assertEqual(result.capture_status, "complete")
+        self.assertEqual(result.accounting_capture_status, "complete")
+        self.assertEqual(result.metadata.run_id, "python-capture-1")
+        self.assertEqual(
+            result.metadata.observation_schedule.name,
+            "orvyquant.every-effective-timestamp",
+        )
+        self.assertEqual(result.initial_equity.reporting_equity.scaled_units, 1_000_000)
+        self.assertEqual(result.observation_count, 2)
+        self.assertEqual(result.observations[0].effective_at.unix_nanoseconds, 10)
+        self.assertEqual(result.observations[0].reporting_equity.scaled_units, 1_000_000)
+        self.assertEqual(result.observations[1].effective_at.unix_nanoseconds, 20)
+        self.assertEqual(result.observations[1].reporting_equity.scaled_units, 969_400)
+        metrics = result.calculate_metrics()
+        self.assertEqual(metrics["starting_equity"]["status"], "valid")
+        self.assertEqual(metrics["ending_equity"]["value"].scaled_units, 969_400)
+        self.assertEqual(metrics["equity_change"]["value"].scaled_units, -30_600)
+        self.assertIn("python-capture-1", result.terminal_summary())
+        report = json.loads(result.to_json())
+        self.assertEqual(report["run"]["run_id"], "python-capture-1")
+        self.assertEqual(report["outcome"]["completion"], "completed")
+
+        interval_schedule = orvyquant.ObservationSchedule.interval(5, first_time)
+        self.assertIsNotNone(interval_schedule)
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            orvyquant.ObservationSchedule.interval(0, first_time)
 
 
 if __name__ == "__main__":

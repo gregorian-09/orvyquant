@@ -3,10 +3,14 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,8 +18,13 @@
 #include <variant>
 #include <vector>
 
+#include "orvyquant/domain/headers/accounting/cash_posting.hpp"
+#include "orvyquant/domain/headers/accounting/fee_model_event.hpp"
+#include "orvyquant/domain/headers/accounting/fee_posting.hpp"
 #include "orvyquant/domain/headers/accounting/money.hpp"
+#include "orvyquant/domain/headers/accounting/portfolio_ledger.hpp"
 #include "orvyquant/domain/headers/accounting/position.hpp"
+#include "orvyquant/domain/headers/execution/depth_replenishment.hpp"
 #include "orvyquant/domain/headers/execution/next_bar_open.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_at_touch.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_midpoint.hpp"
@@ -28,7 +37,13 @@
 #include "orvyquant/domain/headers/orders/order_submission_id.hpp"
 #include "orvyquant/domain/headers/replay/replay_event.hpp"
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
+#include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
+#include "orvyquant/domain/headers/results/observation_schedule.hpp"
+#include "orvyquant/domain/headers/results/run_metric_evaluation.hpp"
+#include "orvyquant/domain/headers/results/run_result_report.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
+#include "orvyquant/engine/headers/depth_accounting_replay.hpp"
+#include "orvyquant/engine/headers/lifecycle_models/built_in_instrument_lifecycle_model.hpp"
 
 namespace nb = nanobind;
 
@@ -303,6 +318,11 @@ namespace {
         /** @brief Returns the number of envelopes currently owned by the feed. */
         [[nodiscard]] std::size_t size() const noexcept { return events_.size(); }
 
+        /** @brief Borrows stored envelopes while this feed's replay guard is active. */
+        [[nodiscard]] const std::vector<orvyquant::ReplayEvent> &events() const noexcept {
+            return events_;
+        }
+
         /** @brief Begins read-only iteration for the C++ replay range contract. */
         [[nodiscard]] auto begin() const noexcept { return events_.begin(); }
 
@@ -444,6 +464,607 @@ namespace {
         }
         return result.value();
     }
+
+    /** @brief Converts a Python currency ID to its checked domain representation. */
+    orvyquant::CurrencyId currency_id_value(const nb::int_ &value) {
+        const auto id = checked_python_unsigned_integer(value);
+        if (id > std::numeric_limits<std::uint32_t>::max()) {
+            throw nb::value_error("currency_id must fit an unsigned 32-bit value");
+        }
+        return orvyquant::CurrencyId{static_cast<std::uint32_t>(id)};
+    }
+
+    /** @brief Constructs exact money only when currency, signed units, and scale are valid. */
+    orvyquant::Money make_money(const nb::int_ &currency_id, const nb::int_ &units,
+                                const nb::int_ &decimal_places) {
+        const auto scale = checked_python_integer(decimal_places);
+        const auto money = orvyquant::Money::from_scaled_units(
+                currency_id_value(currency_id), checked_python_integer(units), scale);
+        if (!money) {
+            throw nb::value_error("money units or decimal scale are out of range");
+        }
+        return *money;
+    }
+
+    /** @brief Links one Python-authored cash movement to its execution. */
+    orvyquant::CashPosting make_execution_cash_posting(
+            const orvyquant::Money &amount, const nb::int_ &execution_id,
+            const orvyquant::MarketTimestamp posting_time) {
+        const auto id = checked_python_unsigned_integer(execution_id);
+        if (id == 0) {
+            throw nb::value_error("execution_id must be positive");
+        }
+        return orvyquant::CashPosting{.amount = amount,
+                                      .source = orvyquant::ExecutionId{id},
+                                      .posting_time = posting_time};
+    }
+
+    /** @brief Links a Python-authored fee to one accepted order. */
+    orvyquant::FeePosting make_order_fee_posting(
+            const orvyquant::Money &amount, const orvyquant::MarketTimestamp posting_time,
+            const nb::int_ &order_id, const nb::int_ &category_id) {
+        const auto order = checked_python_unsigned_integer(order_id);
+        const auto category = checked_python_unsigned_integer(category_id);
+        if (order == 0 || category > std::numeric_limits<std::uint32_t>::max()) {
+            throw nb::value_error("order_id must be positive and category_id must fit uint32");
+        }
+        return orvyquant::FeePosting{
+                .amount = amount,
+                .posting_time = posting_time,
+                .attribution = orvyquant::OrderId{order},
+                .category_id = orvyquant::FeeCategoryId{static_cast<std::uint32_t>(category)}};
+    }
+
+    /** @brief Invokes a pure Python cash model during fill preparation. */
+    class PythonCashPostingModel {
+    public:
+        explicit PythonCashPostingModel(nb::object callback) : callback_{std::move(callback)} {
+            if (PyCallable_Check(callback_.ptr()) == 0) {
+                throw nb::type_error("cash_posting_model must be callable");
+            }
+        }
+
+        [[nodiscard]] orvyquant::CashPosting operator()(
+                const orvyquant::Fill &fill, const orvyquant::WorkingOrder &before,
+                const orvyquant::WorkingOrder &after) const {
+            return nb::cast<orvyquant::CashPosting>(callback_(fill, before, after));
+        }
+
+    private:
+        nb::object callback_;
+    };
+
+    /**
+     * @brief Adapts a stateless Python fee callback to the transactional C++ fee contract.
+     * @note `prepare()` must be deterministic and must not mutate policy state. The
+     *       adapter's no-throw `commit()` intentionally has no Python callback.
+     */
+    class PythonFeePostingModel {
+    public:
+        struct Proposal {
+            std::vector<orvyquant::FeePosting> fees;
+
+            [[nodiscard]] const std::vector<orvyquant::FeePosting> &postings() const noexcept {
+                return fees;
+            }
+        };
+
+        explicit PythonFeePostingModel(nb::object callback) : callback_{std::move(callback)} {
+            if (PyCallable_Check(callback_.ptr()) == 0) {
+                throw nb::type_error("fee_model must be callable");
+            }
+        }
+
+        [[nodiscard]] Proposal prepare(const orvyquant::FeeModelEvent &event) const {
+            const auto result = callback_(event.fill, event.order_before, event.order_after);
+            if (result.is_none()) {
+                return {};
+            }
+            return Proposal{.fees = nb::cast<std::vector<orvyquant::FeePosting>>(result)};
+        }
+
+        static void commit(Proposal &&) noexcept {}
+
+    private:
+        nb::object callback_;
+    };
+
+    /** @brief Adapts a Python order callback to an instrument-local L2 book route. */
+    class PythonDepthOrderRouter {
+    public:
+        explicit PythonDepthOrderRouter(nb::object callback) : callback_{std::move(callback)} {
+            if (PyCallable_Check(callback_.ptr()) == 0) {
+                throw nb::type_error("book_router must be callable");
+            }
+        }
+
+        [[nodiscard]] std::optional<orvyquant::BookId>
+        operator()(const orvyquant::WorkingOrder &order) const {
+            const auto selected = callback_(order);
+            if (selected.is_none()) {
+                return std::nullopt;
+            }
+            if (!nb::isinstance<nb::int_>(selected) || nb::isinstance<nb::bool_>(selected)) {
+                throw nb::type_error("book_router must return an integer or None");
+            }
+            return orvyquant::BookId{book_id_value(nb::cast<nb::int_>(selected))};
+        }
+
+    private:
+        nb::object callback_;
+    };
+
+    /// @brief Built-in L2 displayed-liquidity behavior selected by Python callers.
+    enum class PythonDepthReplenishmentRule : std::uint8_t { Reset,
+                                                             CarryForward };
+
+    /** @brief Copies the account facts needed by Python after an accounted replay. */
+    struct PythonPostedTrade {
+        orvyquant::Fill fill;
+        orvyquant::CashPosting cash_posting;
+        std::vector<orvyquant::FeePosting> fees;
+        std::uint64_t accounting_sequence{};
+    };
+
+    /** @brief Calls the user-supplied, read-only Python valuation provider. */
+    class PythonEquityObservationProvider {
+    public:
+        explicit PythonEquityObservationProvider(nb::object callback)
+            : callback_{std::move(callback)} {
+            if (PyCallable_Check(callback_.ptr()) == 0) {
+                throw nb::type_error("valuation_provider must be callable");
+            }
+        }
+
+        [[nodiscard]] orvyquant::EquityObservation
+        observe(const orvyquant::MarketTimestamp effective_at) const {
+            return nb::cast<orvyquant::EquityObservation>(callback_(effective_at));
+        }
+
+    private:
+        nb::object callback_;
+    };
+
+    /** @brief Owns a validated built-in observation schedule selected by Python. */
+    class PythonObservationSchedule {
+    public:
+        using Schedule = std::variant<orvyquant::FinalOnlyObservationSchedule,
+                                      orvyquant::EveryEffectiveTimestampObservationSchedule,
+                                      orvyquant::IntervalObservationSchedule>;
+
+        [[nodiscard]] static PythonObservationSchedule final_only() {
+            return PythonObservationSchedule{orvyquant::FinalOnlyObservationSchedule{}};
+        }
+
+        [[nodiscard]] static PythonObservationSchedule every_effective_timestamp() {
+            return PythonObservationSchedule{
+                    orvyquant::EveryEffectiveTimestampObservationSchedule{}};
+        }
+
+        [[nodiscard]] static PythonObservationSchedule interval(
+                const std::chrono::nanoseconds interval, const orvyquant::MarketTimestamp anchor) {
+            auto schedule = orvyquant::IntervalObservationSchedule::from_interval(interval, anchor);
+            if (!schedule) {
+                throw nb::value_error("observation interval must be positive");
+            }
+            return PythonObservationSchedule{std::move(*schedule)};
+        }
+
+        [[nodiscard]] const Schedule &value() const noexcept { return schedule_; }
+
+    private:
+        explicit PythonObservationSchedule(Schedule schedule) : schedule_{std::move(schedule)} {}
+
+        Schedule schedule_;
+    };
+
+    /** @brief Associates one instrument identity with its explicit fixed tick grid. */
+    struct PythonInstrumentTickSize {
+        orvyquant::InstrumentId instrument_id;
+        orvyquant::TickSize tick_size;
+    };
+
+    /** @brief Converts optional Python nanoseconds to a checked nonnegative age. */
+    std::optional<std::chrono::nanoseconds> maximum_quote_age(nb::handle age_nanoseconds);
+
+    /** @brief Names one metric status for its stable Python representation. */
+    std::string_view metric_status_name(const orvyquant::MetricStatus status) noexcept {
+        switch (status) {
+        case orvyquant::MetricStatus::Valid:
+            return "valid";
+        case orvyquant::MetricStatus::Incomplete:
+            return "incomplete";
+        case orvyquant::MetricStatus::InsufficientInput:
+            return "insufficient_input";
+        case orvyquant::MetricStatus::NotApplicable:
+            return "not_applicable";
+        case orvyquant::MetricStatus::Failed:
+            return "failed";
+        }
+        return "unknown";
+    }
+
+    /** @brief Converts the built-in drawdown payload without losing timestamps. */
+    nb::object metric_value_object(const orvyquant::DrawdownSummary &value) {
+        auto output = nb::dict();
+        set_python_dict_item(output, "maximum_amount", nb::cast(value.maximum_amount));
+        set_python_dict_item(output, "maximum_percent",
+                             value.maximum_percent ? nb::cast(*value.maximum_percent)
+                                                   : nb::none());
+        set_python_dict_item(output, "peak_at_ns",
+                             value.peak_at.time_since_epoch().count());
+        set_python_dict_item(output, "trough_at_ns",
+                             value.trough_at.time_since_epoch().count());
+        set_python_dict_item(output, "recovered_at_ns",
+                             value.recovered_at
+                                     ? nb::cast(value.recovered_at->time_since_epoch().count())
+                                     : nb::none());
+        set_python_dict_item(output, "duration_ns", value.duration.count());
+        set_python_dict_item(output, "longest_duration_ns", value.longest_duration.count());
+        set_python_dict_item(output, "has_drawdown", value.has_drawdown);
+        return std::move(output);
+    }
+
+    /** @brief Converts a currency cash-change series into explicit-money dictionaries. */
+    nb::object metric_value_object(const std::vector<orvyquant::RunCashChange> &values) {
+        auto output = nb::list();
+        for (const auto &value : values) {
+            auto entry = nb::dict();
+            set_python_dict_item(entry, "currency_id",
+                                 static_cast<std::uint32_t>(value.currency_id));
+            set_python_dict_item(entry, "opening", nb::cast(value.opening));
+            set_python_dict_item(entry, "ending", nb::cast(value.ending));
+            set_python_dict_item(entry, "change", nb::cast(value.change));
+            output.append(std::move(entry));
+        }
+        return std::move(output);
+    }
+
+    /** @brief Converts source-currency P&L contributions into explicit-money dictionaries. */
+    nb::object metric_value_object(const std::vector<orvyquant::RunCurrencyPnl> &values) {
+        auto output = nb::list();
+        for (const auto &value : values) {
+            auto entry = nb::dict();
+            set_python_dict_item(entry, "source_currency_id",
+                                 static_cast<std::uint32_t>(value.source_currency));
+            set_python_dict_item(entry, "reporting_change", nb::cast(value.reporting_change));
+            output.append(std::move(entry));
+        }
+        return std::move(output);
+    }
+
+    /** @brief Converts net fees grouped by their source currency. */
+    nb::object metric_value_object(const std::vector<orvyquant::RunFeeByCurrency> &values) {
+        auto output = nb::list();
+        for (const auto &value : values) {
+            auto entry = nb::dict();
+            set_python_dict_item(entry, "currency_id",
+                                 static_cast<std::uint32_t>(value.currency_id));
+            set_python_dict_item(entry, "net_amount", nb::cast(value.net_amount));
+            output.append(std::move(entry));
+        }
+        return std::move(output);
+    }
+
+    /** @brief Converts the committed-activity count bundle to a Python dictionary. */
+    nb::object metric_value_object(const orvyquant::RunActivitySummary &value) {
+        auto output = nb::dict();
+        set_python_dict_item(output, "accepted_orders", value.accepted_orders);
+        set_python_dict_item(output, "executions", value.executions);
+        set_python_dict_item(output, "position_changes", value.position_changes);
+        set_python_dict_item(output, "execution_fee_postings", value.execution_fee_postings);
+        set_python_dict_item(output, "lifecycle_fee_postings", value.lifecycle_fee_postings);
+        set_python_dict_item(output, "lifecycle_events", value.lifecycle_events);
+        set_python_dict_item(output, "cash_transfers", value.cash_transfers);
+        return std::move(output);
+    }
+
+    /** @brief Converts run and capture completeness flags to a Python dictionary. */
+    nb::object metric_value_object(const orvyquant::RunCompletenessSummary &value) {
+        auto output = nb::dict();
+        set_python_dict_item(output, "completion",
+                             value.completion == orvyquant::SimulationCompletion::Completed
+                                     ? "completed"
+                                     : "aborted");
+        set_python_dict_item(output, "capture",
+                             value.capture == orvyquant::RunCaptureStatus::Complete
+                                     ? "complete"
+                                     : "incomplete");
+        set_python_dict_item(output, "accounting_capture",
+                             value.accounting ==
+                                             orvyquant::RunAccountingCaptureStatus::Complete
+                                     ? "complete"
+                             : value.accounting ==
+                                             orvyquant::RunAccountingCaptureStatus::Incomplete
+                                     ? "incomplete"
+                                     : "not_provided");
+        set_python_dict_item(output, "observations", value.observations);
+        set_python_dict_item(output, "incomplete_observations",
+                             value.incomplete_observations);
+        set_python_dict_item(output, "diagnostics", value.diagnostics);
+        set_python_dict_item(output, "opening_observation_present",
+                             value.opening_observation_present);
+        set_python_dict_item(output, "opening_observation_complete",
+                             value.opening_observation_complete);
+        return std::move(output);
+    }
+
+    template <typename Value>
+    nb::object metric_value_object(const Value &value) {
+        if constexpr (std::same_as<Value, double>) {
+            return nb::float_(value);
+        } else {
+            return nb::cast(value);
+        }
+    }
+
+    /** @brief Converts a typed metric result while retaining status and diagnostics. */
+    template <typename Value>
+    nb::dict metric_result_object(const orvyquant::MetricResult<Value> &metric) {
+        auto output = nb::dict();
+        set_python_dict_item(output, "name", metric.identity.name);
+        set_python_dict_item(output, "version", metric.identity.version);
+        set_python_dict_item(output, "status",
+                             std::string{metric_status_name(metric.status)});
+        set_python_dict_item(output, "value",
+                             metric.value ? metric_value_object(*metric.value) : nb::none());
+        auto diagnostics = nb::list();
+        for (const auto &diagnostic : metric.diagnostics) {
+            auto entry = nb::dict();
+            set_python_dict_item(entry, "code", diagnostic.code);
+            set_python_dict_item(entry, "message", diagnostic.message);
+            diagnostics.append(std::move(entry));
+        }
+        set_python_dict_item(output, "diagnostics", std::move(diagnostics));
+        return output;
+    }
+
+    /** @brief Owns the canonical C++ result and exposes reports and built-in metrics. */
+    class PythonRunResult {
+    public:
+        PythonRunResult(orvyquant::RunResult<> result, std::string replay_error)
+            : result_{std::move(result)}, replay_error_{std::move(replay_error)} {}
+        PythonRunResult(const PythonRunResult &) = delete;
+        PythonRunResult &operator=(const PythonRunResult &) = delete;
+        PythonRunResult(PythonRunResult &&) noexcept = default;
+        PythonRunResult &operator=(PythonRunResult &&) noexcept = default;
+
+        [[nodiscard]] const orvyquant::RunMetadata &metadata() const noexcept {
+            return result_.metadata;
+        }
+
+        [[nodiscard]] std::string completion() const {
+            return result_.completion == orvyquant::SimulationCompletion::Completed
+                           ? "completed"
+                           : "aborted";
+        }
+
+        [[nodiscard]] const std::string &replay_error() const noexcept {
+            return replay_error_;
+        }
+
+        [[nodiscard]] std::size_t observation_count() const noexcept {
+            return result_.observations.size();
+        }
+
+        [[nodiscard]] const std::vector<orvyquant::EquityObservation> &observations() const noexcept {
+            return result_.observations;
+        }
+
+        [[nodiscard]] const std::optional<orvyquant::EquityObservation> &initial_equity() const noexcept {
+            return result_.initial_equity;
+        }
+
+        [[nodiscard]] std::string capture_status() const {
+            return result_.capture_status == orvyquant::RunCaptureStatus::Complete
+                           ? "complete"
+                           : "incomplete";
+        }
+
+        [[nodiscard]] std::string accounting_capture_status() const {
+            switch (result_.accounting_capture) {
+            case orvyquant::RunAccountingCaptureStatus::NotProvided:
+                return "not_provided";
+            case orvyquant::RunAccountingCaptureStatus::Complete:
+                return "complete";
+            case orvyquant::RunAccountingCaptureStatus::Incomplete:
+                return "incomplete";
+            }
+            return "unknown";
+        }
+
+        [[nodiscard]] nb::object failure() const {
+            if (!result_.failure) {
+                return nb::none();
+            }
+            auto output = nb::dict();
+            set_python_dict_item(output, "event_index", result_.failure->event_index);
+            set_python_dict_item(output, "effective_at", nb::cast(result_.failure->effective_at));
+            set_python_dict_item(output, "callback", result_.failure->callback);
+            set_python_dict_item(output, "diagnostic", result_.failure->diagnostic);
+            return std::move(output);
+        }
+
+        [[nodiscard]] std::string json() const {
+            const orvyquant::RunResultView<> view{result_};
+            return orvyquant::run_result_json(view);
+        }
+
+        [[nodiscard]] std::string terminal_summary() const {
+            const orvyquant::RunResultView<> view{result_};
+            return orvyquant::run_result_terminal_summary(view);
+        }
+
+        [[nodiscard]] nb::dict calculate_metrics(
+                const std::vector<double> &risk_free_returns,
+                const std::vector<double> &target_returns) const {
+            const orvyquant::RunResultView<> view{result_};
+            const orvyquant::PeriodicMetricInputs inputs{
+                    .risk_free_returns = risk_free_returns,
+                    .target_returns = target_returns};
+            const auto metrics = orvyquant::calculate_run_metrics(view, inputs);
+            auto output = nb::dict();
+            set_python_dict_item(output, "starting_equity",
+                                 metric_result_object(metrics.starting_equity));
+            set_python_dict_item(output, "ending_equity",
+                                 metric_result_object(metrics.ending_equity));
+            set_python_dict_item(output, "equity_change",
+                                 metric_result_object(metrics.equity_change));
+            set_python_dict_item(output, "net_pnl", metric_result_object(metrics.net_pnl));
+            set_python_dict_item(output, "cumulative_return",
+                                 metric_result_object(metrics.cumulative_return));
+            set_python_dict_item(output, "drawdown", metric_result_object(metrics.drawdown));
+            set_python_dict_item(output, "periodic_volatility",
+                                 metric_result_object(metrics.periodic_volatility));
+            set_python_dict_item(output, "periodic_sharpe",
+                                 metric_result_object(metrics.periodic_sharpe));
+            set_python_dict_item(output, "periodic_sortino",
+                                 metric_result_object(metrics.periodic_sortino));
+            set_python_dict_item(output, "cash_by_currency",
+                                 metric_result_object(metrics.cash_by_currency));
+            set_python_dict_item(output, "pnl_by_source_currency",
+                                 metric_result_object(metrics.pnl_by_source_currency));
+            set_python_dict_item(output, "fees_by_currency",
+                                 metric_result_object(metrics.fees_by_currency));
+            set_python_dict_item(output, "activity", metric_result_object(metrics.activity));
+            set_python_dict_item(output, "completeness",
+                                 metric_result_object(metrics.completeness));
+            return output;
+        }
+
+    private:
+        orvyquant::RunResult<> result_;
+        std::string replay_error_;
+    };
+
+    /** @brief Separates capture setup failure from a completed or aborted run result. */
+    struct PythonRunCaptureOutcome {
+        bool captured{};
+        std::string error_kind;
+        std::optional<PythonRunResult> result;
+    };
+
+    /**
+     * @brief Python-owned ledger whose committed state survives replay errors.
+     * @note Access and mutation remain on the creating Python thread, matching
+     *       the native ledger's single-owner contract.
+     */
+    class PythonPortfolioLedger {
+    public:
+        PythonPortfolioLedger() = default;
+        PythonPortfolioLedger(const PythonPortfolioLedger &) = delete;
+        PythonPortfolioLedger &operator=(const PythonPortfolioLedger &) = delete;
+        PythonPortfolioLedger(PythonPortfolioLedger &&) = delete;
+        PythonPortfolioLedger &operator=(PythonPortfolioLedger &&) = delete;
+
+        [[nodiscard]] bool open_cash_balance(const orvyquant::Money opening) {
+            return ledger_.open_cash_balance(opening);
+        }
+
+        /** @brief Adds scale-only terms used by validation and result serialization.
+         * @param instrument_id Caller-mapped stable instrument ID.
+         * @param pricing_currency_id Currency used by normalized instrument prices.
+         * @param price_decimal_places Decimal scale used by normalized prices.
+         * @param quantity_unit_id Caller-mapped meaning of one normalized unit.
+         * @param quantity_decimal_places Decimal scale used by normalized quantities.
+         * @param effective_at First time these terms apply.
+         * @param known_at First time these terms are available to replay.
+         * @return False when another version already uses this instrument ID.
+         * This records scale metadata with a custom family key; it does not
+         * provide stock, futures, option, or FX lifecycle behavior.
+         */
+        [[nodiscard]] bool register_scale_metadata(
+                const nb::int_ &instrument_id, const nb::int_ &pricing_currency_id,
+                const nb::int_ &price_decimal_places, const nb::int_ &quantity_unit_id,
+                const nb::int_ &quantity_decimal_places,
+                const orvyquant::MarketTimestamp effective_at,
+                const orvyquant::MarketTimestamp known_at) {
+            const auto price_scale = make_price_scale(price_decimal_places);
+            const auto quantity_scale = checked_python_unsigned_integer(quantity_decimal_places);
+            if (quantity_scale > orvyquant::max_quantity_decimal_places) {
+                throw nb::value_error("quantity_decimal_places must be between 0 and 18");
+            }
+            const orvyquant::InstrumentId instrument{
+                    instrument_id_value(instrument_id)};
+            const auto currency = currency_id_value(pricing_currency_id);
+            const auto unit = checked_python_unsigned_integer(quantity_unit_id);
+            if (unit > std::numeric_limits<std::uint32_t>::max()) {
+                throw nb::value_error("quantity_unit_id must fit an unsigned 32-bit value");
+            }
+            const auto inserted = terms_.insert(orvyquant::InstrumentTermsRevision{
+                    .terms = {.instrument_id = instrument,
+                              .asset_class = orvyquant::AssetClass::Other,
+                              .pricing_currency_id = currency,
+                              .price_scale = price_scale,
+                              .quantity_unit_id =
+                                      orvyquant::QuantityUnitId{static_cast<std::uint32_t>(unit)},
+                              .quantity_decimal_places =
+                                      static_cast<std::uint8_t>(quantity_scale)},
+                    .family_terms = orvyquant::CustomInstrumentTerms{
+                            .family_key = "python.scale-only",
+                            .normalized_metadata = ""},
+                    .version = 1,
+                    .known_at = known_at,
+                    .effective_at = effective_at});
+            return inserted.has_value();
+        }
+
+        [[nodiscard]] std::optional<orvyquant::Money> cash(
+                const nb::int_ &currency_id) const {
+            return ledger_.cash(currency_id_value(currency_id));
+        }
+
+        [[nodiscard]] std::vector<orvyquant::Money> cash_balances() const {
+            std::vector<orvyquant::Money> balances;
+            if (!ledger_.visit_cash_balances(
+                        [&balances](const orvyquant::CurrencyId &, const orvyquant::Money amount) {
+                            balances.push_back(amount);
+                        })) {
+                raise_runtime_error("ledger access must occur on its owner thread");
+            }
+            return balances;
+        }
+
+        [[nodiscard]] std::vector<orvyquant::Position> positions() const {
+            std::vector<orvyquant::Position> values;
+            if (!ledger_.visit_positions(
+                        [&values](const orvyquant::InstrumentId &, const orvyquant::Position &position) {
+                            values.push_back(position);
+                        })) {
+                raise_runtime_error("ledger access must occur on its owner thread");
+            }
+            return values;
+        }
+
+        [[nodiscard]] std::vector<PythonPostedTrade> posted_trades() const {
+            std::vector<PythonPostedTrade> values;
+            if (!ledger_.visit_posted_trades(
+                        [&values](const orvyquant::Fill &fill,
+                                  const orvyquant::CashPosting &cash_posting,
+                                  const std::span<const orvyquant::FeePosting> fees,
+                                  const std::uint64_t sequence) {
+                            values.push_back(PythonPostedTrade{
+                                    .fill = fill,
+                                    .cash_posting = cash_posting,
+                                    .fees = std::vector<orvyquant::FeePosting>(fees.begin(),
+                                                                               fees.end()),
+                                    .accounting_sequence = sequence});
+                        })) {
+                raise_runtime_error("ledger access must occur on its owner thread");
+            }
+            return values;
+        }
+
+        [[nodiscard]] orvyquant::PortfolioLedger &native() noexcept { return ledger_; }
+
+        [[nodiscard]] const orvyquant::InstrumentTermsCatalog &terms() const noexcept {
+            return terms_;
+        }
+
+    private:
+        orvyquant::PortfolioLedger ledger_;
+        orvyquant::InstrumentTermsCatalog terms_;
+    };
 
     /**
      * @brief Holds a borrowed C++ context only while its Python callback is active.
@@ -772,8 +1393,11 @@ namespace {
             return "stop_trigger";
         } else if constexpr (std::same_as<Error, orvyquant::ReportDeliveryDiagnostic>) {
             return "report_delivery";
-        } else {
+        } else if constexpr (std::same_as<Error,
+                                          orvyquant::StrategyInputRequirementDiagnostic>) {
             return "strategy_input_requirement";
+        } else {
+            return "replay_error";
         }
     }
 
@@ -824,6 +1448,165 @@ namespace {
                             return execution_error_kind(error);
                         },
                         result.error())}};
+    }
+
+    /** @brief Maps accounting-specific error alternatives without hiding execution errors. */
+    template <typename Error>
+    std::string_view accounting_error_kind(const Error &error) {
+        if constexpr (std::same_as<Error, orvyquant::TradePostingError>) {
+            return "trade_posting";
+        } else if constexpr (std::same_as<Error, orvyquant::LifecycleReplayError>) {
+            return "instrument_lifecycle";
+        } else if constexpr (std::same_as<Error, orvyquant::CapitalPolicyDiagnostic>) {
+            return "capital_policy";
+        } else if constexpr (std::same_as<Error, orvyquant::DepthReplayDiagnostic>) {
+            return "depth_replay";
+        } else if constexpr (std::same_as<Error, orvyquant::DepthSweepError>) {
+            return "depth_sweep";
+        } else if constexpr (std::same_as<Error, orvyquant::DepthQuoteDiagnostic>) {
+            return "depth_quote_quality";
+        } else if constexpr (std::same_as<Error,
+                                          orvyquant::DepthReplenishmentDiagnostic>) {
+            return "depth_replenishment";
+        } else {
+            return execution_error_kind(error);
+        }
+    }
+
+    /** @brief Runs execution and atomic ledger accounting with Python prepare adapters. */
+    template <orvyquant::ReplayEventRange Events, typename Policy>
+    PythonReplayOutcome run_python_accounting(
+            const Events &events, nb::object strategy, Policy &policy,
+            PythonPortfolioLedger &ledger, nb::object cash_posting_callback,
+            nb::object fee_postings_callback,
+            const orvyquant::QuoteQualityPolicy quote_quality,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const PythonReplayRangeGuard feed_guard{events};
+        if (!feed_guard.acquired()) {
+            return PythonReplayOutcome{.succeeded = false, .error_kind = "feed_in_use"};
+        }
+        PythonCashPostingModel cash_model{std::move(cash_posting_callback)};
+        PythonFeePostingModel fee_model{std::move(fee_postings_callback)};
+        PythonStrategyAdapter adapter{std::move(strategy)};
+        const orvyquant::ReplayInputCapabilities capabilities{
+                std::span<const orvyquant::InstrumentReplayCapabilities>{feed_capabilities}};
+        const auto result = orvyquant::replay_with_accounting(
+                events, policy, cash_model, fee_model, ledger.native(), adapter, 0,
+                quote_quality, capabilities, {});
+        if (result) {
+            return PythonReplayOutcome{.succeeded = true, .error_kind = {}};
+        }
+        return PythonReplayOutcome{
+                .succeeded = false,
+                .error_kind = std::string{std::visit(
+                        []<typename Error>(const Error &error) {
+                            return accounting_error_kind(error);
+                        },
+                        result.error())}};
+    }
+
+    /** @brief Captures canonical account, valuation, and replay facts for one run. */
+    template <orvyquant::ReplayEventRange Events, typename Policy,
+              orvyquant::EquityObservationSchedule Schedule>
+    PythonRunCaptureOutcome run_python_accounting_capture_with_schedule(
+            const Events &events, nb::object strategy, Policy &policy,
+            PythonPortfolioLedger &ledger, nb::object cash_posting_callback,
+            nb::object fee_postings_callback, nb::object valuation_callback,
+            orvyquant::RunMetadata metadata, Schedule schedule,
+            const orvyquant::QuoteQualityPolicy quote_quality,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const PythonReplayRangeGuard feed_guard{events};
+        if (!feed_guard.acquired()) {
+            return PythonRunCaptureOutcome{.captured = false, .error_kind = "feed_in_use"};
+        }
+        metadata.observation_schedule = schedule.descriptor();
+        PythonCashPostingModel cash_model{std::move(cash_posting_callback)};
+        PythonFeePostingModel fee_model{std::move(fee_postings_callback)};
+        PythonEquityObservationProvider valuation{std::move(valuation_callback)};
+        PythonStrategyAdapter adapter{std::move(strategy)};
+        orvyquant::OrderSubmissions orders;
+        orvyquant::InstrumentLifecycleEventStore event_store;
+        orvyquant::BuiltInInstrumentLifecycleModel lifecycle_model;
+        const auto observer = [](const orvyquant::InstrumentLifecycleEvent &) {};
+        const orvyquant::ReplayInputCapabilities capabilities{
+                std::span<const orvyquant::InstrumentReplayCapabilities>{feed_capabilities}};
+        auto captured = orvyquant::replay_with_accounting_and_instrument_lifecycle_capture(
+                events, policy, cash_model, fee_model, lifecycle_model, event_store,
+                ledger.terms(), ledger.native(), orders, observer, adapter, std::move(metadata),
+                std::move(schedule), std::move(valuation), 0, quote_quality, capabilities);
+        if (!captured) {
+            return PythonRunCaptureOutcome{.captured = false,
+                                           .error_kind = "capture_setup"};
+        }
+        auto outcome = std::move(captured).value();
+        std::string replay_error;
+        if (outcome.replay_failure) {
+            replay_error = std::visit(
+                    []<typename Error>(const Error &error) {
+                        return std::string{accounting_error_kind(error)};
+                    },
+                    *outcome.replay_failure);
+        }
+        return PythonRunCaptureOutcome{
+                .captured = true,
+                .error_kind = {},
+                .result = PythonRunResult{std::move(outcome.result), std::move(replay_error)}};
+    }
+
+    /** @brief Selects a named built-in schedule without runtime policy loading. */
+    template <orvyquant::ReplayEventRange Events, typename Policy>
+    PythonRunCaptureOutcome run_python_accounting_capture(
+            const Events &events, nb::object strategy, Policy &policy,
+            PythonPortfolioLedger &ledger, nb::object cash_posting_callback,
+            nb::object fee_postings_callback, nb::object valuation_callback,
+            orvyquant::RunMetadata metadata,
+            PythonObservationSchedule observation_schedule,
+            const orvyquant::QuoteQualityPolicy quote_quality,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        return std::visit(
+                [&]<typename Schedule>(Schedule schedule) {
+                    return run_python_accounting_capture_with_schedule(
+                            events, std::move(strategy), policy, ledger,
+                            std::move(cash_posting_callback), std::move(fee_postings_callback),
+                            std::move(valuation_callback), std::move(metadata),
+                            std::move(schedule), quote_quality, feed_capabilities);
+                },
+                std::move(observation_schedule.value()));
+    }
+
+    /** @brief Runs accounted next-bar-open replay and returns its canonical result. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonRunCaptureOutcome run_next_bar_open_accounted_capture(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object cash_posting_callback, nb::object fee_postings_callback,
+            nb::object valuation_callback, orvyquant::RunMetadata metadata,
+            const PythonObservationSchedule observation_schedule,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        orvyquant::NextBarOpenPolicy policy;
+        return run_python_accounting_capture(
+                events, std::move(strategy), policy, ledger,
+                std::move(cash_posting_callback), std::move(fee_postings_callback),
+                std::move(valuation_callback), std::move(metadata), observation_schedule, {},
+                feed_capabilities);
+    }
+
+    /** @brief Captures from an owned feed while preventing callback-time mutation. */
+    PythonRunCaptureOutcome run_next_bar_open_accounted_capture_feed(
+            const PythonReplayFeed &feed, nb::object strategy,
+            PythonPortfolioLedger &ledger, nb::object cash_posting_callback,
+            nb::object fee_postings_callback, nb::object valuation_callback,
+            orvyquant::RunMetadata metadata,
+            const PythonObservationSchedule observation_schedule,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const PythonReplayRangeGuard feed_guard{feed};
+        if (!feed_guard.acquired()) {
+            return PythonRunCaptureOutcome{.captured = false, .error_kind = "feed_in_use"};
+        }
+        return run_next_bar_open_accounted_capture(
+                feed.events(), std::move(strategy), ledger,
+                std::move(cash_posting_callback), std::move(fee_postings_callback),
+                std::move(valuation_callback), std::move(metadata), observation_schedule,
+                feed_capabilities);
     }
 
     /** @brief Builds an optional maximum quote age from a checked Python integer. */
@@ -879,12 +1662,6 @@ namespace {
         return run_python_execution(events, std::move(strategy), policy, {}, feed_capabilities);
     }
 
-    /** @brief Associates one instrument identity with its explicit fixed tick grid. */
-    struct PythonInstrumentTickSize {
-        orvyquant::InstrumentId instrument_id;
-        orvyquant::TickSize tick_size;
-    };
-
     /** @brief Builds a checked instrument-to-tick lookup for the midpoint policy. */
     template <orvyquant::ReplayEventRange Events>
     PythonReplayOutcome run_next_quote_midpoint(
@@ -920,6 +1697,160 @@ namespace {
                 .maximum_quote_age = max_age};
         return run_python_execution(events, std::move(strategy), policy, quality,
                                     feed_capabilities);
+    }
+
+    /** @brief Runs next-open execution with caller-owned cash and fee accounting. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonReplayOutcome run_next_bar_open_accounted(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object cash_posting_model, nb::object fee_model,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        orvyquant::NextBarOpenPolicy policy;
+        return run_python_accounting(events, std::move(strategy), policy, ledger,
+                                     std::move(cash_posting_model), std::move(fee_model), {},
+                                     feed_capabilities);
+    }
+
+    /** @brief Runs quote-at-touch with explicit liquidity and quote-quality rules. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonReplayOutcome run_next_quote_at_touch_accounted(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object cash_posting_model, nb::object fee_model,
+            const orvyquant::UnknownQuoteSizeRule unknown_size_rule,
+            const orvyquant::QuoteQualityAction quote_quality_action,
+            const nb::handle maximum_quote_age_nanoseconds,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const auto created = orvyquant::NextQuoteAtTouchPolicy::create(unknown_size_rule);
+        if (!created) {
+            throw nb::value_error("unknown quote-size rule");
+        }
+        auto policy = *created;
+        const orvyquant::QuoteQualityPolicy quality{
+                .invalid_quote_action = quote_quality_action,
+                .maximum_quote_age = maximum_quote_age(maximum_quote_age_nanoseconds)};
+        return run_python_accounting(events, std::move(strategy), policy, ledger,
+                                     std::move(cash_posting_model), std::move(fee_model), quality,
+                                     feed_capabilities);
+    }
+
+    /** @brief Runs trade-print execution with explicit limit and size assumptions. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonReplayOutcome run_next_trade_print_accounted(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object cash_posting_model, nb::object fee_model,
+            const orvyquant::TradePrintLimitRule limit_rule,
+            const orvyquant::UnknownTradeSizeRule unknown_size_rule,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        auto created = orvyquant::NextTradePrintPolicy::create(limit_rule, unknown_size_rule);
+        if (!created) {
+            throw nb::value_error("invalid trade-print execution rule");
+        }
+        auto policy = std::move(created).value();
+        return run_python_accounting(events, std::move(strategy), policy, ledger,
+                                     std::move(cash_posting_model), std::move(fee_model), {},
+                                     feed_capabilities);
+    }
+
+    /** @brief Runs midpoint execution with explicit tick, rounding, and size assumptions. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonReplayOutcome run_next_quote_midpoint_accounted(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object cash_posting_model, nb::object fee_model,
+            std::vector<PythonInstrumentTickSize> tick_sizes,
+            const orvyquant::MidpointPriceRounding price_rounding,
+            const orvyquant::MidpointSizeRules &size_rules,
+            const orvyquant::QuoteQualityAction quote_quality_action,
+            const nb::handle maximum_quote_age_nanoseconds,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        std::ranges::sort(tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
+        const auto duplicate = std::ranges::adjacent_find(
+                tick_sizes, {}, &PythonInstrumentTickSize::instrument_id);
+        if (duplicate != tick_sizes.end()) {
+            throw nb::value_error("tick_sizes contains a duplicate instrument_id");
+        }
+        const auto tick_lookup = [ticks = std::move(tick_sizes)](
+                                         const orvyquant::InstrumentId instrument_id) noexcept
+                -> std::optional<orvyquant::TickSize> {
+            const auto found = std::ranges::lower_bound(
+                    ticks, instrument_id, {}, &PythonInstrumentTickSize::instrument_id);
+            if (found == ticks.end() || found->instrument_id != instrument_id) {
+                return std::nullopt;
+            }
+            return found->tick_size;
+        };
+        auto policy = orvyquant::NextQuoteMidpointPolicy{
+                std::move(tick_lookup), price_rounding, size_rules};
+        const orvyquant::QuoteQualityPolicy quality{
+                .invalid_quote_action = quote_quality_action,
+                .maximum_quote_age = maximum_quote_age(maximum_quote_age_nanoseconds)};
+        return run_python_accounting(events, std::move(strategy), policy, ledger,
+                                     std::move(cash_posting_model), std::move(fee_model), quality,
+                                     feed_capabilities);
+    }
+
+    /** @brief Runs a depth sweep using an explicit Python route and replenishment rule. */
+    template <orvyquant::ReplayEventRange Events, typename Replenishment>
+    PythonReplayOutcome run_python_depth_accounted(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object route_callback, nb::object cash_posting_model, nb::object fee_model,
+            const Replenishment &replenishment,
+            const orvyquant::QuoteQualityPolicy quote_quality,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const PythonReplayRangeGuard feed_guard{events};
+        if (!feed_guard.acquired()) {
+            return PythonReplayOutcome{.succeeded = false, .error_kind = "feed_in_use"};
+        }
+        PythonDepthOrderRouter route{std::move(route_callback)};
+        PythonCashPostingModel cash_model{std::move(cash_posting_model)};
+        PythonFeePostingModel fees{std::move(fee_model)};
+        PythonStrategyAdapter adapter{std::move(strategy)};
+        const orvyquant::ReplayInputCapabilities capabilities{
+                std::span<const orvyquant::InstrumentReplayCapabilities>{feed_capabilities}};
+        const auto result = orvyquant::replay_with_depth_accounting(
+                events, route, replenishment, cash_model, fees, ledger.native(), adapter, 0,
+                quote_quality, nullptr, {}, {}, {}, {}, capabilities);
+        if (result) {
+            return PythonReplayOutcome{.succeeded = true, .error_kind = {}};
+        }
+        return PythonReplayOutcome{
+                .succeeded = false,
+                .error_kind = std::string{std::visit(
+                        []<typename Error>(const Error &error) {
+                            return accounting_error_kind(error);
+                        },
+                        result.error())}};
+    }
+
+    /** @brief Selects a built-in liquidity replenishment rule for depth replay. */
+    template <orvyquant::ReplayEventRange Events>
+    PythonReplayOutcome run_depth_accounted(
+            const Events &events, nb::object strategy, PythonPortfolioLedger &ledger,
+            nb::object route_callback, nb::object cash_posting_model, nb::object fee_model,
+            const PythonDepthReplenishmentRule replenishment_rule,
+            const orvyquant::QuoteQualityAction quality_action,
+            const nb::handle maximum_quote_age_nanoseconds,
+            const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+        const auto maximum_age = maximum_quote_age(maximum_quote_age_nanoseconds);
+        const orvyquant::QuoteQualityPolicy quality{
+                .invalid_quote_action = quality_action,
+                .maximum_quote_age = maximum_age};
+        switch (replenishment_rule) {
+        case PythonDepthReplenishmentRule::Reset: {
+            const orvyquant::ResetDepthReplenishment replenishment;
+            return run_python_depth_accounted(
+                    events, std::move(strategy), ledger, std::move(route_callback),
+                    std::move(cash_posting_model), std::move(fee_model), replenishment, quality,
+                    feed_capabilities);
+        }
+        case PythonDepthReplenishmentRule::CarryForward: {
+            const orvyquant::CarryForwardDepthReplenishment replenishment;
+            return run_python_depth_accounted(
+                    events, std::move(strategy), ledger, std::move(route_callback),
+                    std::move(cash_posting_model), std::move(fee_model), replenishment, quality,
+                    feed_capabilities);
+        }
+        }
+        throw nb::value_error("invalid depth replenishment rule");
     }
 
     /** @brief Adapts the owned feed overload to nanobind's concrete function pointer. */
@@ -1257,11 +2188,40 @@ NB_MODULE(orvyquant, module) {
             .value("SHORT", orvyquant::PositionSide::Short);
 
     nb::class_<orvyquant::Money>(module, "Money")
+            .def_static("from_scaled_units", &make_money, nb::arg("currency_id"),
+                        nb::arg("units"), nb::arg("decimal_places"))
             .def_prop_ro("scaled_units", &orvyquant::Money::scaled_units)
             .def_prop_ro("currency_id", [](const orvyquant::Money &money) {
                 return static_cast<std::uint32_t>(money.currency_id());
             })
             .def_prop_ro("decimal_places", &orvyquant::Money::decimal_places);
+
+    nb::class_<orvyquant::CashPosting>(module, "CashPosting")
+            .def_static("for_execution", &make_execution_cash_posting, nb::arg("amount"),
+                        nb::arg("execution_id"), nb::arg("posting_time"))
+            .def_ro("amount", &orvyquant::CashPosting::amount)
+            .def_ro("posting_time", &orvyquant::CashPosting::posting_time);
+
+    nb::class_<orvyquant::FeePosting>(module, "FeePosting")
+            .def_static("for_order", &make_order_fee_posting, nb::arg("amount"),
+                        nb::arg("posting_time"), nb::arg("order_id"), nb::arg("category_id"))
+            .def_ro("amount", &orvyquant::FeePosting::amount)
+            .def_ro("posting_time", &orvyquant::FeePosting::posting_time)
+            .def_prop_ro("order_id", [](const orvyquant::FeePosting &fee) {
+                const auto id = fee.order_id();
+                return id ? std::optional{static_cast<std::uint64_t>(*id)} : std::nullopt;
+            })
+            .def_prop_ro("submission_id", [](const orvyquant::FeePosting &fee) -> nb::object {
+                const auto id = fee.submission_id();
+                if (!id) {
+                    return nb::none();
+                }
+                return nb::cast(nb::make_tuple(id->sequence,
+                                               static_cast<std::uint32_t>(id->submitter)));
+            })
+            .def_prop_ro("category_id", [](const orvyquant::FeePosting &fee) {
+                return static_cast<std::uint32_t>(fee.category_id);
+            });
 
     nb::class_<orvyquant::Position>(module, "Position")
             .def_prop_ro("instrument_id", [](const orvyquant::Position &position) {
@@ -1284,6 +2244,26 @@ NB_MODULE(orvyquant, module) {
             .def_prop_ro("price", &orvyquant::Fill::price)
             .def_prop_ro("quantity", &orvyquant::Fill::quantity)
             .def_prop_ro("executed_at", &orvyquant::Fill::executed_at);
+
+    nb::class_<PythonPostedTrade>(module, "PostedTrade")
+            .def_ro("fill", &PythonPostedTrade::fill)
+            .def_ro("cash_posting", &PythonPostedTrade::cash_posting)
+            .def_ro("fees", &PythonPostedTrade::fees)
+            .def_ro("accounting_sequence", &PythonPostedTrade::accounting_sequence);
+
+    nb::class_<PythonPortfolioLedger>(module, "PortfolioLedger")
+            .def(nb::init<>())
+            .def("open_cash_balance", &PythonPortfolioLedger::open_cash_balance,
+                 nb::arg("opening"))
+            .def("register_scale_metadata", &PythonPortfolioLedger::register_scale_metadata,
+                 nb::arg("instrument_id"), nb::arg("pricing_currency_id"),
+                 nb::arg("price_decimal_places"), nb::arg("quantity_unit_id"),
+                 nb::arg("quantity_decimal_places"), nb::arg("effective_at"),
+                 nb::arg("known_at"))
+            .def("cash", &PythonPortfolioLedger::cash, nb::arg("currency_id"))
+            .def("cash_balances", &PythonPortfolioLedger::cash_balances)
+            .def("positions", &PythonPortfolioLedger::positions)
+            .def("posted_trades", &PythonPortfolioLedger::posted_trades);
 
     nb::class_<orvyquant::OrderUpdate>(module, "OrderUpdate")
             .def_prop_ro("order_id", [](const orvyquant::OrderUpdate &update) {
@@ -1401,6 +2381,282 @@ NB_MODULE(orvyquant, module) {
             .def_ro("succeeded", &PythonReplayOutcome::succeeded)
             .def_ro("error_kind", &PythonReplayOutcome::error_kind);
 
+    nb::class_<orvyquant::ResultComponentDescriptor>(module, "ResultComponentDescriptor")
+            .def(nb::new_([](std::string name, std::string version, std::string configuration) {
+                     return orvyquant::ResultComponentDescriptor{
+                             .name = std::move(name),
+                             .version = std::move(version),
+                             .configuration = std::move(configuration)};
+                 }),
+                 nb::arg("name"), nb::arg("version"), nb::arg("configuration") = "")
+            .def_prop_ro("name", [](const orvyquant::ResultComponentDescriptor &value) {
+                return value.name;
+            })
+            .def_prop_ro("version", [](const orvyquant::ResultComponentDescriptor &value) {
+                return value.version;
+            })
+            .def_prop_ro("configuration", [](const orvyquant::ResultComponentDescriptor &value) {
+                return value.configuration;
+            });
+
+    nb::class_<orvyquant::RunInputDescriptor>(module, "RunInputDescriptor")
+            .def(nb::new_([](orvyquant::ResultComponentDescriptor source,
+                             std::string content_id, std::vector<std::string> capabilities) {
+                     return orvyquant::RunInputDescriptor{
+                             .source = std::move(source),
+                             .content_id = std::move(content_id),
+                             .capabilities = std::move(capabilities)};
+                 }),
+                 nb::arg("source"), nb::arg("content_id") = "",
+                 nb::arg("capabilities") = std::vector<std::string>{})
+            .def_prop_ro("source", [](const orvyquant::RunInputDescriptor &value) {
+                return value.source;
+            })
+            .def_prop_ro("content_id", [](const orvyquant::RunInputDescriptor &value) {
+                return value.content_id;
+            })
+            .def_prop_ro("capabilities", [](const orvyquant::RunInputDescriptor &value) {
+                return value.capabilities;
+            });
+
+    nb::class_<orvyquant::RunMetadata>(module, "RunMetadata")
+            .def(nb::new_([](const nb::int_ &schema_version, std::string run_id,
+                             std::string engine_version,
+                             const orvyquant::MarketTimestamp simulation_start,
+                             const orvyquant::MarketTimestamp simulation_end,
+                             const nb::int_ &reporting_currency_id,
+                             orvyquant::ResultComponentDescriptor strategy,
+                             std::vector<orvyquant::ResultComponentDescriptor> policies,
+                             std::vector<orvyquant::RunInputDescriptor> inputs) {
+                     const auto schema = checked_python_unsigned_integer(schema_version);
+                     if (schema > std::numeric_limits<std::uint32_t>::max()) {
+                         throw nb::value_error("schema_version must fit an unsigned 32-bit value");
+                     }
+                     return orvyquant::RunMetadata{
+                             .schema_version = static_cast<std::uint32_t>(schema),
+                             .run_id = std::move(run_id),
+                             .engine_version = std::move(engine_version),
+                             .simulation_start = simulation_start,
+                             .simulation_end = simulation_end,
+                             .reporting_currency = currency_id_value(reporting_currency_id),
+                             .strategy = std::move(strategy),
+                             .observation_schedule = {},
+                             .policies = std::move(policies),
+                             .inputs = std::move(inputs)};
+                 }),
+                 nb::arg("schema_version"), nb::arg("run_id"), nb::arg("engine_version"),
+                 nb::arg("simulation_start"), nb::arg("simulation_end"),
+                 nb::arg("reporting_currency_id"), nb::arg("strategy"),
+                 nb::arg("policies") = std::vector<orvyquant::ResultComponentDescriptor>{},
+                 nb::arg("inputs") = std::vector<orvyquant::RunInputDescriptor>{})
+            .def_prop_ro("schema_version", [](const orvyquant::RunMetadata &value) {
+                return value.schema_version;
+            })
+            .def_prop_ro("run_id", [](const orvyquant::RunMetadata &value) {
+                return value.run_id;
+            })
+            .def_prop_ro("engine_version", [](const orvyquant::RunMetadata &value) {
+                return value.engine_version;
+            })
+            .def_prop_ro("simulation_start", [](const orvyquant::RunMetadata &value) {
+                return value.simulation_start;
+            })
+            .def_prop_ro("simulation_end", [](const orvyquant::RunMetadata &value) {
+                return value.simulation_end;
+            })
+            .def_prop_ro("reporting_currency_id", [](const orvyquant::RunMetadata &value) {
+                return static_cast<std::uint32_t>(value.reporting_currency);
+            })
+            .def_prop_ro("strategy", [](const orvyquant::RunMetadata &value) {
+                return value.strategy;
+            })
+            .def_prop_ro("observation_schedule", [](const orvyquant::RunMetadata &value) {
+                return value.observation_schedule;
+            })
+            .def_prop_ro("policies", [](const orvyquant::RunMetadata &value) {
+                return value.policies;
+            })
+            .def_prop_ro("inputs", [](const orvyquant::RunMetadata &value) {
+                return value.inputs;
+            });
+
+    nb::enum_<orvyquant::EquityObservationStatus>(module, "EquityObservationStatus")
+            .value("COMPLETE", orvyquant::EquityObservationStatus::Complete)
+            .value("INCOMPLETE", orvyquant::EquityObservationStatus::Incomplete);
+
+    nb::enum_<orvyquant::EquityComponentKind>(module, "EquityComponentKind")
+            .value("CASH", orvyquant::EquityComponentKind::Cash)
+            .value("POSITION", orvyquant::EquityComponentKind::Position);
+
+    nb::enum_<orvyquant::EquityRateOrientation>(module, "EquityRateOrientation")
+            .value("DIRECT", orvyquant::EquityRateOrientation::Direct)
+            .value("INVERSE", orvyquant::EquityRateOrientation::Inverse);
+
+    nb::class_<orvyquant::EquityMarkEvidence>(module, "EquityMarkEvidence")
+            .def(nb::new_([](std::string source, const orvyquant::MarketTimestamp observed_at,
+                             const orvyquant::MarketTimestamp available_at,
+                             const orvyquant::Price price,
+                             const orvyquant::PriceScale price_scale) {
+                     return orvyquant::EquityMarkEvidence{
+                             .source = std::move(source),
+                             .observed_at = observed_at,
+                             .available_at = available_at,
+                             .price = price,
+                             .price_scale = price_scale};
+                 }),
+                 nb::arg("source"), nb::arg("observed_at"), nb::arg("available_at"),
+                 nb::arg("price"), nb::arg("price_scale"))
+            .def_ro("source", &orvyquant::EquityMarkEvidence::source)
+            .def_ro("observed_at", &orvyquant::EquityMarkEvidence::observed_at)
+            .def_ro("available_at", &orvyquant::EquityMarkEvidence::available_at)
+            .def_ro("price", &orvyquant::EquityMarkEvidence::price)
+            .def_ro("price_scale", &orvyquant::EquityMarkEvidence::price_scale);
+
+    nb::class_<orvyquant::EquityConversionEvidence>(module, "EquityConversionEvidence")
+            .def(nb::new_([](const nb::int_ &source_instrument_id, std::string route,
+                             const nb::int_ &base_currency_id,
+                             const nb::int_ &quote_currency_id,
+                             const orvyquant::EquityRateOrientation orientation,
+                             const orvyquant::MarketTimestamp observed_at,
+                             const orvyquant::MarketTimestamp available_at,
+                             const orvyquant::Price rate,
+                             const orvyquant::PriceScale rate_scale) {
+                     return orvyquant::EquityConversionEvidence{
+                             .source_instrument_id = orvyquant::InstrumentId{
+                                     instrument_id_value(source_instrument_id)},
+                             .route = std::move(route),
+                             .base_currency = currency_id_value(base_currency_id),
+                             .quote_currency = currency_id_value(quote_currency_id),
+                             .orientation = orientation,
+                             .observed_at = observed_at,
+                             .available_at = available_at,
+                             .rate = rate,
+                             .rate_scale = rate_scale};
+                 }),
+                 nb::arg("source_instrument_id"), nb::arg("route"),
+                 nb::arg("base_currency_id"), nb::arg("quote_currency_id"),
+                 nb::arg("orientation"), nb::arg("observed_at"), nb::arg("available_at"),
+                 nb::arg("rate"), nb::arg("rate_scale"))
+            .def_prop_ro("source_instrument_id", [](const orvyquant::EquityConversionEvidence &value) {
+                return static_cast<std::uint32_t>(value.source_instrument_id);
+            })
+            .def_prop_ro("route", [](const orvyquant::EquityConversionEvidence &value) {
+                return value.route;
+            })
+            .def_prop_ro("base_currency_id", [](const orvyquant::EquityConversionEvidence &value) {
+                return static_cast<std::uint32_t>(value.base_currency);
+            })
+            .def_prop_ro("quote_currency_id", [](const orvyquant::EquityConversionEvidence &value) {
+                return static_cast<std::uint32_t>(value.quote_currency);
+            })
+            .def_ro("orientation", &orvyquant::EquityConversionEvidence::orientation)
+            .def_ro("observed_at", &orvyquant::EquityConversionEvidence::observed_at)
+            .def_ro("available_at", &orvyquant::EquityConversionEvidence::available_at)
+            .def_ro("rate", &orvyquant::EquityConversionEvidence::rate)
+            .def_ro("rate_scale", &orvyquant::EquityConversionEvidence::rate_scale);
+
+    nb::class_<orvyquant::EquityObservationComponent>(module, "EquityObservationComponent")
+            .def(nb::new_([](const orvyquant::EquityComponentKind kind,
+                             const nb::int_ &source_currency_id,
+                             const nb::object &instrument_id,
+                             const std::optional<orvyquant::Money> &source_value,
+                             const std::optional<orvyquant::Money> &reporting_value,
+                             const std::optional<orvyquant::EquityMarkEvidence> &mark,
+                             const std::optional<orvyquant::EquityConversionEvidence> &conversion,
+                             std::string diagnostic) {
+                     std::optional<orvyquant::InstrumentId> instrument;
+                     if (!instrument_id.is_none()) {
+                         instrument = orvyquant::InstrumentId{
+                                 instrument_id_value(nb::cast<nb::int_>(instrument_id))};
+                     }
+                     return orvyquant::EquityObservationComponent{
+                             .kind = kind,
+                             .instrument_id = instrument,
+                             .source_currency = currency_id_value(source_currency_id),
+                             .source_value = source_value,
+                             .reporting_value = reporting_value,
+                             .mark = mark,
+                             .conversion = conversion,
+                             .diagnostic = std::move(diagnostic)};
+                 }),
+                 nb::arg("kind"), nb::arg("source_currency_id"),
+                 nb::arg("instrument_id") = nb::none(), nb::arg("source_value") = nb::none(),
+                 nb::arg("reporting_value") = nb::none(), nb::arg("mark") = nb::none(),
+                 nb::arg("conversion") = nb::none(), nb::arg("diagnostic") = "")
+            .def_ro("kind", &orvyquant::EquityObservationComponent::kind)
+            .def_prop_ro("instrument_id", [](const orvyquant::EquityObservationComponent &value) -> std::optional<std::uint32_t> {
+                return value.instrument_id
+                               ? std::optional{static_cast<std::uint32_t>(*value.instrument_id)}
+                               : std::nullopt;
+            })
+            .def_prop_ro("source_currency_id", [](const orvyquant::EquityObservationComponent &value) {
+                return static_cast<std::uint32_t>(value.source_currency);
+            })
+            .def_ro("source_value", &orvyquant::EquityObservationComponent::source_value)
+            .def_ro("reporting_value", &orvyquant::EquityObservationComponent::reporting_value)
+            .def_ro("mark", &orvyquant::EquityObservationComponent::mark)
+            .def_ro("conversion", &orvyquant::EquityObservationComponent::conversion)
+            .def_ro("diagnostic", &orvyquant::EquityObservationComponent::diagnostic);
+
+    nb::class_<orvyquant::EquityObservation>(module, "EquityObservation")
+            .def(nb::new_([](const orvyquant::MarketTimestamp effective_at,
+                             const orvyquant::EquityObservationStatus status,
+                             const std::optional<orvyquant::Money> &reporting_equity,
+                             std::vector<orvyquant::EquityObservationComponent> components) {
+                     return orvyquant::EquityObservation{
+                             .effective_at = effective_at,
+                             .status = status,
+                             .reporting_equity = reporting_equity,
+                             .components = std::move(components)};
+                 }),
+                 nb::arg("effective_at"), nb::arg("status"),
+                 nb::arg("reporting_equity") = nb::none(),
+                 nb::arg("components") = std::vector<orvyquant::EquityObservationComponent>{})
+            .def_ro("effective_at", &orvyquant::EquityObservation::effective_at)
+            .def_ro("status", &orvyquant::EquityObservation::status)
+            .def_ro("reporting_equity", &orvyquant::EquityObservation::reporting_equity)
+            .def_ro("components", &orvyquant::EquityObservation::components);
+
+    nb::class_<PythonObservationSchedule>(module, "ObservationSchedule")
+            .def_static("final_only", &PythonObservationSchedule::final_only)
+            .def_static("every_effective_timestamp",
+                        &PythonObservationSchedule::every_effective_timestamp)
+            .def_static(
+                    "interval",
+                    [](const nb::int_ &interval_nanoseconds,
+                       const orvyquant::MarketTimestamp anchor) {
+                        return PythonObservationSchedule::interval(
+                                std::chrono::nanoseconds{
+                                        checked_python_integer(interval_nanoseconds)},
+                                anchor);
+                    },
+                    nb::arg("interval_nanoseconds"), nb::arg("anchor"));
+
+    nb::class_<PythonRunResult>(module, "RunResult")
+            .def_prop_ro("metadata", &PythonRunResult::metadata,
+                         nb::rv_policy::reference_internal)
+            .def_prop_ro("completion", &PythonRunResult::completion)
+            .def_prop_ro("replay_error", &PythonRunResult::replay_error)
+            .def_prop_ro("capture_status", &PythonRunResult::capture_status)
+            .def_prop_ro("accounting_capture_status",
+                         &PythonRunResult::accounting_capture_status)
+            .def_prop_ro("observation_count", &PythonRunResult::observation_count)
+            .def_prop_ro("observations", &PythonRunResult::observations,
+                         nb::rv_policy::reference_internal)
+            .def_prop_ro("initial_equity", &PythonRunResult::initial_equity,
+                         nb::rv_policy::reference_internal)
+            .def_prop_ro("failure", &PythonRunResult::failure)
+            .def("to_json", &PythonRunResult::json)
+            .def("terminal_summary", &PythonRunResult::terminal_summary)
+            .def("calculate_metrics", &PythonRunResult::calculate_metrics,
+                 nb::arg("risk_free_returns") = std::vector<double>{},
+                 nb::arg("target_returns") = std::vector<double>{});
+
+    nb::class_<PythonRunCaptureOutcome>(module, "RunCaptureOutcome")
+            .def_ro("captured", &PythonRunCaptureOutcome::captured)
+            .def_ro("error_kind", &PythonRunCaptureOutcome::error_kind)
+            .def_prop_ro("result", [](PythonRunCaptureOutcome &outcome) -> PythonRunResult * { return outcome.result ? std::addressof(*outcome.result) : nullptr; }, nb::rv_policy::reference_internal);
+
     nb::class_<orvyquant::BarInterval>(module, "BarInterval")
             .def_static("from_bounds", &make_bar_interval, nb::arg("start"), nb::arg("end"))
             .def_prop_ro("start", &orvyquant::BarInterval::start)
@@ -1489,6 +2745,10 @@ NB_MODULE(orvyquant, module) {
             .value("WAIT", orvyquant::NoMidpointSizes::Wait)
             .value("ASSUME_FULL_REMAINDER",
                    orvyquant::NoMidpointSizes::AssumeFullRemainder);
+
+    nb::enum_<PythonDepthReplenishmentRule>(module, "DepthReplenishmentRule")
+            .value("RESET", PythonDepthReplenishmentRule::Reset)
+            .value("CARRY_FORWARD", PythonDepthReplenishmentRule::CarryForward);
 
     nb::class_<orvyquant::TickSize>(module, "TickSize")
             .def_static("from_increment", [](const orvyquant::Price increment) {
@@ -1890,4 +3150,251 @@ NB_MODULE(orvyquant, module) {
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay an owned feed with tick-rounded midpoint execution.");
+
+    /** @brief Runs next-bar-open execution with caller-defined cash and fee models. */
+    module.def(
+            "run_next_bar_open_accounted",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_bar_open_accounted(
+                        events, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay and atomically post fills, cash, and fee outcomes to a ledger.");
+
+    module.def(
+            "run_next_bar_open_accounted",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_bar_open_accounted(
+                        feed, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), feed_capabilities);
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed and account each committed next-open fill.");
+
+    /** @brief Runs next-open accounting and captures valuation and audit results. */
+    module.def(
+            "run_next_bar_open_accounted_capture",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               nb::object valuation_provider, orvyquant::RunMetadata metadata,
+               const PythonObservationSchedule schedule,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_bar_open_accounted_capture(
+                        events, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), std::move(valuation_provider), std::move(metadata),
+                        schedule, feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay and return a canonical result with equity observations, account facts, "
+            "JSON, and built-in metrics.");
+
+    module.def(
+            "run_next_bar_open_accounted_capture",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               nb::object valuation_provider, orvyquant::RunMetadata metadata,
+               const PythonObservationSchedule schedule,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_bar_open_accounted_capture_feed(
+                        feed, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), std::move(valuation_provider), std::move(metadata),
+                        schedule, feed_capabilities);
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("valuation_provider"), nb::arg("metadata"), nb::arg("schedule"),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed and return its canonical accounted run result.");
+
+    /** @brief Runs quote-touch execution with caller-defined cash and fee models. */
+    module.def(
+            "run_next_quote_at_touch_accounted",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               const orvyquant::UnknownQuoteSizeRule size_rule,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_quote_at_touch_accounted(
+                        events, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), size_rule, quality_action,
+                        maximum_quote_age_nanoseconds, feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("unknown_size_rule"), nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay L1 touch fills and post their ledger effects.");
+
+    module.def(
+            "run_next_quote_at_touch_accounted",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               const orvyquant::UnknownQuoteSizeRule size_rule,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_quote_at_touch_accounted(
+                        feed, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), size_rule, quality_action,
+                        maximum_quote_age_nanoseconds, feed_capabilities);
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("unknown_size_rule"), nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed with accounted L1 touch execution.");
+
+    /** @brief Runs reported-trade execution with caller-defined cash and fee models. */
+    module.def(
+            "run_next_trade_print_accounted",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               const orvyquant::TradePrintLimitRule limit_rule,
+               const orvyquant::UnknownTradeSizeRule size_rule,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_trade_print_accounted(
+                        events, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), limit_rule, size_rule, feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("limit_rule"), nb::arg("unknown_size_rule"),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay reported trades and post each committed fill to a ledger.");
+
+    module.def(
+            "run_next_trade_print_accounted",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               const orvyquant::TradePrintLimitRule limit_rule,
+               const orvyquant::UnknownTradeSizeRule size_rule,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_trade_print_accounted(
+                        feed, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), limit_rule, size_rule, feed_capabilities);
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("limit_rule"), nb::arg("unknown_size_rule"),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed with accounted reported-trade execution.");
+
+    /** @brief Runs midpoint execution with caller-defined cash and fee models. */
+    module.def(
+            "run_next_quote_midpoint_accounted",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               std::vector<PythonInstrumentTickSize> tick_sizes,
+               const orvyquant::MidpointPriceRounding price_rounding,
+               const orvyquant::MidpointSizeRules &size_rules,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_quote_midpoint_accounted(
+                        events, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), std::move(tick_sizes), price_rounding,
+                        size_rules, quality_action, maximum_quote_age_nanoseconds,
+                        feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"), nb::arg("tick_sizes"),
+            nb::arg("price_rounding"), nb::arg("size_rules"),
+            nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay midpoint fills and post their ledger effects.");
+
+    module.def(
+            "run_next_quote_midpoint_accounted",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object cash_model, nb::object fee_model,
+               std::vector<PythonInstrumentTickSize> tick_sizes,
+               const orvyquant::MidpointPriceRounding price_rounding,
+               const orvyquant::MidpointSizeRules &size_rules,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_next_quote_midpoint_accounted(
+                        feed, std::move(strategy), ledger, std::move(cash_model),
+                        std::move(fee_model), std::move(tick_sizes), price_rounding,
+                        size_rules, quality_action, maximum_quote_age_nanoseconds,
+                        feed_capabilities);
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("cash_posting_model"), nb::arg("fee_model"), nb::arg("tick_sizes"),
+            nb::arg("price_rounding"), nb::arg("size_rules"),
+            nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed with accounted midpoint execution.");
+
+    /** @brief Runs L2 execution against a book chosen by the Python route callback. */
+    module.def(
+            "run_depth_accounted",
+            [](const std::vector<orvyquant::ReplayEvent> &events, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object route_callback,
+               nb::object cash_model, nb::object fee_model,
+               const PythonDepthReplenishmentRule replenishment_rule,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_depth_accounted(
+                        events, std::move(strategy), ledger, std::move(route_callback),
+                        std::move(cash_model), std::move(fee_model), replenishment_rule,
+                        quality_action, maximum_quote_age_nanoseconds, feed_capabilities);
+            },
+            nb::arg("events"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("book_router"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("replenishment_rule"), nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay L2 depth snapshots and updates with explicit routing and accounting.");
+
+    module.def(
+            "run_depth_accounted",
+            [](const PythonReplayFeed &feed, nb::object strategy,
+               PythonPortfolioLedger &ledger, nb::object route_callback,
+               nb::object cash_model, nb::object fee_model,
+               const PythonDepthReplenishmentRule replenishment_rule,
+               const orvyquant::QuoteQualityAction quality_action,
+               const nb::object &maximum_quote_age_nanoseconds,
+               const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
+                return run_depth_accounted(
+                        feed, std::move(strategy), ledger, std::move(route_callback),
+                        std::move(cash_model), std::move(fee_model), replenishment_rule,
+                        quality_action, maximum_quote_age_nanoseconds, feed_capabilities);
+            },
+            nb::arg("feed"), nb::arg("strategy"), nb::arg("ledger"),
+            nb::arg("book_router"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
+            nb::arg("replenishment_rule"), nb::arg("quote_quality_action"),
+            nb::arg("maximum_quote_age_nanoseconds") = nb::none(),
+            nb::arg("feed_capabilities") =
+                    std::vector<orvyquant::InstrumentReplayCapabilities>{},
+            "Replay an owned feed with routed, accounted L2 depth execution.");
 }

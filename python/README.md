@@ -1,19 +1,107 @@
 # Python bindings
 
 The nanobind module exposes exact fixed-point pricing and normalized replay
-inputs. Python strategy objects can run through the C++ execution engine with
-the built-in next-bar-open policy. The scale remains explicit, replay
-availability is validated before dispatch, and integer boundaries are checked
-before values enter C++.
+inputs. Python strategy objects run through the C++ execution engine with
+next-bar-open, fresh L1 quote-at-touch, reported-trade, or L1 midpoint
+execution. Midpoint execution requires an explicit per-instrument tick size,
+price-rounding rule, and size rule. Replay availability is validated before
+dispatch, and integer boundaries are checked before values enter C++.
+
+Inputs include market events, completed bars, bar openings, L1 quotes, and
+trade prints. `ReplayFeed` owns its envelopes and copied L2 snapshot/update
+storage, so Python-provided depth arrays cannot dangle during replay. The
+`run_depth_accounted` entry point routes orders to an instrument-local book,
+uses an explicit replenishment rule, and commits each level fill through the
+portfolio ledger.
 
 Strategies implement `on_event(event, context)` and may add `on_start(context)`
 and `on_finish(context)`. An event context supports synchronous order
 submission, cancellation, replacement, and report-visible order, cash, and
-position reads. A context expires
-when its callback returns; retaining it is safe, but later access raises
-`RuntimeError`. Optional `subscriptions()` and
+position reads. Cash and position values may be unavailable when the selected
+replay API has no accounting ledger. A context expires when its callback
+returns; retaining it is safe, but later access raises `RuntimeError`. Optional
+`subscriptions()` and
 `required_input_capabilities()` methods use the same filters and preflight
 checks as the C++ strategy contract.
+
+`PortfolioLedger` is caller-owned. Accounted replay functions accept a cash
+posting callback and a fee callback. Each callback receives the fill and the
+working-order state before and after it. The cash callback returns one
+`CashPosting`; the fee callback returns zero or more `FeePosting` values (or
+`None`). Their `Money` values retain an explicit currency and decimal scale.
+Callbacks run during transaction preparation, so they must be deterministic
+and must not commit durable Python-side state. The fee adapter's commit phase
+is no-throw C++ code; firms that need stateful fee commits should provide that
+model in C++.
+
+Next-bar-open accounted replay also has a result-capture entry point. It takes
+run metadata, an observation schedule, and a valuation callback, then returns
+an owned `RunResult` with the captured equity path and committed account facts.
+The result exposes built-in metrics, a terminal summary, and schema-versioned
+JSON. Register instrument scale metadata on the ledger before replay when the
+report must preserve price and quantity scales. Capture entry points for the
+other execution policies are still being added.
+
+```python
+ledger = orvyquant.PortfolioLedger()
+ledger.open_cash_balance(orvyquant.Money.from_scaled_units(840, 1_000_000, 2))
+
+
+def cash_posting(fill, order_before, order_after):
+    notional = -fill.price.scaled_units * fill.quantity.scaled_units
+    amount = orvyquant.Money.from_scaled_units(840, notional, 2)
+    return orvyquant.CashPosting.for_execution(
+        amount, fill.execution_id, fill.executed_at
+    )
+
+
+def fee_postings(fill, order_before, order_after):
+    amount = orvyquant.Money.from_scaled_units(840, 50, 2)
+    return [
+        orvyquant.FeePosting.for_order(
+            amount, fill.executed_at, fill.order_id, 1
+        )
+    ]
+
+
+outcome = orvyquant.run_next_bar_open_accounted(
+    events, ExampleStrategy(), ledger, cash_posting, fee_postings
+)
+```
+
+For a canonical result, provide valuation observations at requested times:
+
+```python
+metadata = orvyquant.RunMetadata(
+    1,
+    "run-001",
+    "0.1.0",
+    start,
+    finish,
+    840,
+    orvyquant.ResultComponentDescriptor("strategy", "1"),
+)
+captured = orvyquant.run_next_bar_open_accounted_capture(
+    events,
+    ExampleStrategy(),
+    ledger,
+    cash_posting,
+    fee_postings,
+    valuation_provider,
+    metadata,
+    orvyquant.ObservationSchedule.every_effective_timestamp(),
+)
+if captured.captured:
+    print(captured.result.terminal_summary())
+    metrics = captured.result.calculate_metrics()
+    report_json = captured.result.to_json()
+```
+
+Python callers can inspect balances, positions, and committed trades after the
+run, including when a later replay operation fails. For depth replay,
+`run_depth_accounted` accepts a Python `book_router(order)` returning a book ID
+or `None`, plus `DepthReplenishmentRule.RESET` or
+`DepthReplenishmentRule.CARRY_FORWARD`.
 
 ```python
 import orvyquant
@@ -68,6 +156,8 @@ ruff check python
 ruff format --check python
 ```
 
-This is the native extension foundation. Batch and streaming feed adapters,
-additional execution and accounting policies, canonical run-result objects,
-and package or wheel distribution remain later binding work.
+Strategy, normalized input, built-in execution, L2 routing, ledger accounting,
+and next-bar-open canonical result capture are in place. Capture entry points
+for other execution policies, event-batch delivery, and callback-performance
+measurement remain. Package metadata and wheel distribution are separate
+follow-up work.
