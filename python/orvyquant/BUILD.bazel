@@ -72,8 +72,8 @@ cc_library(
         "//:engine",
         "@nanobind//:nanobind",
     ],
-    local_defines = select({
-        ":wheel_windows_x86_64": ["NB_BUILD"],
+    copts = select({
+        ":wheel_windows_x86_64": ["/UNB_SHARED"],
         "//conditions:default": [],
     }),
     visibility = ["//visibility:private"],
