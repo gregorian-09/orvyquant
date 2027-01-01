@@ -31,6 +31,7 @@ MidpointTickLookup = policy_contracts.MidpointTickLookup
 MidpointSizeModel = policy_contracts.MidpointSizeModel
 ReplayFeedOrderingPolicy = policy_contracts.ReplayFeedOrderingPolicy
 RunMetric = policy_contracts.RunMetric
+InstrumentLifecycleModel = policy_contracts.InstrumentLifecycleModel
 
 
 def load_orvyquant_extension():
@@ -1333,6 +1334,135 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(trades[0].cash_posting.amount.scaled_units, -30_600)
         self.assertEqual(len(trades[0].fees), 1)
         self.assertEqual(trades[0].fees[0].amount.scaled_units, 50)
+
+    ## @brief Commits custom lifecycle postings and model state only after ledger success.
+    def test_custom_lifecycle_model_stages_state_and_posts_atomically(self):
+        known_at = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        effective_at = orvyquant.MarketTimestamp.from_unix_nanoseconds(20)
+        due_at = orvyquant.MarketTimestamp.from_unix_nanoseconds(30)
+        envelope = orvyquant.LifecycleEventEnvelope(
+            orvyquant.LifecycleEventKey("adapter", "firm", "dist-1", 1),
+            7,
+            orvyquant.LifecycleRevisionAction.ORIGINAL,
+            [7],
+            known_at,
+            effective_at,
+        )
+        lifecycle_event = orvyquant.InstrumentLifecycleEvent.custom(
+            envelope,
+            orvyquant.CustomLifecycleEvent("firm.distribution", "amount=5.00"),
+        )
+        feed = orvyquant.ReplayFeed()
+        handle = feed.append_lifecycle_event(lifecycle_event)
+        self.assertEqual(feed.append_lifecycle_event(lifecycle_event), handle)
+        self.assertEqual(len(feed), 2)
+
+        ledger = orvyquant.PortfolioLedger()
+        opening = orvyquant.Money.from_scaled_units(840, 1_000, 2)
+        self.assertTrue(ledger.open_cash_balance(opening))
+        self.assertTrue(
+            ledger.register_custom_terms(
+                7, 840, 2, 1, 0, "firm.instrument", "unit=share", known_at, known_at
+            )
+        )
+        states_seen = []
+
+        class LifecycleModel:
+            initial_state = 0
+
+            ## @brief Proposes a dividend receivable and an optional settled-cash adjustment.
+            def prepare(self, event, terms, account, state):
+                self.assert_custom_event(event, terms, account)
+                states_seen.append(state)
+                postings = orvyquant.LifecyclePostingPlan()
+                postings.create_receivable(
+                    event.envelope.key,
+                    orvyquant.Money.from_scaled_units(840, 500, 2),
+                    due_at,
+                )
+                postings.add_cash(orvyquant.Money.from_scaled_units(840, 25, 2))
+                return orvyquant.InstrumentLifecycleProposal(postings), state + 1
+
+            ## @brief Checks that replay supplies normalized terms and a read-only account copy.
+            @staticmethod
+            def assert_custom_event(event, terms, account):
+                assert event.payload_kind == "custom"
+                assert event.custom_payload.family_key == "firm.distribution"
+                assert terms["family_key"] == "firm.instrument"
+                assert account["cash"][0][0] == 840
+
+        model = LifecycleModel()
+        self.assertIsInstance(model, InstrumentLifecycleModel)
+
+        class Strategy:
+            ## @brief Accepts lifecycle replay callbacks without submitting orders.
+            def on_event(self, _event, _context):
+                return None
+
+        outcome = orvyquant.run_with_policies_accounted(
+            feed,
+            Strategy(),
+            lambda _event, _order, _accepted_at, _cutoff, _execution_id: None,
+            ledger,
+            lambda _fill, _before, _after: None,
+            lambda _fill, _before, _after: [],
+            lifecycle_model=model,
+        )
+
+        self.assertTrue(outcome.succeeded, outcome.error_kind)
+        self.assertEqual(states_seen, [0])
+        self.assertEqual(ledger.cash(840).scaled_units, 1_025)
+
+    ## @brief Keeps proposed Python model state private when native lifecycle posting fails.
+    def test_custom_lifecycle_model_does_not_commit_state_after_rejection(self):
+        timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        envelope = orvyquant.LifecycleEventEnvelope(
+            orvyquant.LifecycleEventKey("adapter", "firm", "bad-cash", 1),
+            7,
+            orvyquant.LifecycleRevisionAction.ORIGINAL,
+            [7],
+            timestamp,
+            timestamp,
+        )
+        feed = orvyquant.ReplayFeed()
+        feed.append_lifecycle_event(
+            orvyquant.InstrumentLifecycleEvent.custom(
+                envelope, orvyquant.CustomLifecycleEvent("firm.custom", "cash=missing")
+            )
+        )
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(ledger.register_custom_terms(7, 840, 2, 1, 0, "firm.instrument", "", timestamp, timestamp))
+        states_seen = []
+
+        class LifecycleModel:
+            initial_state = 0
+
+            ## @brief Stages a posting into an unopened currency balance.
+            def prepare(self, _event, _terms, _account, state):
+                states_seen.append(state)
+                postings = orvyquant.LifecyclePostingPlan()
+                postings.add_cash(orvyquant.Money.from_scaled_units(978, 1, 2))
+                return orvyquant.InstrumentLifecycleProposal(postings), state + 1
+
+        class Strategy:
+            ## @brief Accepts lifecycle replay callbacks without submitting orders.
+            def on_event(self, _event, _context):
+                return None
+
+        outcome = orvyquant.run_with_policies_accounted(
+            feed,
+            Strategy(),
+            lambda _event, _order, _accepted_at, _cutoff, _execution_id: None,
+            ledger,
+            lambda _fill, _before, _after: None,
+            lambda _fill, _before, _after: [],
+            lifecycle_model=LifecycleModel(),
+        )
+
+        self.assertFalse(outcome.succeeded)
+        self.assertEqual(outcome.error_kind, "instrument_lifecycle")
+        self.assertEqual(states_seen, [0])
+        self.assertIsNone(ledger.cash(978))
 
     ## @brief Runs user-defined fill, admission, risk, capital, timing, and report policies.
     def test_custom_policy_bundle_runs_through_native_accounting(self):

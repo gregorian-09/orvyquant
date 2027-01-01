@@ -329,6 +329,52 @@ namespace {
             append_event(event);
         }
 
+        /** @brief Registers and schedules both visibility phases of a lifecycle record.
+         * @param event Normalized event with source identity and two-time metadata.
+         * @return Stable handle; exact retries reuse the handle and do not duplicate events.
+         * @throws nanobind::value_error when the source event violates its lifecycle contract.
+         * Both replay events are reserved before the sidecar store changes, so vector
+         * growth cannot leave a registered record without its scheduled phases.
+         */
+        [[nodiscard]] orvyquant::LifecycleEventHandle append_lifecycle_event(
+                orvyquant::InstrumentLifecycleEvent event) {
+            ensure_mutable();
+            if (events_.size() > events_.max_size() - 2U) {
+                throw nb::value_error("replay feed cannot hold both lifecycle phases");
+            }
+            events_.reserve(events_.size() + 2U);
+            const auto inserted = lifecycle_store_.insert(std::move(event));
+            if (!inserted) {
+                throw nb::value_error("lifecycle event violates the source identity contract");
+            }
+            const auto receipt = inserted.value();
+            if (!receipt.is_new) {
+                return receipt.handle;
+            }
+            const auto announcement = lifecycle_store_.announcement(receipt.handle);
+            const auto effective = lifecycle_store_.effective(receipt.handle);
+            if (!announcement || !effective) {
+                throw nb::value_error("registered lifecycle event could not be scheduled");
+            }
+            const auto announcement_payload = orvyquant::ReplayPayload{announcement.value()};
+            const auto effective_payload = orvyquant::ReplayPayload{effective.value()};
+            const auto announcement_event = orvyquant::ReplayEvent::from_payload(
+                    announcement_payload, announcement.value().available_at);
+            const auto effective_event = orvyquant::ReplayEvent::from_payload(
+                    effective_payload, effective.value().available_at);
+            if (!announcement_event || !effective_event) {
+                throw nb::value_error("lifecycle event has invalid replay availability times");
+            }
+            events_.push_back(*announcement_event);
+            events_.push_back(*effective_event);
+            return receipt.handle;
+        }
+
+        /** @brief Borrows the run-owned sidecar needed to resolve lifecycle handles. */
+        [[nodiscard]] orvyquant::InstrumentLifecycleEventStore &lifecycle_event_store() const noexcept {
+            return lifecycle_store_;
+        }
+
         /**
          * @brief Appends an L2 snapshot while retaining its borrowed level arrays.
          * @param timestamp Source timestamp of the book observation.
@@ -617,8 +663,32 @@ namespace {
             if (merged_) {
                 const auto selected = *selected_feed_;
                 const auto row = merge_rows_.at(selected);
+                const auto &source_event = source_feeds_.at(selected)->events_.at(row);
+                if (const auto *lifecycle =
+                            std::get_if<orvyquant::LifecycleReplayEvent>(&source_event.payload())) {
+                    auto remapped_payload = orvyquant::ReplayPayload{source_event.payload()};
+                    auto &remapped_lifecycle =
+                            std::get<orvyquant::LifecycleReplayEvent>(remapped_payload);
+                    const auto &handle_map = lifecycle_handle_maps_.at(selected);
+                    remapped_lifecycle.handle =
+                            lifecycle->handle.value > 0 &&
+                                            lifecycle->handle.value <= handle_map.size()
+                                    ? handle_map.at(static_cast<std::size_t>(
+                                              lifecycle->handle.value - 1U))
+                                    : orvyquant::LifecycleEventHandle{0};
+                    const auto remapped = orvyquant::ReplayEvent::from_payload(
+                            remapped_payload, source_event.available_at());
+                    if (remapped) {
+                        remapped_event_ = *remapped;
+                        return orvyquant::ReplayFeedEventProxy{
+                                *remapped_event_,
+                                {.feed = orvyquant::ReplayFeedId{static_cast<std::uint32_t>(selected)},
+                                 .row = static_cast<std::uint64_t>(row)}};
+                    }
+                }
+                remapped_event_.reset();
                 return orvyquant::ReplayFeedEventProxy{
-                        source_feeds_.at(selected)->events_.at(row),
+                        source_event,
                         {.feed = orvyquant::ReplayFeedId{static_cast<std::uint32_t>(selected)},
                          .row = static_cast<std::uint64_t>(row)}};
             }
@@ -639,11 +709,14 @@ namespace {
         mutable std::vector<std::optional<orvyquant::MarketTimestamp>> merge_previous_times_;
         mutable std::optional<std::size_t> selected_feed_;
         mutable std::optional<orvyquant::ReplayFeedMergeDiagnostic> merge_error_;
+        mutable std::optional<orvyquant::ReplayEvent> remapped_event_;
         mutable bool replay_active_{false};
         mutable bool sealed_as_source_{};
         bool merged_{};
         mutable std::size_t direct_row_{};
         mutable bool direct_selected_{};
+        mutable orvyquant::InstrumentLifecycleEventStore lifecycle_store_;
+        std::vector<std::vector<orvyquant::LifecycleEventHandle>> lifecycle_handle_maps_;
 
         friend PythonReplayFeed merge_python_replay_feeds(const nb::iterable &, nb::object);
     };
@@ -692,6 +765,19 @@ namespace {
         }
         PythonReplayFeed merged{std::move(source_owners), std::move(source_feeds),
                                 std::move(tie_policy), std::move(declared_feed_order)};
+        merged.lifecycle_handle_maps_.reserve(merged.source_feeds_.size());
+        for (const auto *const source : merged.source_feeds_) {
+            auto handle_map = std::vector<orvyquant::LifecycleEventHandle>{};
+            handle_map.reserve(source->lifecycle_store_.records().size());
+            for (const auto &record : source->lifecycle_store_.records()) {
+                const auto inserted = merged.lifecycle_store_.insert(record);
+                if (!inserted) {
+                    throw nb::value_error("a source feed contains an invalid lifecycle record");
+                }
+                handle_map.push_back(inserted.value().handle);
+            }
+            merged.lifecycle_handle_maps_.push_back(std::move(handle_map));
+        }
         for (const auto *const source : merged.source_feeds_) {
             source->sealed_as_source_ = true;
         }
@@ -728,6 +814,17 @@ namespace {
         const Events *events_;
         bool acquired_{true};
     };
+
+    /** @brief Selects a feed-owned lifecycle store or an empty store for vector replay. */
+    template <typename Events>
+    orvyquant::InstrumentLifecycleEventStore &lifecycle_store_for(
+            const Events &events, orvyquant::InstrumentLifecycleEventStore &fallback) noexcept {
+        if constexpr (requires { events.lifecycle_event_store(); }) {
+            return events.lifecycle_event_store();
+        } else {
+            return fallback;
+        }
+    }
 
     /** @brief Copies one depth envelope into Python-owned scalar collections. */
     nb::dict depth_frame_values(const orvyquant::ReplayEvent &event) {
@@ -1815,6 +1912,45 @@ namespace {
             return inserted.has_value();
         }
 
+        /** @brief Registers normalized scales and opaque family-owned metadata. */
+        [[nodiscard]] bool register_custom_terms(
+                const nb::int_ &instrument_id, const nb::int_ &pricing_currency_id,
+                const nb::int_ &price_decimal_places, const nb::int_ &quantity_unit_id,
+                const nb::int_ &quantity_decimal_places, std::string family_key,
+                std::string normalized_metadata,
+                const orvyquant::MarketTimestamp effective_at,
+                const orvyquant::MarketTimestamp known_at) {
+            if (family_key.empty()) {
+                throw nb::value_error("family_key must not be empty");
+            }
+            const auto price_scale = make_price_scale(price_decimal_places);
+            const auto quantity_scale = checked_python_unsigned_integer(quantity_decimal_places);
+            if (quantity_scale > orvyquant::max_quantity_decimal_places) {
+                throw nb::value_error("quantity_decimal_places must be between 0 and 18");
+            }
+            const auto unit = checked_python_unsigned_integer(quantity_unit_id);
+            if (unit > std::numeric_limits<std::uint32_t>::max()) {
+                throw nb::value_error("quantity_unit_id must fit an unsigned 32-bit value");
+            }
+            const auto inserted = terms_.insert(orvyquant::InstrumentTermsRevision{
+                    .terms = {.instrument_id = orvyquant::InstrumentId{
+                                              instrument_id_value(instrument_id)},
+                              .asset_class = orvyquant::AssetClass::Other,
+                              .pricing_currency_id = currency_id_value(pricing_currency_id),
+                              .price_scale = price_scale,
+                              .quantity_unit_id = orvyquant::QuantityUnitId{
+                                      static_cast<std::uint32_t>(unit)},
+                              .quantity_decimal_places =
+                                      static_cast<std::uint8_t>(quantity_scale)},
+                    .family_terms = orvyquant::CustomInstrumentTerms{
+                            .family_key = std::move(family_key),
+                            .normalized_metadata = std::move(normalized_metadata)},
+                    .version = 1,
+                    .known_at = known_at,
+                    .effective_at = effective_at});
+            return inserted.has_value();
+        }
+
         [[nodiscard]] std::optional<orvyquant::Money> cash(
                 const nb::int_ &currency_id) const {
             return ledger_.cash(currency_id_value(currency_id));
@@ -2449,6 +2585,7 @@ namespace {
             nb::object order_validation_policy, nb::object hard_risk_gate,
             nb::object capital_execution_policy, nb::object order_eligibility,
             nb::object report_delivery, nb::object stop_trigger_policy,
+            nb::object lifecycle_model,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{events};
         if (!feed_guard.acquired()) {
@@ -2472,20 +2609,30 @@ namespace {
                     const orvyquant::ReplayInputCapabilities capabilities{
                             std::span<const orvyquant::InstrumentReplayCapabilities>{
                                     feed_capabilities}};
-                    const auto result = orvyquant::replay_with_accounting(
-                            events, execution, cash_model, fees, ledger.native(), adapter, 0, {},
-                            capabilities, {}, &ledger.terms(), validation, risk, capital,
-                            eligibility, delivery);
-                    if (result) {
-                        return PythonReplayOutcome{.succeeded = true, .error_kind = {}};
-                    }
-                    return PythonReplayOutcome{
-                            .succeeded = false,
-                            .error_kind = std::string{std::visit(
-                                    []<typename Error>(const Error &error) {
-                                        return accounting_error_kind(error);
-                                    },
-                                    result.error())}};
+                    return policy_detail::with_python_lifecycle_model(
+                            std::move(lifecycle_model), [&](auto &model) {
+                                orvyquant::OrderSubmissions orders;
+                                orvyquant::InstrumentLifecycleEventStore fallback_event_store;
+                                auto &event_store = lifecycle_store_for(events, fallback_event_store);
+                                const auto observer = [](const orvyquant::InstrumentLifecycleEvent &) {};
+                                const auto result =
+                                        orvyquant::replay_with_accounting_and_instrument_lifecycle(
+                                                events, execution, cash_model, fees, model,
+                                                event_store, ledger.terms(), ledger.native(), orders,
+                                                observer, adapter, 0, {}, capabilities, {},
+                                                validation, risk, eligibility, delivery, nullptr,
+                                                nullptr, nullptr, capital);
+                                if (result) {
+                                    return PythonReplayOutcome{.succeeded = true, .error_kind = {}};
+                                }
+                                return PythonReplayOutcome{
+                                        .succeeded = false,
+                                        .error_kind = std::string{std::visit(
+                                                []<typename Error>(const Error &error) {
+                                                    return accounting_error_kind(error);
+                                                },
+                                                result.error())}};
+                            });
                 });
     }
 
@@ -2497,13 +2644,15 @@ namespace {
             nb::object order_validation_policy, nb::object hard_risk_gate,
             nb::object capital_execution_policy, nb::object order_eligibility,
             nb::object report_delivery, nb::object stop_trigger_policy,
+            nb::object lifecycle_model,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         return run_with_python_policies_accounted(
                 feed, std::move(strategy), std::move(execution_policy), ledger,
                 std::move(cash_posting_model), std::move(fee_model),
                 std::move(order_validation_policy), std::move(hard_risk_gate),
                 std::move(capital_execution_policy), std::move(order_eligibility),
-                std::move(report_delivery), std::move(stop_trigger_policy), feed_capabilities);
+                std::move(report_delivery), std::move(stop_trigger_policy),
+                std::move(lifecycle_model), feed_capabilities);
     }
 
     /** @brief Runs execution and atomic ledger accounting with Python prepare adapters. */
@@ -2557,7 +2706,8 @@ namespace {
         PythonEquityObservationProvider valuation{std::move(valuation_callback)};
         PythonStrategyAdapter adapter{std::move(strategy)};
         orvyquant::OrderSubmissions orders;
-        orvyquant::InstrumentLifecycleEventStore event_store;
+        orvyquant::InstrumentLifecycleEventStore fallback_event_store;
+        auto &event_store = lifecycle_store_for(events, fallback_event_store);
         orvyquant::BuiltInInstrumentLifecycleModel lifecycle_model;
         const auto observer = [](const orvyquant::InstrumentLifecycleEvent &) {};
         const orvyquant::ReplayInputCapabilities capabilities{
@@ -2594,7 +2744,7 @@ namespace {
             PythonObservationSchedule schedule, nb::object order_validation_policy,
             nb::object hard_risk_gate, nb::object capital_execution_policy,
             nb::object order_eligibility, nb::object report_delivery,
-            nb::object stop_trigger_policy,
+            nb::object stop_trigger_policy, nb::object lifecycle_model,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         const PythonReplayRangeGuard feed_guard{events};
         if (!feed_guard.acquired()) {
@@ -2617,38 +2767,42 @@ namespace {
                     PythonFeePostingModel fees{std::move(fee_model)};
                     PythonEquityObservationProvider valuation{std::move(valuation_callback)};
                     PythonStrategyAdapter adapter{std::move(strategy)};
-                    orvyquant::OrderSubmissions orders;
-                    orvyquant::InstrumentLifecycleEventStore event_store;
-                    orvyquant::BuiltInInstrumentLifecycleModel lifecycle_model;
                     const auto observer = [](const orvyquant::InstrumentLifecycleEvent &) {};
                     const orvyquant::ReplayInputCapabilities capabilities{
                             std::span<const orvyquant::InstrumentReplayCapabilities>{
                                     feed_capabilities}};
-                    auto captured =
-                            orvyquant::replay_with_accounting_and_instrument_lifecycle_capture(
-                                    events, execution, cash_model, fees, lifecycle_model,
-                                    event_store, ledger.terms(), ledger.native(), orders, observer,
-                                    adapter, std::move(metadata), std::move(schedule),
-                                    std::move(valuation), 0, {}, capabilities, {}, validation,
-                                    risk, eligibility, delivery, {}, capital);
-                    if (!captured) {
-                        return PythonRunCaptureOutcome{.captured = false,
-                                                       .error_kind = "capture_setup"};
-                    }
-                    auto outcome = std::move(captured).value();
-                    std::string replay_error;
-                    if (outcome.replay_failure) {
-                        replay_error = std::visit(
-                                []<typename Error>(const Error &error) {
-                                    return std::string{accounting_error_kind(error)};
-                                },
-                                *outcome.replay_failure);
-                    }
-                    return PythonRunCaptureOutcome{
-                            .captured = true,
-                            .error_kind = {},
-                            .result = PythonRunResult{std::move(outcome.result),
-                                                      std::move(replay_error)}};
+                    return policy_detail::with_python_lifecycle_model(
+                            std::move(lifecycle_model), [&](auto &model) {
+                                orvyquant::OrderSubmissions orders;
+                                orvyquant::InstrumentLifecycleEventStore fallback_event_store;
+                                auto &event_store = lifecycle_store_for(events, fallback_event_store);
+                                auto captured =
+                                        orvyquant::replay_with_accounting_and_instrument_lifecycle_capture(
+                                                events, execution, cash_model, fees, model,
+                                                event_store, ledger.terms(), ledger.native(), orders,
+                                                observer, adapter, std::move(metadata),
+                                                std::move(schedule), std::move(valuation), 0, {},
+                                                capabilities, {}, validation, risk, eligibility,
+                                                delivery, {}, capital);
+                                if (!captured) {
+                                    return PythonRunCaptureOutcome{.captured = false,
+                                                                   .error_kind = "capture_setup"};
+                                }
+                                auto outcome = std::move(captured).value();
+                                std::string replay_error;
+                                if (outcome.replay_failure) {
+                                    replay_error = std::visit(
+                                            []<typename Error>(const Error &error) {
+                                                return std::string{accounting_error_kind(error)};
+                                            },
+                                            *outcome.replay_failure);
+                                }
+                                return PythonRunCaptureOutcome{
+                                        .captured = true,
+                                        .error_kind = {},
+                                        .result = PythonRunResult{std::move(outcome.result),
+                                                                  std::move(replay_error)}};
+                            });
                 });
     }
 
@@ -2660,7 +2814,7 @@ namespace {
             PythonObservationSchedule schedule, nb::object order_validation_policy,
             nb::object hard_risk_gate, nb::object capital_execution_policy,
             nb::object order_eligibility, nb::object report_delivery,
-            nb::object stop_trigger_policy,
+            nb::object stop_trigger_policy, nb::object lifecycle_model,
             const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
         return run_with_python_policies_accounted_capture(
                 feed, std::move(strategy), std::move(execution_policy), ledger,
@@ -2668,7 +2822,8 @@ namespace {
                 std::move(valuation_callback), std::move(metadata), std::move(schedule),
                 std::move(order_validation_policy), std::move(hard_risk_gate),
                 std::move(capital_execution_policy), std::move(order_eligibility),
-                std::move(report_delivery), std::move(stop_trigger_policy), feed_capabilities);
+                std::move(report_delivery), std::move(stop_trigger_policy),
+                std::move(lifecycle_model), feed_capabilities);
     }
 
     /** @brief Runs accounted next-bar-open replay and returns its canonical result. */
@@ -4315,6 +4470,12 @@ NB_MODULE(orvyquant, module) {
                  nb::arg("price_decimal_places"), nb::arg("quantity_unit_id"),
                  nb::arg("quantity_decimal_places"), nb::arg("effective_at"),
                  nb::arg("known_at"))
+            .def("register_custom_terms", &PythonPortfolioLedger::register_custom_terms,
+                 nb::arg("instrument_id"), nb::arg("pricing_currency_id"),
+                 nb::arg("price_decimal_places"), nb::arg("quantity_unit_id"),
+                 nb::arg("quantity_decimal_places"), nb::arg("family_key"),
+                 nb::arg("normalized_metadata"), nb::arg("effective_at"),
+                 nb::arg("known_at"))
             .def("cash", &PythonPortfolioLedger::cash, nb::arg("currency_id"))
             .def("cash_balances", &PythonPortfolioLedger::cash_balances)
             .def("positions", &PythonPortfolioLedger::positions)
@@ -5006,6 +5167,254 @@ NB_MODULE(orvyquant, module) {
                 return static_cast<std::uint32_t>(event.instrument_id);
             });
 
+    nb::enum_<orvyquant::LifecycleRevisionAction>(module, "LifecycleRevisionAction")
+            .value("ORIGINAL", orvyquant::LifecycleRevisionAction::Original)
+            .value("CORRECTION", orvyquant::LifecycleRevisionAction::Correction)
+            .value("CANCELLATION", orvyquant::LifecycleRevisionAction::Cancellation)
+            .value("SUPERSEDING", orvyquant::LifecycleRevisionAction::Superseding);
+
+    nb::class_<orvyquant::LifecycleEventKey>(module, "LifecycleEventKey")
+            .def(nb::new_([](std::string source_namespace, std::string source,
+                             std::string event_id, const nb::int_ &revision) {
+                     const auto value = checked_python_unsigned_integer(revision);
+                     if (value == 0) {
+                         throw nb::value_error("lifecycle revision must be positive");
+                     }
+                     return orvyquant::LifecycleEventKey{.source_namespace = std::move(source_namespace),
+                                                        .source = std::move(source),
+                                                        .event_id = std::move(event_id),
+                                                        .revision = value};
+                 }),
+                 nb::arg("source_namespace"), nb::arg("source"), nb::arg("event_id"),
+                 nb::arg("revision"))
+            .def_ro("source_namespace", &orvyquant::LifecycleEventKey::source_namespace)
+            .def_ro("source", &orvyquant::LifecycleEventKey::source)
+            .def_ro("event_id", &orvyquant::LifecycleEventKey::event_id)
+            .def_ro("revision", &orvyquant::LifecycleEventKey::revision);
+
+    nb::class_<orvyquant::LifecycleEventEnvelope>(module, "LifecycleEventEnvelope")
+            .def(nb::new_([](const orvyquant::LifecycleEventKey key,
+                             const nb::int_ &terms_instrument_id,
+                             const orvyquant::LifecycleRevisionAction action,
+                             const std::vector<nb::int_> &affected_instruments,
+                             const orvyquant::MarketTimestamp known_at,
+                             const orvyquant::MarketTimestamp effective_at,
+                             const std::optional<orvyquant::LifecycleEventKey> &supersedes) {
+                     std::vector<orvyquant::InstrumentId> instruments;
+                     instruments.reserve(affected_instruments.size());
+                     for (const auto &instrument : affected_instruments) {
+                         instruments.push_back(orvyquant::InstrumentId{
+                                 instrument_id_value(instrument)});
+                     }
+                     return orvyquant::LifecycleEventEnvelope{
+                             .key = key,
+                             .terms_instrument_id = orvyquant::InstrumentId{
+                                     instrument_id_value(terms_instrument_id)},
+                             .action = action,
+                             .affected_instruments = std::move(instruments),
+                             .known_at = known_at,
+                             .effective_at = effective_at,
+                             .supersedes = supersedes};
+                 }),
+                 nb::arg("key"), nb::arg("terms_instrument_id"), nb::arg("action"),
+                 nb::arg("affected_instruments"), nb::arg("known_at"),
+                 nb::arg("effective_at"), nb::arg("supersedes") = nb::none())
+            .def_ro("key", &orvyquant::LifecycleEventEnvelope::key)
+            .def_prop_ro("terms_instrument_id", [](const orvyquant::LifecycleEventEnvelope &value) {
+                return static_cast<std::uint32_t>(value.terms_instrument_id);
+            })
+            .def_ro("action", &orvyquant::LifecycleEventEnvelope::action)
+            .def_prop_ro("affected_instruments", [](const orvyquant::LifecycleEventEnvelope &value) {
+                std::vector<std::uint32_t> ids;
+                ids.reserve(value.affected_instruments.size());
+                for (const auto id : value.affected_instruments) {
+                    ids.push_back(static_cast<std::uint32_t>(id));
+                }
+                return ids;
+            })
+            .def_ro("known_at", &orvyquant::LifecycleEventEnvelope::known_at)
+            .def_ro("effective_at", &orvyquant::LifecycleEventEnvelope::effective_at)
+            .def_ro("supersedes", &orvyquant::LifecycleEventEnvelope::supersedes);
+
+    nb::class_<orvyquant::CustomLifecycleEvent>(module, "CustomLifecycleEvent")
+            .def(nb::new_([](std::string family_key, std::string normalized_payload) {
+                     return orvyquant::CustomLifecycleEvent{
+                             .family_key = std::move(family_key),
+                             .normalized_payload = std::move(normalized_payload)};
+                 }),
+                 nb::arg("family_key"), nb::arg("normalized_payload"))
+            .def_ro("family_key", &orvyquant::CustomLifecycleEvent::family_key)
+            .def_ro("normalized_payload", &orvyquant::CustomLifecycleEvent::normalized_payload);
+
+    nb::class_<orvyquant::InstrumentLifecycleEvent>(module, "InstrumentLifecycleEvent")
+            .def_static("custom", [](const orvyquant::LifecycleEventEnvelope &envelope,
+                                      const orvyquant::CustomLifecycleEvent &payload) {
+                return orvyquant::InstrumentLifecycleEvent{
+                        .envelope = envelope,
+                        .payload = orvyquant::InstrumentLifecyclePayload{payload}};
+            }, nb::arg("envelope"), nb::arg("payload"))
+            .def_ro("envelope", &orvyquant::InstrumentLifecycleEvent::envelope)
+            .def_prop_ro("payload_kind", [](const orvyquant::InstrumentLifecycleEvent &event) {
+                return std::holds_alternative<orvyquant::CustomLifecycleEvent>(event.payload)
+                               ? "custom"
+                               : "unsupported";
+            })
+            .def_prop_ro("custom_payload", [](const orvyquant::InstrumentLifecycleEvent &event) {
+                const auto *payload =
+                        std::get_if<orvyquant::CustomLifecycleEvent>(&event.payload);
+                if (payload == nullptr) {
+                    throw nb::value_error("lifecycle event does not contain custom payload data");
+                }
+                return *payload;
+            });
+
+    nb::class_<orvyquant::LifecycleSignedQuantity>(module, "LifecycleSignedQuantity")
+            .def(nb::new_([](const nb::int_ &scaled_units,
+                             const nb::int_ &decimal_places, const bool negative) {
+                     const auto scale = checked_python_unsigned_integer(decimal_places);
+                     const auto units = checked_python_unsigned_integer(scaled_units);
+                     if (scale > orvyquant::max_quantity_decimal_places ||
+                         (units == 0 && negative)) {
+                         throw nb::value_error("invalid lifecycle signed quantity");
+                     }
+                     return orvyquant::LifecycleSignedQuantity{
+                             .scaled_units = units,
+                             .decimal_places = static_cast<std::uint8_t>(scale),
+                             .negative = negative};
+                 }),
+                 nb::arg("scaled_units"), nb::arg("decimal_places"), nb::arg("negative"))
+            .def_ro("scaled_units", &orvyquant::LifecycleSignedQuantity::scaled_units)
+            .def_ro("decimal_places", &orvyquant::LifecycleSignedQuantity::decimal_places)
+            .def_ro("negative", &orvyquant::LifecycleSignedQuantity::negative);
+
+    nb::class_<orvyquant::LifecycleAssetLeg>(module, "LifecycleAssetLeg")
+            .def(nb::new_([](const nb::int_ &instrument_id,
+                             const orvyquant::LifecycleSignedQuantity quantity) {
+                     return orvyquant::LifecycleAssetLeg{
+                             .instrument_id = orvyquant::InstrumentId{
+                                     instrument_id_value(instrument_id)},
+                             .quantity = quantity};
+                 }),
+                 nb::arg("instrument_id"), nb::arg("quantity"))
+            .def_prop_ro("instrument_id", [](const orvyquant::LifecycleAssetLeg &leg) {
+                return static_cast<std::uint32_t>(leg.instrument_id);
+            })
+            .def_ro("quantity", &orvyquant::LifecycleAssetLeg::quantity);
+
+    nb::class_<orvyquant::LifecycleCashLeg>(module, "LifecycleCashLeg")
+            .def(nb::new_([](const orvyquant::Money amount) {
+                     return orvyquant::LifecycleCashLeg{.amount = amount};
+                 }), nb::arg("amount"))
+            .def_ro("amount", &orvyquant::LifecycleCashLeg::amount);
+
+    nb::class_<orvyquant::LifecycleDueObligation>(module, "LifecycleDueObligation")
+            .def(nb::new_([](const orvyquant::MarketTimestamp due_at,
+                             std::vector<orvyquant::LifecycleSettlementLeg> legs) {
+                     return orvyquant::LifecycleDueObligation{
+                             .due_at = due_at, .legs = std::move(legs)};
+                 }),
+                 nb::arg("due_at"), nb::arg("legs"))
+            .def_ro("due_at", &orvyquant::LifecycleDueObligation::due_at)
+            .def_prop_ro("leg_count", [](const orvyquant::LifecycleDueObligation &value) {
+                return value.legs.size();
+            });
+
+    nb::class_<orvyquant::LifecyclePostingPlan>(module, "LifecyclePostingPlan")
+            .def(nb::init<>())
+            .def("add_position", [](orvyquant::LifecyclePostingPlan &plan,
+                                     const nb::int_ &instrument_id,
+                                     const orvyquant::PositionSide direction,
+                                     const orvyquant::Quantity quantity) {
+                plan.positions.push_back(orvyquant::LifecyclePositionAdjustment{
+                        .instrument_id = orvyquant::InstrumentId{
+                                instrument_id_value(instrument_id)},
+                        .direction = direction,
+                        .quantity = quantity});
+            }, nb::arg("instrument_id"), nb::arg("direction"), nb::arg("quantity"))
+            .def("add_cash", [](orvyquant::LifecyclePostingPlan &plan,
+                                 const orvyquant::Money amount) {
+                plan.cash.push_back(orvyquant::LifecycleCashAdjustment{.amount = amount});
+            }, nb::arg("amount"))
+            .def("create_receivable", [](orvyquant::LifecyclePostingPlan &plan,
+                                           const orvyquant::LifecycleEventKey &id,
+                                           const orvyquant::Money amount,
+                                           const orvyquant::MarketTimestamp due_at) {
+                plan.receivables.push_back(orvyquant::CreateLifecycleReceivable{
+                        .id = id, .amount = amount, .due_at = due_at});
+            }, nb::arg("id"), nb::arg("amount"), nb::arg("due_at"))
+            .def("adjust_receivable", [](orvyquant::LifecyclePostingPlan &plan,
+                                           const orvyquant::LifecycleEventKey &id,
+                                           const orvyquant::Money delta) {
+                plan.receivables.push_back(
+                        orvyquant::AdjustLifecycleReceivable{.id = id, .delta = delta});
+            }, nb::arg("id"), nb::arg("delta"))
+            .def("cancel_receivable", [](orvyquant::LifecyclePostingPlan &plan,
+                                           const orvyquant::LifecycleEventKey &id) {
+                plan.receivables.push_back(orvyquant::CancelLifecycleReceivable{.id = id});
+            }, nb::arg("id"))
+            .def("pay_receivable", [](orvyquant::LifecyclePostingPlan &plan,
+                                        const orvyquant::LifecycleEventKey &id) {
+                plan.receivables.push_back(orvyquant::PayLifecycleReceivable{.id = id});
+            }, nb::arg("id"))
+            .def("create_obligation", [](orvyquant::LifecyclePostingPlan &plan,
+                                           const orvyquant::LifecycleEventKey &id,
+                                           const orvyquant::MarketTimestamp due_at,
+                                           std::vector<orvyquant::LifecycleSettlementLeg> legs) {
+                plan.obligations.push_back(orvyquant::CreateLifecycleObligation{
+                        .id = id, .due_at = due_at, .legs = std::move(legs)});
+            }, nb::arg("id"), nb::arg("due_at"), nb::arg("legs"))
+            .def("settle_obligation", [](orvyquant::LifecyclePostingPlan &plan,
+                                           const orvyquant::LifecycleEventKey &id) {
+                plan.obligations.push_back(orvyquant::SettleLifecycleObligation{.id = id});
+            }, nb::arg("id"))
+            .def("roll_obligation", [](orvyquant::LifecyclePostingPlan &plan,
+                                        const orvyquant::LifecycleEventKey &id,
+                                        const orvyquant::MarketTimestamp previous_due_at,
+                                        const orvyquant::MarketTimestamp next_due_at) {
+                plan.obligations.push_back(orvyquant::RollLifecycleObligation{
+                        .id = id, .previous_due_at = previous_due_at,
+                        .next_due_at = next_due_at});
+            }, nb::arg("id"), nb::arg("previous_due_at"), nb::arg("next_due_at"))
+            .def("amend_obligation", [](orvyquant::LifecyclePostingPlan &plan,
+                                         const orvyquant::LifecycleEventKey &id,
+                                         const orvyquant::MarketTimestamp expected_due_at,
+                                         const std::optional<orvyquant::LifecycleDueObligation> &replacement) {
+                plan.obligations.push_back(orvyquant::AmendLifecycleObligation{
+                        .id = id, .expected_due_at = expected_due_at,
+                        .replacement = replacement});
+            }, nb::arg("id"), nb::arg("expected_due_at"), nb::arg("replacement") = nb::none())
+            .def_prop_ro("position_count", [](const orvyquant::LifecyclePostingPlan &plan) {
+                return plan.positions.size();
+            })
+            .def_prop_ro("cash_count", [](const orvyquant::LifecyclePostingPlan &plan) {
+                return plan.cash.size();
+            })
+            .def_prop_ro("receivable_action_count", [](const orvyquant::LifecyclePostingPlan &plan) {
+                return plan.receivables.size();
+            })
+            .def_prop_ro("obligation_action_count", [](const orvyquant::LifecyclePostingPlan &plan) {
+                return plan.obligations.size();
+            });
+
+    nb::class_<orvyquant::InstrumentLifecycleProposal>(module, "InstrumentLifecycleProposal")
+            .def(nb::new_([](orvyquant::LifecyclePostingPlan postings) {
+                     return orvyquant::InstrumentLifecycleProposal{std::move(postings)};
+                 }), nb::arg("postings"))
+            .def("cancel_orders_for", [](orvyquant::InstrumentLifecycleProposal &proposal,
+                                          const nb::int_ &instrument_id) {
+                proposal.cancel_orders_for(orvyquant::InstrumentId{
+                        instrument_id_value(instrument_id)});
+            }, nb::arg("instrument_id"))
+            .def("close_instrument_at", [](orvyquant::InstrumentLifecycleProposal &proposal,
+                                            const nb::int_ &instrument_id,
+                                            const orvyquant::MarketTimestamp effective_at) {
+                proposal.close_instrument_at(orvyquant::InstrumentId{
+                                                     instrument_id_value(instrument_id)},
+                                             effective_at);
+            }, nb::arg("instrument_id"), nb::arg("effective_at"))
+            .def_prop_ro("postings", &orvyquant::InstrumentLifecycleProposal::postings,
+                         nb::rv_policy::reference_internal);
+
     nb::class_<orvyquant::ReplayEvent>(module, "ReplayEvent")
             .def_static("from_market_event", [](const orvyquant::MarketEvent &event, const orvyquant::MarketTimestamp available_at) {
                             const orvyquant::ReplayPayload payload{event};
@@ -5108,6 +5517,10 @@ NB_MODULE(orvyquant, module) {
     nb::class_<PythonReplayFeed>(module, "ReplayFeed")
             .def(nb::init<>())
             .def("append", &PythonReplayFeed::append, nb::arg("event"))
+            .def("append_lifecycle_event", [](PythonReplayFeed &feed,
+                                                const orvyquant::InstrumentLifecycleEvent &event) {
+                return feed.append_lifecycle_event(event).value;
+            }, nb::arg("event"))
             .def("append_depth_snapshot", [](PythonReplayFeed &feed, const orvyquant::MarketTimestamp timestamp, const orvyquant::MarketTimestamp available_at, const nb::int_ &instrument_id, const nb::int_ &book_id, std::vector<orvyquant::DepthLevel> bids, std::vector<orvyquant::DepthLevel> asks) { feed.append_depth_snapshot(timestamp, instrument_id_value(instrument_id),
                                                                                                                                                                                                                                                                                                                                        available_at, book_id_value(book_id),
                                                                                                                                                                                                                                                                                                                                        std::move(bids), std::move(asks)); }, nb::arg("timestamp"), nb::arg("available_at"), nb::arg("instrument_id"), nb::arg("book_id"), nb::arg("bids"), nb::arg("asks"))
@@ -5358,6 +5771,7 @@ NB_MODULE(orvyquant, module) {
                nb::object order_validation_policy, nb::object hard_risk_gate,
                nb::object capital_execution_policy, nb::object order_eligibility,
                nb::object report_delivery, nb::object stop_trigger_policy,
+               nb::object lifecycle_model,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_accounted(
                         events, std::move(strategy), std::move(execution_policy), ledger,
@@ -5365,7 +5779,7 @@ NB_MODULE(orvyquant, module) {
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(capital_execution_policy), std::move(order_eligibility),
                         std::move(report_delivery), std::move(stop_trigger_policy),
-                        feed_capabilities);
+                        std::move(lifecycle_model), feed_capabilities);
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("ledger"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -5375,6 +5789,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
             nb::arg("stop_trigger_policy") = nb::none(),
+            nb::arg("lifecycle_model") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay caller-defined policies while retaining native accounting transactions.");
@@ -5387,6 +5802,7 @@ NB_MODULE(orvyquant, module) {
                nb::object order_validation_policy, nb::object hard_risk_gate,
                nb::object capital_execution_policy, nb::object order_eligibility,
                nb::object report_delivery, nb::object stop_trigger_policy,
+               nb::object lifecycle_model,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_accounted_feed(
                         feed, std::move(strategy), std::move(execution_policy), ledger,
@@ -5394,7 +5810,7 @@ NB_MODULE(orvyquant, module) {
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(capital_execution_policy), std::move(order_eligibility),
                         std::move(report_delivery), std::move(stop_trigger_policy),
-                        feed_capabilities);
+                        std::move(lifecycle_model), feed_capabilities);
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("ledger"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -5404,6 +5820,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
             nb::arg("stop_trigger_policy") = nb::none(),
+            nb::arg("lifecycle_model") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay an owned feed with caller-defined policies and native accounting.");
@@ -5418,7 +5835,7 @@ NB_MODULE(orvyquant, module) {
                PythonObservationSchedule schedule, nb::object order_validation_policy,
                nb::object hard_risk_gate, nb::object capital_execution_policy,
                nb::object order_eligibility, nb::object report_delivery,
-               nb::object stop_trigger_policy,
+               nb::object stop_trigger_policy, nb::object lifecycle_model,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_accounted_capture(
                         events, std::move(strategy), std::move(execution_policy), ledger,
@@ -5427,7 +5844,7 @@ NB_MODULE(orvyquant, module) {
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(capital_execution_policy), std::move(order_eligibility),
                         std::move(report_delivery), std::move(stop_trigger_policy),
-                        feed_capabilities);
+                        std::move(lifecycle_model), feed_capabilities);
             },
             nb::arg("events"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("ledger"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -5438,6 +5855,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
             nb::arg("stop_trigger_policy") = nb::none(),
+            nb::arg("lifecycle_model") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay custom policies, account committed fills, and capture a RunResult.");
@@ -5450,7 +5868,7 @@ NB_MODULE(orvyquant, module) {
                PythonObservationSchedule schedule, nb::object order_validation_policy,
                nb::object hard_risk_gate, nb::object capital_execution_policy,
                nb::object order_eligibility, nb::object report_delivery,
-               nb::object stop_trigger_policy,
+               nb::object stop_trigger_policy, nb::object lifecycle_model,
                const std::vector<orvyquant::InstrumentReplayCapabilities> &feed_capabilities) {
                 return run_with_python_policies_accounted_capture_feed(
                         feed, std::move(strategy), std::move(execution_policy), ledger,
@@ -5459,7 +5877,7 @@ NB_MODULE(orvyquant, module) {
                         std::move(order_validation_policy), std::move(hard_risk_gate),
                         std::move(capital_execution_policy), std::move(order_eligibility),
                         std::move(report_delivery), std::move(stop_trigger_policy),
-                        feed_capabilities);
+                        std::move(lifecycle_model), feed_capabilities);
             },
             nb::arg("feed"), nb::arg("strategy"), nb::arg("execution_policy"),
             nb::arg("ledger"), nb::arg("cash_posting_model"), nb::arg("fee_model"),
@@ -5470,6 +5888,7 @@ NB_MODULE(orvyquant, module) {
             nb::arg("order_eligibility") = nb::none(),
             nb::arg("report_delivery") = nb::none(),
             nb::arg("stop_trigger_policy") = nb::none(),
+            nb::arg("lifecycle_model") = nb::none(),
             nb::arg("feed_capabilities") =
                     std::vector<orvyquant::InstrumentReplayCapabilities>{},
             "Replay custom policies from an owned feed and capture a RunResult.");

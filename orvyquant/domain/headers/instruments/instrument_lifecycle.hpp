@@ -364,6 +364,11 @@ namespace orvyquant {
             return &events_[static_cast<std::size_t>(handle.value - 1)];
         }
 
+        /// Returns registered normalized records in their stable one-based handle order.
+        [[nodiscard]] const std::deque<InstrumentLifecycleEvent> &records() const noexcept {
+            return events_;
+        }
+
         /// Resolves a source revision key to its compact event handle.
         [[nodiscard]] std::optional<LifecycleEventHandle> handle_for(
                 const LifecycleEventKey &key) const noexcept {

@@ -5,9 +5,11 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include "orvyquant/engine/headers/engine.hpp"
+#include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_midpoint.hpp"
 
 #include <algorithm>
@@ -130,8 +132,8 @@ namespace {
             }
 
             void commit(Proposal &&proposal) noexcept {
-                static_assert(std::is_nothrow_move_assignable_v<nb::object>);
-                state_ = std::move(proposal.next_state);
+                static_assert(std::is_nothrow_swappable_v<nb::object>);
+                std::swap(state_, proposal.next_state);
             }
 
         private:
@@ -224,6 +226,145 @@ namespace {
         private:
             nb::object policy_;
         };
+
+        /** @brief Stages Python lifecycle state and publishes it after native accounting commits. */
+        class InstrumentLifecycleModelAdapter {
+        public:
+            struct Proposal {
+                orvyquant::InstrumentLifecycleProposal native;
+                nb::object next_state;
+
+                [[nodiscard]] const orvyquant::LifecyclePostingPlan &postings() const noexcept {
+                    return native.postings();
+                }
+                [[nodiscard]] std::optional<orvyquant::InstrumentId>
+                cancel_orders_for_instrument() const noexcept {
+                    return native.cancel_orders_for_instrument();
+                }
+                [[nodiscard]] std::optional<orvyquant::InstrumentLifecycleCutoff>
+                trading_cutoff() const noexcept {
+                    return native.trading_cutoff();
+                }
+            };
+
+            explicit InstrumentLifecycleModelAdapter(nb::object policy)
+                : policy_{std::move(policy)} {
+                if (!nb::hasattr(policy_, "prepare") ||
+                    PyCallable_Check(policy_.attr("prepare").ptr()) == 0) {
+                    throw nb::type_error("lifecycle_model must provide callable prepare()");
+                }
+                state_ = nb::hasattr(policy_, "initial_state")
+                                 ? nb::borrow<nb::object>(policy_.attr("initial_state"))
+                                 : nb::none();
+            }
+
+            [[nodiscard]] orvyquant::Result<Proposal, orvyquant::LifecycleDiagnostic>
+            prepare(const orvyquant::InstrumentLifecycleEvent &event,
+                    const orvyquant::InstrumentTermsRevision &terms,
+                    const orvyquant::PortfolioLedger &ledger) const {
+                using Outcome = orvyquant::Result<Proposal, orvyquant::LifecycleDiagnostic>;
+                try {
+                    const auto next_input = nb::module_::import_("copy").attr("deepcopy")(state_);
+                    const auto prepared = policy_.attr("prepare")(
+                            nb::cast(event), terms_view(terms), ledger_snapshot(ledger), next_input);
+                    if (!nb::isinstance<nb::tuple>(prepared) || nb::len(prepared) != 2) {
+                        return Outcome::failure(diagnostic(event));
+                    }
+                    const auto values = nb::cast<nb::tuple>(prepared);
+                    auto native = nb::cast<orvyquant::InstrumentLifecycleProposal>(
+                            values.attr("__getitem__")(0));
+                    auto next_state = values.attr("__getitem__")(1);
+                    return Outcome::success(Proposal{
+                            .native = std::move(native),
+                            .next_state = std::move(next_state),
+                    });
+                } catch (...) {
+                    PyErr_Clear();
+                    return Outcome::failure(diagnostic(event));
+                }
+            }
+
+            void commit(Proposal &&proposal) noexcept {
+                static_assert(std::is_nothrow_move_assignable_v<nb::object>);
+                state_ = std::move(proposal.next_state);
+            }
+
+        private:
+            template <typename Value>
+            static void dict_set(nb::dict &target, const char *key, Value &&value) {
+                target.attr("__setitem__")(key, std::forward<Value>(value));
+            }
+
+            [[nodiscard]] static orvyquant::LifecycleDiagnostic diagnostic(
+                    const orvyquant::InstrumentLifecycleEvent &event) noexcept {
+                return orvyquant::LifecycleDiagnostic{
+                        .event = event.envelope.key,
+                        .instrument_id = event.envelope.terms_instrument_id,
+                        .issue = orvyquant::LifecyclePreparationIssue::InvalidEventData,
+                };
+            }
+
+            [[nodiscard]] static nb::dict terms_view(
+                    const orvyquant::InstrumentTermsRevision &revision) {
+                auto output = nb::dict();
+                dict_set(output, "instrument_id",
+                         static_cast<std::uint32_t>(revision.terms.instrument_id));
+                dict_set(output, "asset_class",
+                         static_cast<std::uint8_t>(revision.terms.asset_class));
+                dict_set(output, "pricing_currency_id",
+                         static_cast<std::uint32_t>(revision.terms.pricing_currency_id));
+                dict_set(output, "price_scale", nb::cast(revision.terms.price_scale));
+                dict_set(output, "quantity_unit_id",
+                         static_cast<std::uint32_t>(revision.terms.quantity_unit_id));
+                dict_set(output, "quantity_decimal_places",
+                         revision.terms.quantity_decimal_places);
+                dict_set(output, "version", revision.version);
+                dict_set(output, "known_at", nb::cast(revision.known_at));
+                dict_set(output, "effective_at", nb::cast(revision.effective_at));
+                std::visit([&]<typename Family>(const Family &family) {
+                    if constexpr (std::same_as<Family, orvyquant::CustomInstrumentTerms>) {
+                        dict_set(output, "family_key", family.family_key);
+                        dict_set(output, "normalized_metadata", family.normalized_metadata);
+                    }
+                }, revision.family_terms);
+                return output;
+            }
+
+            [[nodiscard]] static nb::dict ledger_snapshot(
+                    const orvyquant::PortfolioLedger &ledger) {
+                auto output = nb::dict();
+                auto cash = nb::list();
+                auto positions = nb::list();
+                if (!ledger.visit_cash_balances([&cash](const auto &currency, const auto &amount) {
+                        cash.append(nb::make_tuple(static_cast<std::uint32_t>(currency),
+                                                   nb::cast(amount)));
+                    }) ||
+                    !ledger.visit_positions([&positions](const auto &instrument,
+                                                         const auto &position) {
+                        positions.append(nb::make_tuple(static_cast<std::uint32_t>(instrument),
+                                                        nb::cast(position)));
+                    })) {
+                    throw std::runtime_error("lifecycle ledger snapshot is unavailable");
+                }
+                dict_set(output, "cash", std::move(cash));
+                dict_set(output, "positions", std::move(positions));
+                return output;
+            }
+
+            nb::object policy_;
+            mutable nb::object state_{nb::none()};
+        };
+
+        /** @brief Runs the generic native lifecycle model or a staged Python model. */
+        template <typename Callback>
+        auto with_python_lifecycle_model(nb::object policy, Callback &&callback) {
+            if (policy.is_none()) {
+                orvyquant::BuiltInInstrumentLifecycleModel model;
+                return std::invoke(std::forward<Callback>(callback), model);
+            }
+            InstrumentLifecycleModelAdapter model{std::move(policy)};
+            return std::invoke(std::forward<Callback>(callback), model);
+        }
 
         /** @brief Resolves a midpoint tick from Python or an immutable tick table. */
         class MidpointTickLookupAdapter {

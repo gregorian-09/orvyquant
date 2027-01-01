@@ -98,6 +98,25 @@ class IntentArbitrator(Protocol):
 
 
 @runtime_checkable
+class InstrumentLifecycleModel(Protocol):
+    """Stage one custom lifecycle proposal and its next model state.
+
+    ``prepare`` receives the normalized lifecycle event, an immutable mapping
+    of point-in-time instrument terms, a read-only cash/position snapshot, and
+    a deep copy of the previously committed state. It returns
+    ``(InstrumentLifecycleProposal, next_state)``. OrvyQuant commits ledger,
+    order cancellations, and the state transition atomically; a failed native
+    transaction does not publish ``next_state``.
+    """
+
+    initial_state: Any
+
+    def prepare(
+        self, event: Any, terms: Any, ledger: Any, state: Any
+    ) -> tuple[Any, Any]: ...
+
+
+@runtime_checkable
 class RunMetric(Protocol):
     """Evaluate one independently identified metric against an immutable run.
 
