@@ -1846,6 +1846,12 @@ namespace {
         std::optional<PythonRunResult> result;
     };
 
+    /** @brief Reports the atomic outcome of one manually posted fill and basis update. */
+    struct PythonCostBasisOutcome {
+        bool succeeded{};
+        std::string error_kind;
+    };
+
     /**
      * @brief Python-owned ledger whose committed state survives replay errors.
      * @note Access and mutation remain on the creating Python thread, matching
@@ -1862,6 +1868,24 @@ namespace {
 
         [[nodiscard]] bool open_cash_balance(const orvyquant::Money opening) {
             return ledger_.open_cash_balance(opening);
+        }
+
+        /** @brief Atomically posts a fill and publishes the Python model's staged state. */
+        [[nodiscard]] PythonCostBasisOutcome apply_trade_with_cost_basis(
+                policy_detail::TransactionalCostBasisModelAdapter &model,
+                const orvyquant::CostBasisInput &input,
+                const orvyquant::CashPosting &posting,
+                const std::vector<orvyquant::FeePosting> &fees) {
+            const auto result = orvyquant::apply_trade_with_cost_basis(
+                    ledger_, model, input, posting,
+                    std::span<const orvyquant::FeePosting>{fees});
+            if (result) {
+                return PythonCostBasisOutcome{.succeeded = true, .error_kind = {}};
+            }
+            const auto kind = std::holds_alternative<orvyquant::CostBasisError>(result.error())
+                                      ? "cost_basis_rejected"
+                                      : "ledger_rejected";
+            return PythonCostBasisOutcome{.succeeded = false, .error_kind = kind};
         }
 
         /** @brief Adds scale-only terms used by validation and result serialization.
@@ -4461,10 +4485,62 @@ NB_MODULE(orvyquant, module) {
             .def_ro("fees", &PythonPostedTrade::fees)
             .def_ro("accounting_sequence", &PythonPostedTrade::accounting_sequence);
 
+    nb::enum_<orvyquant::CostBasisError>(module, "CostBasisError")
+            .value("WRONG_THREAD", orvyquant::CostBasisError::WrongThread)
+            .value("INVALID_QUANTITY_SCALE", orvyquant::CostBasisError::InvalidQuantityScale)
+            .value("INVALID_ORDER_SIDE", orvyquant::CostBasisError::InvalidOrderSide)
+            .value("QUANTITY_OUT_OF_RANGE", orvyquant::CostBasisError::QuantityOutOfRange)
+            .value("STALE_PROPOSAL", orvyquant::CostBasisError::StaleProposal)
+            .value("STORAGE_OUT_OF_RANGE", orvyquant::CostBasisError::StorageOutOfRange)
+            .value("INVALID_POLICY_PROPOSAL", orvyquant::CostBasisError::InvalidPolicyProposal);
+
+    nb::class_<orvyquant::CostBasisInput>(module, "CostBasisInput")
+            .def(nb::new_([](orvyquant::Fill fill,
+                             const nb::int_ &pricing_currency_id,
+                             const orvyquant::PriceScale price_scale,
+                             const nb::int_ &quantity_decimal_places) {
+                     const auto scale = checked_python_unsigned_integer(quantity_decimal_places);
+                     if (scale > orvyquant::max_quantity_decimal_places) {
+                         throw nb::value_error("quantity_decimal_places must be between 0 and 18");
+                     }
+                     return orvyquant::CostBasisInput{
+                             .fill = std::move(fill),
+                             .pricing_currency = currency_id_value(pricing_currency_id),
+                             .price_scale = price_scale,
+                             .quantity_decimal_places = static_cast<std::uint8_t>(scale)};
+                 }),
+                 nb::arg("fill"), nb::arg("pricing_currency_id"), nb::arg("price_scale"),
+                 nb::arg("quantity_decimal_places"))
+            .def_prop_ro("fill", [](const orvyquant::CostBasisInput &input) {
+                return input.fill;
+            })
+            .def_prop_ro("pricing_currency_id", [](const orvyquant::CostBasisInput &input) {
+                return static_cast<std::uint32_t>(input.pricing_currency);
+            })
+            .def_prop_ro("price_scale", [](const orvyquant::CostBasisInput &input) {
+                return input.price_scale;
+            })
+            .def_prop_ro("quantity_decimal_places", [](const orvyquant::CostBasisInput &input) {
+                return input.quantity_decimal_places;
+            });
+
+    nb::class_<policy_detail::TransactionalCostBasisModelAdapter>(
+            module, "TransactionalCostBasisModelAdapter")
+            .def(nb::init<nb::object>(), nb::arg("model"))
+            .def_prop_ro("state", &policy_detail::TransactionalCostBasisModelAdapter::state_snapshot);
+
+    nb::class_<PythonCostBasisOutcome>(module, "CostBasisOutcome")
+            .def_ro("succeeded", &PythonCostBasisOutcome::succeeded)
+            .def_ro("error_kind", &PythonCostBasisOutcome::error_kind);
+
     nb::class_<PythonPortfolioLedger>(module, "PortfolioLedger")
             .def(nb::init<>())
             .def("open_cash_balance", &PythonPortfolioLedger::open_cash_balance,
                  nb::arg("opening"))
+            .def("apply_trade_with_cost_basis",
+                 &PythonPortfolioLedger::apply_trade_with_cost_basis,
+                 nb::arg("model"), nb::arg("input"), nb::arg("cash_posting"),
+                 nb::arg("fees") = std::vector<orvyquant::FeePosting>{})
             .def("register_scale_metadata", &PythonPortfolioLedger::register_scale_metadata,
                  nb::arg("instrument_id"), nb::arg("pricing_currency_id"),
                  nb::arg("price_decimal_places"), nb::arg("quantity_unit_id"),

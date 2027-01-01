@@ -32,6 +32,7 @@ MidpointSizeModel = policy_contracts.MidpointSizeModel
 ReplayFeedOrderingPolicy = policy_contracts.ReplayFeedOrderingPolicy
 RunMetric = policy_contracts.RunMetric
 InstrumentLifecycleModel = policy_contracts.InstrumentLifecycleModel
+TransactionalCostBasisModel = policy_contracts.TransactionalCostBasisModel
 
 
 def load_orvyquant_extension():
@@ -1463,6 +1464,75 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(outcome.error_kind, "instrument_lifecycle")
         self.assertEqual(states_seen, [0])
         self.assertIsNone(ledger.cash(978))
+
+    ## @brief Publishes Python cost-basis state only with a successful ledger fill.
+    def test_transactional_cost_basis_model_commits_with_ledger(self):
+        timestamp = orvyquant.MarketTimestamp.from_unix_nanoseconds(10)
+        ledger = orvyquant.PortfolioLedger()
+        self.assertTrue(ledger.open_cash_balance(
+            orvyquant.Money.from_scaled_units(840, 100, 2)
+        ))
+        prepared_ids = []
+
+        class BasisModel:
+            initial_state = ()
+
+            ## @brief Returns the next immutable model state for the proposed fill.
+            def prepare(self, cost_input, state):
+                prepared_ids.append(cost_input.fill.execution_id)
+                return (*state, cost_input.fill.execution_id)
+
+        model = orvyquant.TransactionalCostBasisModelAdapter(BasisModel())
+        fill = orvyquant.Fill.from_execution(
+            501,
+            601,
+            7,
+            orvyquant.OrderSide.BUY,
+            orvyquant.Price.from_scaled_units(10_000),
+            orvyquant.Quantity.from_scaled_units(10),
+            timestamp,
+        )
+        cost_input = orvyquant.CostBasisInput(
+            fill, 840, orvyquant.PriceScale.from_decimal_places(2), 0
+        )
+        unaffordable = orvyquant.CashPosting.for_execution(
+            orvyquant.Money.from_scaled_units(978, -1_000, 2), 501, timestamp
+        )
+        rejected = ledger.apply_trade_with_cost_basis(model, cost_input, unaffordable)
+        self.assertFalse(rejected.succeeded)
+        self.assertEqual(model.state, ())
+        unchanged_cash = ledger.cash(840)
+        self.assertIsNotNone(unchanged_cash)
+        self.assertEqual(unchanged_cash.scaled_units, 100)
+
+        affordable_fill = orvyquant.Fill.from_execution(
+            501,
+            601,
+            7,
+            orvyquant.OrderSide.BUY,
+            orvyquant.Price.from_scaled_units(100),
+            orvyquant.Quantity.from_scaled_units(1),
+            timestamp,
+        )
+        affordable_input = orvyquant.CostBasisInput(
+            affordable_fill, 840, orvyquant.PriceScale.from_decimal_places(2), 0
+        )
+        affordable_posting = orvyquant.CashPosting.for_execution(
+            orvyquant.Money.from_scaled_units(840, -100, 2), 501, timestamp
+        )
+        committed = ledger.apply_trade_with_cost_basis(
+            model, affordable_input, affordable_posting
+        )
+        self.assertTrue(committed.succeeded, committed.error_kind)
+        self.assertEqual(model.state, (501,))
+        self.assertEqual(prepared_ids, [501, 501])
+
+        retried = ledger.apply_trade_with_cost_basis(
+            model, affordable_input, affordable_posting
+        )
+        self.assertTrue(retried.succeeded, retried.error_kind)
+        self.assertEqual(prepared_ids, [501, 501])
+        self.assertEqual(model.state, (501,))
 
     ## @brief Runs user-defined fill, admission, risk, capital, timing, and report policies.
     def test_custom_policy_bundle_runs_through_native_accounting(self):

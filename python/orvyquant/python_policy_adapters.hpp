@@ -10,11 +10,13 @@
 
 #include "orvyquant/engine/headers/engine.hpp"
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
+#include "orvyquant/domain/headers/accounting/cost_basis.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_midpoint.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -353,6 +355,77 @@ namespace {
 
             nb::object policy_;
             mutable nb::object state_{nb::none()};
+        };
+
+        /** @brief Adapts Python cost-basis state through a native no-throw commit. */
+        class TransactionalCostBasisModelAdapter {
+        public:
+            struct Proposal {
+                nb::object next_state;
+                std::uint64_t version{};
+            };
+
+            using proposal_type = Proposal;
+
+            explicit TransactionalCostBasisModelAdapter(nb::object model)
+                : model_{std::move(model)} {
+                if (!nb::hasattr(model_, "prepare") ||
+                    PyCallable_Check(model_.attr("prepare").ptr()) == 0) {
+                    throw nb::type_error("cost_basis_model must provide callable prepare()");
+                }
+                auto initial = nb::hasattr(model_, "initial_state")
+                                       ? nb::borrow<nb::object>(model_.attr("initial_state"))
+                                       : nb::none();
+                state_ = copy_state(initial);
+            }
+
+            [[nodiscard]] orvyquant::Result<Proposal, orvyquant::CostBasisError> prepare(
+                    const orvyquant::CostBasisInput &input) {
+                using Outcome = orvyquant::Result<Proposal, orvyquant::CostBasisError>;
+                if (version_ == std::numeric_limits<std::uint64_t>::max()) {
+                    return Outcome::failure(orvyquant::CostBasisError::StaleProposal);
+                }
+                try {
+                    auto next = model_.attr("prepare")(
+                            nb::cast(input), copy_state(state_));
+                    next = copy_state(next);
+                    return Outcome::success(Proposal{
+                            .next_state = std::move(next),
+                            .version = version_});
+                } catch (...) {
+                    PyErr_Clear();
+                    return Outcome::failure(
+                            orvyquant::CostBasisError::InvalidPolicyProposal);
+                }
+            }
+
+            [[nodiscard]] bool ready(const Proposal &proposal) const noexcept {
+                return proposal.version == version_ &&
+                       version_ != std::numeric_limits<std::uint64_t>::max();
+            }
+
+            [[nodiscard]] bool commit(Proposal &&proposal) noexcept {
+                if (!ready(proposal)) {
+                    return false;
+                }
+                static_assert(std::is_nothrow_swappable_v<nb::object>);
+                std::swap(state_, proposal.next_state);
+                ++version_;
+                return true;
+            }
+
+            [[nodiscard]] nb::object state_snapshot() const {
+                return copy_state(state_);
+            }
+
+        private:
+            [[nodiscard]] static nb::object copy_state(const nb::object &state) {
+                return nb::module_::import_("copy").attr("deepcopy")(state);
+            }
+
+            nb::object model_;
+            nb::object state_{nb::none()};
+            std::uint64_t version_{};
         };
 
         /** @brief Runs the generic native lifecycle model or a staged Python model. */

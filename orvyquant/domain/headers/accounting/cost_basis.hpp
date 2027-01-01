@@ -45,6 +45,7 @@ namespace orvyquant {
         QuantityOutOfRange,      ///< Rescaling quantity for FIFO matching would overflow.
         StaleProposal,           ///< Another proposal committed after this one was staged.
         StorageOutOfRange,       ///< The book cannot represent another instrument or lot.
+        InvalidPolicyProposal,   ///< A user-defined cost-basis model returned an invalid proposal.
     };
 
     /// Result when an atomic fill and its cost-basis proposal are applied together.

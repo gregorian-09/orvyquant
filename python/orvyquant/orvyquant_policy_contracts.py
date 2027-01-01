@@ -117,6 +117,22 @@ class InstrumentLifecycleModel(Protocol):
 
 
 @runtime_checkable
+class TransactionalCostBasisModel(Protocol):
+    """Compute the next cost-basis state for one committed fill.
+
+    ``prepare`` receives an immutable fill/scale input and a deep copy of the
+    previously committed state. It returns the proposed next state. The
+    native ledger publishes that state with a no-throw swap only after the
+    fill and its cash/fee postings commit; rejected fills leave model state
+    unchanged.
+    """
+
+    initial_state: Any
+
+    def prepare(self, input: Any, state: Any) -> Any: ...
+
+
+@runtime_checkable
 class RunMetric(Protocol):
     """Evaluate one independently identified metric against an immutable run.
 
