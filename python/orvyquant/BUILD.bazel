@@ -72,6 +72,10 @@ cc_library(
         "//:engine",
         "@nanobind//:nanobind",
     ],
+    local_defines = select({
+        ":wheel_windows_x86_64": ["NB_BUILD"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:private"],
 )
 
