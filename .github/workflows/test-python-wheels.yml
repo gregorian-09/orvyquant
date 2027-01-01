@@ -108,13 +108,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python }}
-
       - uses: bazel-contrib/setup-bazel@0.19.2
         with:
           bazelisk-version: 1.30.0
+
+      - name: Select manylinux Python
+        id: manylinux-python
+        shell: bash
+        run: |
+          python_tag=cp${{ matrix.python }}
+          python_tag="${python_tag/./}"
+          python_path="/opt/python/${python_tag}-${python_tag}/bin/python"
+          test -x "$python_path"
+          echo "$(dirname "$python_path")" >> "$GITHUB_PATH"
+          echo "path=$python_path" >> "$GITHUB_OUTPUT"
 
       - name: Build wheel
         shell: bash
@@ -127,7 +134,7 @@ jobs:
       - name: Install wheel and verify its public import
         shell: bash
         run: |
-          python - <<'PY'
+          "${{ steps.manylinux-python.outputs.path }}" - <<'PY'
           from pathlib import Path
           import subprocess
           import sys
@@ -145,7 +152,7 @@ jobs:
           )
           PY
 
-          python - <<'PY'
+          "${{ steps.manylinux-python.outputs.path }}" - <<'PY'
           import orvyquant
 
           scale = orvyquant.PriceScale.from_decimal_places(2)

@@ -43,7 +43,10 @@ namespace orvyquant {
 
         inline void append_integer(std::string &output, const auto value) {
             std::array<char, std::numeric_limits<decltype(value)>::digits10 + 4> buffer{};
-            const auto [end, error] = std::to_chars(buffer.data(), std::ranges::end(buffer), value);
+            const auto [end, error] = std::to_chars(
+                    buffer.data(),
+                    std::ranges::next(buffer.data(), static_cast<std::ptrdiff_t>(buffer.size())),
+                    value);
             if (error == std::errc{}) {
                 output.append(buffer.data(), end);
             } else {
@@ -57,8 +60,10 @@ namespace orvyquant {
                 return;
             }
             std::array<char, 64> buffer{};
-            const auto [end, error] = std::to_chars(buffer.data(), std::ranges::end(buffer), value,
-                                                    std::chars_format::general);
+            const auto [end, error] = std::to_chars(
+                    buffer.data(),
+                    std::ranges::next(buffer.data(), static_cast<std::ptrdiff_t>(buffer.size())),
+                    value, std::chars_format::general);
             if (error == std::errc{}) {
                 output.append(buffer.data(), end);
             } else {

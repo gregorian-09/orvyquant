@@ -421,4 +421,20 @@ namespace orvyquant {
 
 } // namespace orvyquant
 
+namespace std {
+
+    template <template <class> class TQual, template <class> class UQual>
+    struct basic_common_reference<orvyquant::ReplayFeedEventProxy, orvyquant::ReplayEvent, TQual,
+                                  UQual> {
+        using type = const orvyquant::ReplayEvent &;
+    };
+
+    template <template <class> class TQual, template <class> class UQual>
+    struct basic_common_reference<orvyquant::ReplayEvent, orvyquant::ReplayFeedEventProxy, TQual,
+                                  UQual> {
+        using type = const orvyquant::ReplayEvent &;
+    };
+
+} // namespace std
+
 #endif

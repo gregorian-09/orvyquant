@@ -257,6 +257,10 @@ namespace {
                 return owner_->current_proxy();
             }
 
+            [[nodiscard]] bool reached_end() const noexcept {
+                return !owner_ || !selected_ || owner_->at_end();
+            }
+
             Iterator &operator++() {
                 owner_->advance();
                 selected_ = !owner_->at_end();
@@ -266,7 +270,7 @@ namespace {
             void operator++(int) { ++*this; }
 
             friend bool operator==(const Iterator &iterator, Sentinel /*unused*/) noexcept {
-                return !iterator.owner_ || !iterator.selected_ || iterator.owner_->at_end();
+                return iterator.reached_end();
             }
 
             friend bool operator==(Sentinel sentinel, const Iterator &iterator) noexcept {
