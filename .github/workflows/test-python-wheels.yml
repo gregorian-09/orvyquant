@@ -46,6 +46,8 @@ jobs:
           build_options=()
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             build_options+=(--cxxopt=/std:c++latest)
+            python_library_dir="$(python -c 'import sys; from pathlib import Path; print((Path(sys.base_prefix) / "libs").as_posix())')"
+            build_options+=(--linkopt="/LIBPATH:${python_library_dir}")
           fi
           bazel build --jobs=2 \
             "${build_options[@]}" \
