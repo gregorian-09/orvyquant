@@ -1,6 +1,59 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
 load("@rules_python//python:defs.bzl", "py_library")
+load("@rules_python//python:packaging.bzl", "py_wheel")
+
+config_setting(
+    name = "wheel_python_312",
+    flag_values = {"@rules_python//python/config_settings:python_version": "3.12"},
+)
+
+config_setting(
+    name = "wheel_python_313",
+    flag_values = {"@rules_python//python/config_settings:python_version": "3.13"},
+)
+
+config_setting(
+    name = "wheel_python_314",
+    flag_values = {"@rules_python//python/config_settings:python_version": "3.14"},
+)
+
+config_setting(
+    name = "wheel_linux_x86_64",
+    constraint_values = ["@platforms//cpu:x86_64", "@platforms//os:linux"],
+)
+
+config_setting(
+    name = "wheel_linux_aarch64",
+    constraint_values = ["@platforms//cpu:aarch64", "@platforms//os:linux"],
+)
+
+config_setting(
+    name = "wheel_manylinux_2_28_x86_64",
+    constraint_values = ["@platforms//cpu:x86_64", "@platforms//os:linux"],
+    values = {"define": "ORVYQUANT_WHEEL_PLATFORM=manylinux_2_28_x86_64"},
+)
+
+config_setting(
+    name = "wheel_manylinux_2_28_aarch64",
+    constraint_values = ["@platforms//cpu:aarch64", "@platforms//os:linux"],
+    values = {"define": "ORVYQUANT_WHEEL_PLATFORM=manylinux_2_28_aarch64"},
+)
+
+config_setting(
+    name = "wheel_macos_x86_64",
+    constraint_values = ["@platforms//cpu:x86_64", "@platforms//os:macos"],
+)
+
+config_setting(
+    name = "wheel_macos_arm64",
+    constraint_values = ["@platforms//cpu:arm64", "@platforms//os:macos"],
+)
+
+config_setting(
+    name = "wheel_windows_x86_64",
+    constraint_values = ["@platforms//cpu:x86_64", "@platforms//os:windows"],
+)
 
 py_library(
     name = "orvyquant_policy_contracts",
@@ -25,6 +78,44 @@ cc_library(
 cc_shared_library(
     name = "orvyquant_python",
     deps = [":orvyquant_python_impl"],
-    shared_lib_name = "orvyquant.so",
+    shared_lib_name = select({
+        "@platforms//os:windows": "orvyquant.pyd",
+        "//conditions:default": "orvyquant.so",
+    }),
     visibility = ["//visibility:public"],
+)
+
+py_wheel(
+    name = "orvyquant_wheel",
+    distribution = "orvyquant",
+    version = "0.1.0",
+    python_tag = select({
+        ":wheel_python_312": "cp312",
+        ":wheel_python_313": "cp313",
+        ":wheel_python_314": "cp314",
+        "//conditions:default": "cp314",
+    }),
+    abi = select({
+        ":wheel_python_312": "cp312",
+        ":wheel_python_313": "cp313",
+        ":wheel_python_314": "cp314",
+        "//conditions:default": "cp314",
+    }),
+    platform = select({
+        ":wheel_manylinux_2_28_x86_64": "manylinux_2_28_x86_64",
+        ":wheel_manylinux_2_28_aarch64": "manylinux_2_28_aarch64",
+        ":wheel_macos_x86_64": "macosx_11_0_x86_64",
+        ":wheel_macos_arm64": "macosx_11_0_arm64",
+        ":wheel_windows_x86_64": "win_amd64",
+        ":wheel_linux_aarch64": "linux_aarch64",
+        ":wheel_linux_x86_64": "linux_x86_64",
+        "//conditions:default": "linux_x86_64",
+    }),
+    python_requires = ">=3.12",
+    strip_path_prefixes = ["python/orvyquant"],
+    summary = "Event-driven financial backtesting in C++ with Python strategy and policy bindings.",
+    deps = [
+        ":orvyquant_policy_contracts",
+        ":orvyquant_python",
+    ],
 )

@@ -346,6 +346,36 @@ bazel build //python/orvyquant:orvyquant_python
 bazel test //:python_binding_test --jobs=1 --cache_test_results=no
 ```
 
+Build a wheel for the active platform and a selected CPython minor version
+(3.12 through 3.14):
+
+```bash
+bazel build //python/orvyquant:orvyquant_wheel --jobs=1 \
+  --@rules_python//python/config_settings:python_version=3.12
+```
+
+Use the matching Python version flag for each wheel. Builds on native macOS
+and Windows hosts produce their corresponding platform wheels. Native Linux
+builds use a host-specific `linux_*` tag. For portable glibc Linux wheels,
+build inside a manylinux 2.28 environment and set the matching platform tag:
+
+```bash
+bazel build //python/orvyquant:orvyquant_wheel --jobs=1 \
+  --@rules_python//python/config_settings:python_version=3.12 \
+  --define=ORVYQUANT_WHEEL_PLATFORM=manylinux_2_28_x86_64
+```
+
+The wheel target is configured for CPython 3.12–3.14 on x86_64 and arm64
+Linux, x86_64 and arm64 macOS, and x86_64 Windows. Python 3.12 and 3.14 wheels
+were built and imported locally. Python 3.15 is currently unsupported by the
+pinned `rules_python` 1.7.0 toolchain, which resolves it to prerelease headers
+that fail in nanobind.
+Support for Python 3.15 requires a toolchain update and a passing build.
+These are version-specific CPython ABI wheels; PyPy and free-threaded CPython
+wheels are not included. Linux wheels use `manylinux_2_28` only when explicitly
+selected and built in the corresponding manylinux environment. Alpine's musl
+ABI needs separate `musllinux` wheels.
+
 Ruff checks and formats the Python test sources:
 
 ```bash
@@ -359,5 +389,7 @@ grouped direct-order commands, and canonical result capture for every built-in
 accounted execution policy are in place. Python user-defined execution, risk,
 and fee-commit policies remain composed in C++; Python cash and fee callbacks
 cover transaction preparation only. Event-batch callback delivery and
-callback-performance measurement remain separate work. Package metadata,
-wheel distribution, and a supported Python-version matrix are also deferred.
+callback-performance measurement remain separate work. Wheel generation is
+configured for CPython 3.12–3.14 across the documented operating-system and
+architecture matrix; release automation and validation on native macOS and
+Windows builders remain to be completed.
