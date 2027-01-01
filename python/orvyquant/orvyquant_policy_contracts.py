@@ -133,6 +133,27 @@ class TransactionalCostBasisModel(Protocol):
 
 
 @runtime_checkable
+class TradeRealizationModel(Protocol):
+    """Allocate family-specific realized P&L from committed run facts."""
+
+    def realize(self, run: Any) -> Any: ...
+
+
+@runtime_checkable
+class TradeGroupingModel(Protocol):
+    """Group immutable position transitions and realization allocations into cycles."""
+
+    def group(self, run: Any, realizations: Any) -> Any: ...
+
+
+@runtime_checkable
+class TradeCostAllocationModel(Protocol):
+    """Attribute committed fee postings to the grouped trade cycles."""
+
+    def allocate(self, run: Any, outcomes: Any) -> Any: ...
+
+
+@runtime_checkable
 class RunMetric(Protocol):
     """Evaluate one independently identified metric against an immutable run.
 

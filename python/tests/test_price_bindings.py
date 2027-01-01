@@ -33,6 +33,9 @@ ReplayFeedOrderingPolicy = policy_contracts.ReplayFeedOrderingPolicy
 RunMetric = policy_contracts.RunMetric
 InstrumentLifecycleModel = policy_contracts.InstrumentLifecycleModel
 TransactionalCostBasisModel = policy_contracts.TransactionalCostBasisModel
+TradeRealizationModel = policy_contracts.TradeRealizationModel
+TradeGroupingModel = policy_contracts.TradeGroupingModel
+TradeCostAllocationModel = policy_contracts.TradeCostAllocationModel
 
 
 def load_orvyquant_extension():
@@ -2396,6 +2399,63 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(metrics["ending_equity"]["value"].scaled_units, 969_400)
         self.assertEqual(metrics["equity_change"]["value"].scaled_units, -30_600)
 
+        callback_order = []
+
+        class RealizationModel:
+            ## @brief Supplies no family allocations while retaining native position grouping.
+            def realize(self, run):
+                callback_order.append(("realize", run.metadata.run_id))
+                return orvyquant.TradeRealizationSeries()
+
+        class GroupingModel:
+            ## @brief Confirms the run and returns a structurally empty custom grouping.
+            def group(self, run, realizations):
+                callback_order.append(("group", run.metadata.run_id, realizations.is_consistent()))
+                return orvyquant.TradeOutcomeSeries()
+
+        class CostAllocationModel:
+            ## @brief Returns an explicit no-cost allocation for the captured facts.
+            def allocate(self, run, outcomes):
+                callback_order.append(("allocate", run.metadata.run_id, outcomes.is_consistent()))
+                return orvyquant.TradeCostAllocationSeries("python.no-cost", "1")
+
+        realization_model = RealizationModel()
+        grouping_model = GroupingModel()
+        cost_model = CostAllocationModel()
+        self.assertIsInstance(realization_model, TradeRealizationModel)
+        self.assertIsInstance(grouping_model, TradeGroupingModel)
+        self.assertIsInstance(cost_model, TradeCostAllocationModel)
+        analysis = result.analyze_trade_outcomes(
+            realization_model, grouping_model, cost_model
+        )
+        self.assertTrue(analysis.succeeded, analysis.error_kind)
+        self.assertEqual(analysis.result.statistics.open_cycle_count, 0)
+        self.assertEqual(
+            callback_order,
+            [
+                ("realize", "python-capture-1"),
+                ("group", "python-capture-1", True),
+                ("allocate", "python-capture-1", True),
+            ],
+        )
+
+        class InvalidRealizationModel:
+            ## @brief Returns duplicate coverage rows so native grouping rejects the output.
+            def realize(self, _run):
+                series = orvyquant.TradeRealizationSeries()
+                row = orvyquant.TradeRealizationCoverage(
+                    7,
+                    "python.realization",
+                    "1",
+                    orvyquant.TradeRealizationStatus.UNSUPPORTED,
+                )
+                series.coverage = [row, row]
+                return series
+
+        rejected_analysis = result.analyze_trade_outcomes(InvalidRealizationModel())
+        self.assertFalse(rejected_analysis.succeeded)
+        self.assertEqual(rejected_analysis.stage, "grouping")
+
         class CustomReturnMetric:
             ## @brief Declares a run-level ratio metric requiring two complete samples.
             def definition(self):
@@ -2477,6 +2537,163 @@ class AccountingBindingTest(unittest.TestCase):
         self.assertEqual(
             custom_results[3]["diagnostics"][0]["code"], "invalid-metric-definition"
         )
+
+        native_returns = result.calculate_return_series()
+        self.assertTrue(native_returns["succeeded"], native_returns["error_kind"])
+        self.assertTrue(native_returns["series"].is_consistent())
+        self.assertEqual(native_returns["series"].status, orvyquant.MetricStatus.VALID)
+        native_experiment = orvyquant.ExperimentSelection(
+            "native-search", "1", result, [7]
+        )
+        native_trial = native_experiment.add_trial("native", "config-a", result)
+        self.assertTrue(native_trial["recorded"])
+        self.assertTrue(native_trial["eligible"])
+        native_experiment.mark_search_history_complete()
+        insufficient_dsr = native_experiment.calculate_deflated_sharpe(
+            "native", 0.0, 2, 3.0, "declared-grid-search-count"
+        )
+        self.assertTrue(insufficient_dsr["succeeded"], insufficient_dsr["error_kind"])
+        self.assertEqual(insufficient_dsr["probability"]["status"], "insufficient_input")
+        insufficient_pbo = native_experiment.calculate_pbo(
+            4,
+            orvyquant.CscvSelectionMetric.MEAN_RETURN,
+            orvyquant.CscvRankTieRule.MIDRANK,
+            100,
+        )
+        self.assertFalse(insufficient_pbo["succeeded"])
+        self.assertEqual(insufficient_pbo["error_kind"], "insufficient_trials")
+
+        def make_return_series(simple_returns):
+            ## @brief Builds a scale-explicit four-period series with three flow cuts.
+            boundary_times = [
+                orvyquant.MarketTimestamp.from_unix_nanoseconds(12),
+                orvyquant.MarketTimestamp.from_unix_nanoseconds(14),
+                orvyquant.MarketTimestamp.from_unix_nanoseconds(16),
+            ]
+
+            def money(units):
+                return orvyquant.Money.from_scaled_units(840, units, 2)
+
+            def observation(at, units):
+                amount = money(units)
+                component = orvyquant.EquityObservationComponent(
+                    orvyquant.EquityComponentKind.CASH,
+                    840,
+                    None,
+                    amount,
+                    amount,
+                )
+                return orvyquant.EquityObservation(
+                    at,
+                    orvyquant.EquityObservationStatus.COMPLETE,
+                    amount,
+                    [component],
+                )
+
+            start_units = [1_000_000]
+            end_units = []
+            flow_boundaries = []
+            for period_index, simple_return in enumerate(simple_returns):
+                finish_units = round(start_units[period_index] * (1.0 + simple_return))
+                end_units.append(finish_units)
+                if period_index < len(boundary_times):
+                    next_start_units = finish_units + 2_000
+                    boundary_time = boundary_times[period_index]
+                    flow_boundaries.append(
+                        orvyquant.PortfolioFlowBoundary(
+                            boundary_time,
+                            observation(boundary_time, finish_units),
+                            observation(boundary_time, next_start_units),
+                        )
+                    )
+                    start_units.append(next_start_units)
+
+            start_times = [first_time, *boundary_times]
+            end_times = [*boundary_times, fill_time]
+            periods = []
+            for period_index, simple_return in enumerate(simple_returns):
+                start_kind = (
+                    orvyquant.PortfolioReturnPointKind.OPENING_EQUITY
+                    if period_index == 0
+                    else orvyquant.PortfolioReturnPointKind.POST_FLOW_BOUNDARY
+                )
+                end_kind = (
+                    orvyquant.PortfolioReturnPointKind.PRE_FLOW_BOUNDARY
+                    if period_index < len(boundary_times)
+                    else orvyquant.PortfolioReturnPointKind.SCHEDULED_OBSERVATION
+                )
+                periods.append(
+                    orvyquant.PortfolioReturnPeriod(
+                        start_times[period_index],
+                        end_times[period_index],
+                        money(start_units[period_index]),
+                        money(end_units[period_index]),
+                        simple_return,
+                        orvyquant.PortfolioReturnPointSource(
+                            start_kind, max(0, period_index - 1)
+                        ),
+                        orvyquant.PortfolioReturnPointSource(
+                            end_kind,
+                            period_index
+                            if period_index < len(boundary_times)
+                            else 1,
+                        ),
+                    )
+                )
+            return orvyquant.PortfolioReturnSeries(
+                "python.flow-adjusted-return",
+                "1",
+                result.metadata.run_id,
+                result.observation_count,
+                result.metadata.observation_schedule,
+                840,
+                orvyquant.MetricStatus.VALID,
+                periods,
+                flow_boundaries,
+            )
+
+        returns_a = make_return_series([0.01, 0.035, -0.02, 0.045])
+        returns_b = make_return_series([0.04, 0.01, 0.03, -0.002])
+        self.assertTrue(returns_a.is_consistent())
+        self.assertTrue(returns_b.is_consistent())
+        experiment = orvyquant.ExperimentSelection("python-search", "1", result, [7])
+        trial_a = experiment.add_trial("trial-a", "config-a", result, returns_a)
+        trial_b = experiment.add_trial("trial-b", "config-b", result, returns_b)
+        self.assertTrue(trial_a["recorded"])
+        self.assertTrue(trial_a["eligible"])
+        self.assertTrue(trial_b["recorded"])
+        self.assertTrue(trial_b["eligible"])
+        self.assertTrue(experiment.is_consistent())
+        self.assertEqual(experiment.attempt_count, 2)
+        self.assertEqual(experiment.trial_ids, ["trial-a", "trial-b"])
+        experiment.mark_search_history_complete()
+        dsr = experiment.calculate_deflated_sharpe(
+            "trial-a", 0.0, 2, 3.0, "declared-grid-search-count"
+        )
+        self.assertTrue(dsr["succeeded"], dsr["error_kind"])
+        self.assertEqual(dsr["probability"]["status"], "valid")
+        self.assertIsNotNone(dsr["probability"]["value"])
+        pbo = experiment.calculate_pbo(
+            4,
+            orvyquant.CscvSelectionMetric.MEAN_RETURN,
+            orvyquant.CscvRankTieRule.MIDRANK,
+            100,
+        )
+        self.assertTrue(pbo["succeeded"], pbo["error_kind"])
+        self.assertEqual(pbo["probability"]["status"], "valid")
+        self.assertEqual(pbo["trial_count"], 2)
+        self.assertEqual(pbo["partition_count"], 6)
+        self.assertEqual(len(pbo["rank_logits"]), 6)
+        excluded_trial = experiment.record_ineligible(
+            "pruned", "config-c", orvyquant.ExperimentTrialStatus.EXCLUDED, "dominated"
+        )
+        self.assertTrue(excluded_trial["recorded"])
+        duplicate_trial = experiment.record_ineligible(
+            "pruned", "config-d", orvyquant.ExperimentTrialStatus.EXCLUDED, "duplicate"
+        )
+        self.assertFalse(duplicate_trial["recorded"])
+        self.assertTrue(experiment.is_consistent())
+
         custom_report = json.loads(result.to_json(custom_results))
         self.assertEqual(
             custom_report["python_custom_metrics"][0]["name"], "python.return-check"

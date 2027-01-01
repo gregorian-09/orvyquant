@@ -48,6 +48,9 @@
 #include "orvyquant/domain/headers/instruments/tick_size.hpp"
 #include "orvyquant/domain/headers/instruments/instrument_terms.hpp"
 #include "orvyquant/domain/headers/results/observation_schedule.hpp"
+#include "orvyquant/domain/headers/results/portfolio_return_series.hpp"
+#include "orvyquant/domain/headers/results/experiment_selection.hpp"
+#include "orvyquant/domain/headers/results/cscv_pbo.hpp"
 #include "orvyquant/domain/headers/results/run_metric_evaluation.hpp"
 #include "orvyquant/domain/headers/results/run_result_report.hpp"
 #include "orvyquant/engine/headers/engine.hpp"
@@ -1590,6 +1593,14 @@ namespace {
         return output;
     }
 
+    /** @brief Carries native trade-analysis output or its stage-level failure. */
+    struct PythonTradeAnalysisOutcome {
+        bool succeeded{};
+        std::string stage;
+        std::string error_kind;
+        std::optional<orvyquant::TradeOutcomeAnalysis> result;
+    };
+
     /** @brief Owns the canonical C++ result and exposes reports and built-in metrics. */
     class PythonRunResult {
     public:
@@ -1603,6 +1614,10 @@ namespace {
 
         [[nodiscard]] const orvyquant::RunMetadata &metadata() const noexcept {
             return result_.metadata;
+        }
+
+        [[nodiscard]] const orvyquant::RunResult<> &native_result() const noexcept {
+            return result_;
         }
 
         [[nodiscard]] std::string completion() const {
@@ -1834,9 +1849,393 @@ namespace {
             return output;
         }
 
+        /** @brief Builds native time-weighted returns from captured equity evidence. */
+        [[nodiscard]] nb::dict calculate_return_series(
+                const std::vector<orvyquant::PortfolioFlowBoundary> &flow_boundaries) const {
+            const orvyquant::RunResultView<> view{result_};
+            const auto calculated =
+                    orvyquant::TimeWeightedPortfolioReturnPolicy::calculate(
+                            view, std::span<const orvyquant::PortfolioFlowBoundary>{flow_boundaries});
+            auto output = nb::dict();
+            set_python_dict_item(output, "succeeded", calculated.has_value());
+            if (!calculated) {
+                auto error = std::string{"unknown"};
+                switch (calculated.error()) {
+                case orvyquant::PortfolioReturnError::InvalidRunMetadata:
+                    error = "invalid_run_metadata";
+                    break;
+                case orvyquant::PortfolioReturnError::InvalidFlowBoundary:
+                    error = "invalid_flow_boundary";
+                    break;
+                case orvyquant::PortfolioReturnError::OutOfOrderObservations:
+                    error = "out_of_order_observations";
+                    break;
+                case orvyquant::PortfolioReturnError::ArithmeticOutOfRange:
+                    error = "arithmetic_out_of_range";
+                    break;
+                }
+                set_python_dict_item(output, "error_kind", error);
+                set_python_dict_item(output, "series", nb::none());
+                return output;
+            }
+            set_python_dict_item(output, "error_kind", "");
+            set_python_dict_item(output, "series", nb::cast(calculated.value()));
+            return output;
+        }
+
+        /** @brief Runs native trade accounting with optional Python policy adapters. */
+        [[nodiscard]] PythonTradeAnalysisOutcome analyze_trade_outcomes(
+                nb::object realization_model, nb::object grouping_model,
+                nb::object cost_allocation_model) const {
+            if (realization_model.is_none()) {
+                throw nb::type_error("realization_model is required for trade analysis");
+            }
+            const auto view = orvyquant::RunResultView<>{result_};
+            auto self = nb::cast(this, nb::rv_policy::reference);
+            policy_detail::TradeRealizationModelAdapter realization{
+                    std::move(realization_model), std::move(self)};
+            if (grouping_model.is_none()) {
+                const orvyquant::PositionCycleTradeGroupingPolicy grouping{};
+                if (cost_allocation_model.is_none()) {
+                    const orvyquant::ExecutionQuantityTradeCostPolicy cost{
+                            orvyquant::RoundingMode::HalfEven,
+                            orvyquant::TradeCostRemainderDestination::ClosingCycle};
+                    return analyze_with(view, realization, grouping, cost);
+                }
+                policy_detail::TradeCostAllocationModelAdapter cost{
+                        std::move(cost_allocation_model), nb::cast(this, nb::rv_policy::reference)};
+                return analyze_with(view, realization, grouping, cost);
+            }
+            policy_detail::TradeGroupingModelAdapter grouping{
+                    std::move(grouping_model), nb::cast(this, nb::rv_policy::reference)};
+            if (cost_allocation_model.is_none()) {
+                const orvyquant::ExecutionQuantityTradeCostPolicy cost{
+                        orvyquant::RoundingMode::HalfEven,
+                        orvyquant::TradeCostRemainderDestination::ClosingCycle};
+                return analyze_with(view, realization, grouping, cost);
+            }
+            policy_detail::TradeCostAllocationModelAdapter cost{
+                    std::move(cost_allocation_model), nb::cast(this, nb::rv_policy::reference)};
+            return analyze_with(view, realization, grouping, cost);
+        }
+
     private:
+        template <typename Realization, typename Grouping, typename Cost>
+        [[nodiscard]] PythonTradeAnalysisOutcome analyze_with(
+                const orvyquant::RunResultView<> &view, const Realization &realization,
+                const Grouping &grouping, const Cost &cost) const {
+            const auto statistics =
+                    orvyquant::DefaultTradeStatisticsPolicy{orvyquant::RoundingMode::HalfEven};
+            auto result = orvyquant::analyze_trade_outcomes(
+                    view, realization, grouping, cost, statistics);
+            if (result) {
+                return PythonTradeAnalysisOutcome{
+                        .succeeded = true,
+                        .stage = {},
+                        .error_kind = {},
+                        .result = std::move(result).value()};
+            }
+            const auto stage = std::visit(
+                    []<typename Error>(const Error &) -> std::string {
+                        if constexpr (std::same_as<Error, orvyquant::TradeRealizationError>) {
+                            return "realization";
+                        } else if constexpr (std::same_as<Error, orvyquant::TradeGroupingError>) {
+                            return "grouping";
+                        } else if constexpr (std::same_as<Error,
+                                                          orvyquant::TradeCostAllocationError>) {
+                            return "cost_allocation";
+                        } else if constexpr (std::same_as<Error,
+                                                          orvyquant::TradeNetOutcomeError>) {
+                            return "net_outcome";
+                        } else {
+                            return "statistics";
+                        }
+                    },
+                    result.error().detail);
+            return PythonTradeAnalysisOutcome{
+                    .succeeded = false,
+                    .stage = stage,
+                    .error_kind = "policy_rejected_or_returned_invalid_data",
+                    .result = std::nullopt};
+        }
+
         orvyquant::RunResult<> result_;
         std::string replay_error_;
+    };
+
+    /** @brief Owns comparable run attempts used by DSR and CSCV-PBO calculations. */
+    class PythonExperimentSelection {
+    public:
+        PythonExperimentSelection(std::string name, std::string version,
+                                  const PythonRunResult &baseline,
+                                  const std::vector<std::uint32_t> &instrument_ids) {
+            instrument_universe_.reserve(instrument_ids.size());
+            for (const auto id : instrument_ids) {
+                instrument_universe_.push_back(orvyquant::InstrumentId{id});
+            }
+            auto common = orvyquant::make_experiment_comparability_key(
+                    baseline.metadata(), instrument_universe_);
+            if (!common) {
+                throw nb::value_error("baseline run metadata or instrument universe is invalid");
+            }
+            experiment_ = orvyquant::ExperimentResult{
+                    .identity = {.name = std::move(name), .version = std::move(version)},
+                    .comparability = std::move(common).value(),
+                    .search_history_complete = false,
+                    .attempts = {}};
+            if (!experiment_.identity.is_valid()) {
+                throw nb::value_error("experiment name and version must not be empty");
+            }
+        }
+
+        /** @brief Adds a run with native or caller-supplied validated returns. */
+        [[nodiscard]] nb::dict add_trial(const std::string &trial_id,
+                                         const std::string &configuration_digest,
+                                         const PythonRunResult &run,
+                                         const nb::object &provided_returns) {
+            if (trial_id.empty() || configuration_digest.empty() || contains_trial(trial_id)) {
+                return trial_receipt(false, false, "invalid_or_duplicate_trial_identity");
+            }
+            auto returns = std::optional<orvyquant::PortfolioReturnSeries>{};
+            if (provided_returns.is_none()) {
+                const auto view = orvyquant::RunResultView<>{run.native_result()};
+                const auto calculated =
+                        orvyquant::TimeWeightedPortfolioReturnPolicy::calculate(
+                                view, std::span<const orvyquant::PortfolioFlowBoundary>{});
+                if (!calculated) {
+                    return trial_receipt(false, false, "return_calculation_failed");
+                }
+                returns = calculated.value();
+            } else {
+                try {
+                    returns = nb::cast<orvyquant::PortfolioReturnSeries>(provided_returns);
+                } catch (...) {
+                    PyErr_Clear();
+                    return trial_receipt(false, false, "invalid_return_series_type");
+                }
+            }
+            if (returns->status != orvyquant::MetricStatus::Valid) {
+                if (!returns->is_consistent() ||
+                    returns->source_run_id != run.metadata().run_id ||
+                    returns->reporting_currency != experiment_.comparability.reporting_currency ||
+                    !orvyquant::experiment_detail::same_descriptor(
+                            returns->observation_schedule,
+                            experiment_.comparability.observation_schedule)) {
+                    return trial_receipt(false, false, "invalid_incomplete_trial");
+                }
+                const auto observed_key = orvyquant::make_experiment_comparability_key(
+                        run.metadata(), instrument_universe_);
+                if (!observed_key ||
+                    !orvyquant::experiment_detail::same_key(
+                            observed_key.value(), experiment_.comparability)) {
+                    return trial_receipt(false, false, "incompatible_run");
+                }
+                auto reason = std::string{"return series is incomplete or not selectable"};
+                if (!returns->diagnostics.empty()) {
+                    reason = returns->diagnostics.front().message;
+                }
+                auto trial = orvyquant::ExperimentTrial{
+                        .trial_id = trial_id,
+                        .run_id = run.metadata().run_id,
+                        .configuration_digest = configuration_digest,
+                        .status = orvyquant::ExperimentTrialStatus::Incomplete,
+                        .reason = std::move(reason),
+                        .comparability = experiment_.comparability,
+                        .returns = std::move(returns)};
+                if (!trial.is_consistent()) {
+                    return trial_receipt(false, false, "invalid_incomplete_trial");
+                }
+                experiment_.attempts.push_back(std::move(trial));
+                return trial_receipt(true, false, "");
+            }
+            auto trial = orvyquant::make_eligible_experiment_trial(
+                    trial_id, configuration_digest, run.metadata(), instrument_universe_,
+                    std::move(*returns), experiment_.comparability);
+            if (!trial) {
+                return trial_receipt(false, false, experiment_trial_error(trial.error()));
+            }
+            experiment_.attempts.push_back(std::move(trial).value());
+            return trial_receipt(true, true, "");
+        }
+
+        /** @brief Records a failed or deliberately excluded search attempt. */
+        [[nodiscard]] nb::dict record_ineligible(const std::string &trial_id,
+                                                 const std::string &configuration_digest,
+                                                 const orvyquant::ExperimentTrialStatus status,
+                                                 std::string reason) {
+            if (trial_id.empty() || configuration_digest.empty() || contains_trial(trial_id) ||
+                status == orvyquant::ExperimentTrialStatus::Eligible || reason.empty()) {
+                return trial_receipt(false, false, "invalid_ineligible_trial");
+            }
+            auto trial = orvyquant::ExperimentTrial{
+                    .trial_id = trial_id,
+                    .run_id = {},
+                    .configuration_digest = configuration_digest,
+                    .status = status,
+                    .reason = std::move(reason),
+                    .comparability = experiment_.comparability,
+                    .returns = std::nullopt};
+            if (!trial.is_consistent()) {
+                return trial_receipt(false, false, "invalid_ineligible_trial");
+            }
+            experiment_.attempts.push_back(std::move(trial));
+            return trial_receipt(true, false, "");
+        }
+
+        void mark_search_history_complete(const bool complete) noexcept {
+            experiment_.search_history_complete = complete;
+        }
+
+        [[nodiscard]] bool is_consistent() const { return experiment_.is_consistent(); }
+
+        [[nodiscard]] std::size_t attempt_count() const noexcept {
+            return experiment_.attempts.size();
+        }
+
+        [[nodiscard]] nb::list trial_ids() const {
+            auto output = nb::list();
+            for (const auto &attempt : experiment_.attempts) {
+                output.append(attempt.trial_id);
+            }
+            return output;
+        }
+
+        [[nodiscard]] nb::dict calculate_deflated_sharpe(
+                const std::string &selected_trial_id, const double risk_free_return,
+                const nb::int_ &minimum_observations,
+                const double effective_independent_trials,
+                const std::string &trial_count_method) const {
+            const auto minimum = checked_python_unsigned_integer(minimum_observations);
+            if (minimum > std::numeric_limits<std::size_t>::max()) {
+                throw nb::value_error("minimum_observations is outside the platform range");
+            }
+            const auto config = orvyquant::DeflatedSharpeConfig{
+                    .per_period_risk_free_return = risk_free_return,
+                    .minimum_observations = static_cast<std::size_t>(minimum),
+                    .effective_independent_trials = effective_independent_trials,
+                    .trial_count_method = trial_count_method};
+            const auto result =
+                    orvyquant::DeflatedSharpePolicy{config}.calculate(experiment_, selected_trial_id);
+            auto output = nb::dict();
+            set_python_dict_item(output, "succeeded", result.has_value());
+            if (!result) {
+                set_python_dict_item(output, "error_kind",
+                                     std::string{deflated_sharpe_error(result.error())});
+                set_python_dict_item(output, "probability", nb::none());
+                set_python_dict_item(output, "expected_maximum_sharpe", nb::none());
+                return output;
+            }
+            set_python_dict_item(output, "error_kind", "");
+            set_python_dict_item(output, "probability", metric_result_object(result.value().probability));
+            set_python_dict_item(output, "expected_maximum_sharpe",
+                                 metric_result_object(result.value().expected_maximum_sharpe));
+            return output;
+        }
+
+        [[nodiscard]] nb::dict calculate_pbo(
+                const nb::int_ &contiguous_blocks,
+                const orvyquant::CscvSelectionMetric selection_metric,
+                const orvyquant::CscvRankTieRule rank_tie_rule,
+                const nb::int_ &maximum_partitions) const {
+            const auto blocks = checked_python_unsigned_integer(contiguous_blocks);
+            const auto maximum = checked_python_unsigned_integer(maximum_partitions);
+            if (blocks > std::numeric_limits<std::uint16_t>::max() ||
+                maximum > std::numeric_limits<std::size_t>::max()) {
+                throw nb::value_error("CSCV configuration is outside the supported integer range");
+            }
+            const auto config = orvyquant::CscvPboConfig{
+                    .contiguous_blocks = static_cast<std::uint16_t>(blocks),
+                    .selection_metric = selection_metric,
+                    .rank_tie_rule = rank_tie_rule,
+                    .maximum_partitions = static_cast<std::size_t>(maximum)};
+            const auto result = orvyquant::CscvPboPolicy{config}.calculate(experiment_);
+            auto output = nb::dict();
+            set_python_dict_item(output, "succeeded", result.has_value());
+            if (!result) {
+                set_python_dict_item(output, "error_kind", std::string{pbo_error(result.error())});
+                return output;
+            }
+            const auto &report = result.value();
+            set_python_dict_item(output, "error_kind", "");
+            set_python_dict_item(output, "probability", metric_result_object(report.probability));
+            set_python_dict_item(output, "rank_logits", report.rank_logits);
+            set_python_dict_item(output, "selected_trial_ids", report.selected_trial_ids);
+            set_python_dict_item(output, "trial_count", report.trial_count);
+            set_python_dict_item(output, "partition_count", report.partition_count);
+            return output;
+        }
+
+    private:
+        [[nodiscard]] bool contains_trial(const std::string_view trial_id) const noexcept {
+            return std::ranges::any_of(experiment_.attempts, [trial_id](const auto &attempt) {
+                return attempt.trial_id == trial_id;
+            });
+        }
+
+        [[nodiscard]] static nb::dict trial_receipt(const bool recorded, const bool eligible,
+                                                    const std::string_view error_kind) {
+            auto output = nb::dict();
+            set_python_dict_item(output, "recorded", recorded);
+            set_python_dict_item(output, "eligible", eligible);
+            set_python_dict_item(output, "error_kind", std::string{error_kind});
+            return output;
+        }
+
+        [[nodiscard]] static std::string_view experiment_trial_error(
+                const orvyquant::ExperimentTrialError error) noexcept {
+            switch (error) {
+            case orvyquant::ExperimentTrialError::InvalidRunMetadata:
+                return "invalid_run_metadata";
+            case orvyquant::ExperimentTrialError::InvalidInstrumentUniverse:
+                return "invalid_instrument_universe";
+            case orvyquant::ExperimentTrialError::InvalidReturnSeries:
+                return "invalid_return_series";
+            case orvyquant::ExperimentTrialError::IncompatibleRun:
+                return "incompatible_run";
+            case orvyquant::ExperimentTrialError::InvalidTrialIdentity:
+                return "invalid_trial_identity";
+            }
+            return "unknown";
+        }
+
+        [[nodiscard]] static std::string_view deflated_sharpe_error(
+                const orvyquant::DeflatedSharpeError error) noexcept {
+            switch (error) {
+            case orvyquant::DeflatedSharpeError::InvalidConfiguration:
+                return "invalid_configuration";
+            case orvyquant::DeflatedSharpeError::InvalidExperiment:
+                return "invalid_experiment";
+            case orvyquant::DeflatedSharpeError::TrialNotEligible:
+                return "trial_not_eligible";
+            case orvyquant::DeflatedSharpeError::ArithmeticOutOfRange:
+                return "arithmetic_out_of_range";
+            }
+            return "unknown";
+        }
+
+        [[nodiscard]] static std::string_view pbo_error(
+                const orvyquant::CscvPboError error) noexcept {
+            switch (error) {
+            case orvyquant::CscvPboError::InvalidConfiguration:
+                return "invalid_configuration";
+            case orvyquant::CscvPboError::InvalidExperiment:
+                return "invalid_experiment";
+            case orvyquant::CscvPboError::InsufficientTrials:
+                return "insufficient_trials";
+            case orvyquant::CscvPboError::InsufficientPeriods:
+                return "insufficient_periods";
+            case orvyquant::CscvPboError::PartitionLimitExceeded:
+                return "partition_limit_exceeded";
+            case orvyquant::CscvPboError::UndefinedSelectionMetric:
+                return "undefined_selection_metric";
+            case orvyquant::CscvPboError::ArithmeticOutOfRange:
+                return "arithmetic_out_of_range";
+            }
+            return "unknown";
+        }
+
+        std::vector<orvyquant::InstrumentId> instrument_universe_;
+        orvyquant::ExperimentResult experiment_;
     };
 
     /** @brief Separates capture setup failure from a completed or aborted run result. */
@@ -4314,9 +4713,22 @@ NB_MODULE(orvyquant, module) {
             });
 
     nb::class_<orvyquant::Position>(module, "Position")
-            .def_prop_ro("instrument_id", [](const orvyquant::Position &position) {
-                return static_cast<std::uint32_t>(position.instrument_id());
-            })
+            .def_static("from_parts", [](const nb::int_ &instrument_id, const orvyquant::PositionSide side, const orvyquant::Quantity quantity) {
+                            const auto id = orvyquant::InstrumentId{
+                                    instrument_id_value(instrument_id)};
+                            auto position = orvyquant::Position{id};
+                            if (quantity.scaled_units() == 0) {
+                                if (side != orvyquant::PositionSide::Flat) {
+                                    throw nb::value_error("a zero quantity must have flat side");
+                                }
+                                return position;
+                            }
+                            if (side == orvyquant::PositionSide::Flat ||
+                                !position.apply_adjustment(side, quantity)) {
+                                throw nb::value_error("position parts are inconsistent");
+                            }
+                            return position; }, nb::arg("instrument_id"), nb::arg("side"), nb::arg("quantity"))
+            .def_prop_ro("instrument_id", [](const orvyquant::Position &position) { return static_cast<std::uint32_t>(position.instrument_id()); })
             .def_prop_ro("side", &orvyquant::Position::side)
             .def_prop_ro("quantity", &orvyquant::Position::quantity);
 
@@ -4800,6 +5212,140 @@ NB_MODULE(orvyquant, module) {
                 return value.inputs;
             });
 
+    /** @brief Exposes metric completeness states used by return and selection results. */
+    nb::enum_<orvyquant::MetricStatus>(module, "MetricStatus")
+            .value("VALID", orvyquant::MetricStatus::Valid)
+            .value("INCOMPLETE", orvyquant::MetricStatus::Incomplete)
+            .value("INSUFFICIENT_INPUT", orvyquant::MetricStatus::InsufficientInput)
+            .value("NOT_APPLICABLE", orvyquant::MetricStatus::NotApplicable)
+            .value("FAILED", orvyquant::MetricStatus::Failed);
+
+    nb::enum_<orvyquant::ExperimentTrialStatus>(module, "ExperimentTrialStatus")
+            .value("ELIGIBLE", orvyquant::ExperimentTrialStatus::Eligible)
+            .value("FAILED", orvyquant::ExperimentTrialStatus::Failed)
+            .value("INCOMPLETE", orvyquant::ExperimentTrialStatus::Incomplete)
+            .value("EXCLUDED", orvyquant::ExperimentTrialStatus::Excluded);
+
+    nb::enum_<orvyquant::CscvSelectionMetric>(module, "CscvSelectionMetric")
+            .value("MEAN_RETURN", orvyquant::CscvSelectionMetric::MeanReturn)
+            .value("SHARPE", orvyquant::CscvSelectionMetric::Sharpe);
+
+    nb::enum_<orvyquant::CscvRankTieRule>(module, "CscvRankTieRule")
+            .value("MIDRANK", orvyquant::CscvRankTieRule::Midrank)
+            .value("WORST_RANK", orvyquant::CscvRankTieRule::WorstRank);
+
+    nb::enum_<orvyquant::PortfolioReturnPointKind>(module, "PortfolioReturnPointKind")
+            .value("OPENING_EQUITY", orvyquant::PortfolioReturnPointKind::OpeningEquity)
+            .value("SCHEDULED_OBSERVATION",
+                   orvyquant::PortfolioReturnPointKind::ScheduledObservation)
+            .value("PRE_FLOW_BOUNDARY", orvyquant::PortfolioReturnPointKind::PreFlowBoundary)
+            .value("POST_FLOW_BOUNDARY", orvyquant::PortfolioReturnPointKind::PostFlowBoundary);
+
+    nb::class_<orvyquant::PortfolioReturnPointSource>(module, "PortfolioReturnPointSource")
+            .def(nb::new_([](const orvyquant::PortfolioReturnPointKind kind,
+                             const nb::int_ &index) {
+                     const auto value = checked_python_unsigned_integer(index);
+                     if (value > std::numeric_limits<std::size_t>::max()) {
+                         throw nb::value_error("return point source index is outside the platform range");
+                     }
+                     return orvyquant::PortfolioReturnPointSource{
+                             .kind = kind, .index = static_cast<std::size_t>(value)};
+                 }),
+                 nb::arg("kind"), nb::arg("index") = 0)
+            .def_ro("kind", &orvyquant::PortfolioReturnPointSource::kind)
+            .def_ro("index", &orvyquant::PortfolioReturnPointSource::index);
+
+    nb::class_<orvyquant::PortfolioReturnPeriod>(module, "PortfolioReturnPeriod")
+            .def(nb::new_([](const orvyquant::MarketTimestamp start_at,
+                             const orvyquant::MarketTimestamp end_at,
+                             const orvyquant::Money start_equity,
+                             const orvyquant::Money end_equity,
+                             const double simple_return,
+                             const orvyquant::PortfolioReturnPointSource start_source,
+                             const orvyquant::PortfolioReturnPointSource end_source) {
+                     return orvyquant::PortfolioReturnPeriod{
+                             .start_at = start_at,
+                             .end_at = end_at,
+                             .start_equity = start_equity,
+                             .end_equity = end_equity,
+                             .simple_return = simple_return,
+                             .start_source = start_source,
+                             .end_source = end_source};
+                 }),
+                 nb::arg("start_at"), nb::arg("end_at"), nb::arg("start_equity"),
+                 nb::arg("end_equity"), nb::arg("simple_return"), nb::arg("start_source"),
+                 nb::arg("end_source"))
+            .def_ro("start_at", &orvyquant::PortfolioReturnPeriod::start_at)
+            .def_ro("end_at", &orvyquant::PortfolioReturnPeriod::end_at)
+            .def_ro("start_equity", &orvyquant::PortfolioReturnPeriod::start_equity)
+            .def_ro("end_equity", &orvyquant::PortfolioReturnPeriod::end_equity)
+            .def_ro("simple_return", &orvyquant::PortfolioReturnPeriod::simple_return)
+            .def_ro("start_source", &orvyquant::PortfolioReturnPeriod::start_source)
+            .def_ro("end_source", &orvyquant::PortfolioReturnPeriod::end_source)
+            .def("is_consistent", &orvyquant::PortfolioReturnPeriod::is_consistent);
+
+    nb::class_<orvyquant::PortfolioFlowBoundary>(module, "PortfolioFlowBoundary")
+            .def(nb::new_([](const orvyquant::MarketTimestamp effective_at,
+                             const orvyquant::EquityObservation &before_flow,
+                             const orvyquant::EquityObservation &after_flow) {
+                     return orvyquant::PortfolioFlowBoundary{
+                             .effective_at = effective_at,
+                             .before_flow = before_flow,
+                             .after_flow = after_flow};
+                 }),
+                 nb::arg("effective_at"), nb::arg("before_flow"), nb::arg("after_flow"))
+            .def_ro("effective_at", &orvyquant::PortfolioFlowBoundary::effective_at)
+            .def_ro("before_flow", &orvyquant::PortfolioFlowBoundary::before_flow)
+            .def_ro("after_flow", &orvyquant::PortfolioFlowBoundary::after_flow);
+
+    nb::class_<orvyquant::PortfolioReturnSeries>(module, "PortfolioReturnSeries")
+            .def(nb::new_([](std::string policy_name, std::string policy_version,
+                             std::string source_run_id,
+                             const nb::int_ &source_observation_count,
+                             orvyquant::ResultComponentDescriptor observation_schedule,
+                             const nb::int_ &reporting_currency_id,
+                             const orvyquant::MetricStatus status,
+                             std::vector<orvyquant::PortfolioReturnPeriod> periods,
+                             std::vector<orvyquant::PortfolioFlowBoundary> flow_boundaries,
+                             std::vector<orvyquant::MetricDiagnostic> diagnostics) {
+                     const auto observation_count =
+                             checked_python_unsigned_integer(source_observation_count);
+                     if (observation_count > std::numeric_limits<std::size_t>::max()) {
+                         throw nb::value_error("source_observation_count is outside the platform range");
+                     }
+                     return orvyquant::PortfolioReturnSeries{
+                             .policy = {.name = std::move(policy_name),
+                                        .version = std::move(policy_version)},
+                             .source_run_id = std::move(source_run_id),
+                             .source_observation_count =
+                                     static_cast<std::size_t>(observation_count),
+                             .observation_schedule = std::move(observation_schedule),
+                             .reporting_currency = currency_id_value(reporting_currency_id),
+                             .status = status,
+                             .periods = std::move(periods),
+                             .flow_boundaries = std::move(flow_boundaries),
+                             .diagnostics = std::move(diagnostics)};
+                 }),
+                 nb::arg("policy_name"), nb::arg("policy_version"), nb::arg("source_run_id"),
+                 nb::arg("source_observation_count"), nb::arg("observation_schedule"),
+                 nb::arg("reporting_currency_id"), nb::arg("status"),
+                 nb::arg("periods") = std::vector<orvyquant::PortfolioReturnPeriod>{},
+                 nb::arg("flow_boundaries") = std::vector<orvyquant::PortfolioFlowBoundary>{},
+                 nb::arg("diagnostics") = std::vector<orvyquant::MetricDiagnostic>{})
+            .def_ro("policy", &orvyquant::PortfolioReturnSeries::policy)
+            .def_ro("source_run_id", &orvyquant::PortfolioReturnSeries::source_run_id)
+            .def_ro("source_observation_count",
+                    &orvyquant::PortfolioReturnSeries::source_observation_count)
+            .def_ro("observation_schedule", &orvyquant::PortfolioReturnSeries::observation_schedule)
+            .def_prop_ro("reporting_currency_id", [](const orvyquant::PortfolioReturnSeries &value) {
+                return static_cast<std::uint32_t>(value.reporting_currency);
+            })
+            .def_ro("status", &orvyquant::PortfolioReturnSeries::status)
+            .def_ro("periods", &orvyquant::PortfolioReturnSeries::periods)
+            .def_ro("flow_boundaries", &orvyquant::PortfolioReturnSeries::flow_boundaries)
+            .def_ro("diagnostics", &orvyquant::PortfolioReturnSeries::diagnostics)
+            .def("is_consistent", &orvyquant::PortfolioReturnSeries::is_consistent);
+
     nb::enum_<orvyquant::EquityObservationStatus>(module, "EquityObservationStatus")
             .value("COMPLETE", orvyquant::EquityObservationStatus::Complete)
             .value("INCOMPLETE", orvyquant::EquityObservationStatus::Incomplete);
@@ -4966,8 +5512,7 @@ NB_MODULE(orvyquant, module) {
             .def_prop_ro("initial_equity", &PythonRunResult::initial_equity,
                          nb::rv_policy::reference_internal)
             .def_prop_ro("failure", &PythonRunResult::failure)
-            .def("to_json",
-                 [](const PythonRunResult &result, const nb::object &custom_metrics) {
+            .def("to_json", [](const PythonRunResult &result, const nb::object &custom_metrics) {
                      if (custom_metrics.is_none()) {
                          return result.json();
                      }
@@ -4975,21 +5520,494 @@ NB_MODULE(orvyquant, module) {
                          PyTuple_Check(custom_metrics.ptr()) == 0) {
                          throw nb::type_error("custom_metrics must be a list or tuple or None");
                      }
-                     return result.json_with_custom_metrics(custom_metrics);
-                 },
-                 nb::arg("custom_metrics") = nb::none())
+                     return result.json_with_custom_metrics(custom_metrics); }, nb::arg("custom_metrics") = nb::none())
             .def("terminal_summary", &PythonRunResult::terminal_summary)
-            .def("calculate_metrics", &PythonRunResult::calculate_metrics,
-                 nb::arg("risk_free_returns") = std::vector<double>{},
-                 nb::arg("target_returns") = std::vector<double>{})
-            .def("evaluate_custom_metrics", &PythonRunResult::evaluate_custom_metrics,
-                 nb::arg("metrics"),
-                 "Evaluate independent Python metrics against this immutable run result.");
+            .def("calculate_metrics", &PythonRunResult::calculate_metrics, nb::arg("risk_free_returns") = std::vector<double>{}, nb::arg("target_returns") = std::vector<double>{})
+            .def("calculate_return_series", &PythonRunResult::calculate_return_series, nb::arg("flow_boundaries") = std::vector<orvyquant::PortfolioFlowBoundary>{})
+            .def("analyze_trade_outcomes", &PythonRunResult::analyze_trade_outcomes, nb::arg("realization_model"), nb::arg("grouping_model") = nb::none(), nb::arg("cost_allocation_model") = nb::none(), "Group captured position changes and calculate source-currency trade metrics.")
+            .def("evaluate_custom_metrics", &PythonRunResult::evaluate_custom_metrics, nb::arg("metrics"), "Evaluate independent Python metrics against this immutable run result.");
 
     nb::class_<PythonRunCaptureOutcome>(module, "RunCaptureOutcome")
             .def_ro("captured", &PythonRunCaptureOutcome::captured)
             .def_ro("error_kind", &PythonRunCaptureOutcome::error_kind)
             .def_prop_ro("result", [](PythonRunCaptureOutcome &outcome) -> PythonRunResult * { return outcome.result ? std::addressof(*outcome.result) : nullptr; }, nb::rv_policy::reference_internal);
+
+    nb::class_<orvyquant::MetricDiagnostic>(module, "MetricDiagnostic")
+            .def(nb::new_([](std::string code, std::string message) {
+                     return orvyquant::MetricDiagnostic{
+                             .code = std::move(code), .message = std::move(message)};
+                 }),
+                 nb::arg("code"), nb::arg("message"))
+            .def_ro("code", &orvyquant::MetricDiagnostic::code)
+            .def_ro("message", &orvyquant::MetricDiagnostic::message);
+
+    nb::enum_<orvyquant::PositionAccountingSourceKind>(module, "PositionAccountingSourceKind")
+            .value("EXECUTION", orvyquant::PositionAccountingSourceKind::Execution)
+            .value("LIFECYCLE", orvyquant::PositionAccountingSourceKind::Lifecycle);
+
+    nb::enum_<orvyquant::TradeRealizationStatus>(module, "TradeRealizationStatus")
+            .value("COMPLETE", orvyquant::TradeRealizationStatus::Complete)
+            .value("INCOMPLETE", orvyquant::TradeRealizationStatus::Incomplete)
+            .value("UNSUPPORTED", orvyquant::TradeRealizationStatus::Unsupported)
+            .value("FAILED", orvyquant::TradeRealizationStatus::Failed);
+
+    nb::class_<orvyquant::TradeRealizedAllocation>(module, "TradeRealizedAllocation")
+            .def(nb::new_([](const std::uint64_t sequence, const nb::int_ &instrument_id,
+                             const orvyquant::PositionAccountingSourceKind source_kind,
+                             const orvyquant::PositionSide side, const orvyquant::Quantity quantity,
+                             const nb::int_ &quantity_scale, const orvyquant::Money gross_realized,
+                             const std::optional<std::uint64_t> opening_execution_id,
+                             const std::optional<std::uint64_t> closing_execution_id) {
+                     const auto scale = checked_python_unsigned_integer(quantity_scale);
+                     if (scale > orvyquant::max_quantity_decimal_places) {
+                         throw nb::value_error("quantity_decimal_places must be between 0 and 18");
+                     }
+                     return orvyquant::TradeRealizedAllocation{
+                             .accounting_sequence = sequence,
+                             .instrument_id = orvyquant::InstrumentId{
+                                     instrument_id_value(instrument_id)},
+                             .source_kind = source_kind,
+                             .position_side = side,
+                             .quantity = quantity,
+                             .quantity_decimal_places = static_cast<std::uint8_t>(scale),
+                             .gross_realized = gross_realized,
+                             .opening_execution_id = opening_execution_id ? std::optional{orvyquant::ExecutionId{*opening_execution_id}} : std::nullopt,
+                             .closing_execution_id = closing_execution_id ? std::optional{orvyquant::ExecutionId{*closing_execution_id}} : std::nullopt};
+                 }),
+                 nb::arg("accounting_sequence"), nb::arg("instrument_id"),
+                 nb::arg("source_kind"), nb::arg("position_side"), nb::arg("quantity"),
+                 nb::arg("quantity_decimal_places"), nb::arg("gross_realized"),
+                 nb::arg("opening_execution_id") = std::nullopt,
+                 nb::arg("closing_execution_id") = std::nullopt)
+            .def_prop_ro("instrument_id", [](const orvyquant::TradeRealizedAllocation &value) {
+                return static_cast<std::uint32_t>(value.instrument_id);
+            })
+            .def_ro("accounting_sequence", &orvyquant::TradeRealizedAllocation::accounting_sequence)
+            .def_ro("source_kind", &orvyquant::TradeRealizedAllocation::source_kind)
+            .def_ro("position_side", &orvyquant::TradeRealizedAllocation::position_side)
+            .def_ro("quantity", &orvyquant::TradeRealizedAllocation::quantity)
+            .def_ro("quantity_decimal_places", &orvyquant::TradeRealizedAllocation::quantity_decimal_places)
+            .def_ro("gross_realized", &orvyquant::TradeRealizedAllocation::gross_realized)
+            .def_prop_ro("opening_execution_id", [](const orvyquant::TradeRealizedAllocation &value) -> std::optional<std::uint64_t> {
+                return value.opening_execution_id
+                               ? std::optional{static_cast<std::uint64_t>(
+                                         *value.opening_execution_id)}
+                               : std::nullopt;
+            })
+            .def_prop_ro("closing_execution_id", [](const orvyquant::TradeRealizedAllocation &value) -> std::optional<std::uint64_t> {
+                return value.closing_execution_id
+                               ? std::optional{static_cast<std::uint64_t>(
+                                         *value.closing_execution_id)}
+                               : std::nullopt;
+            })
+            .def("is_consistent", &orvyquant::TradeRealizedAllocation::is_consistent);
+
+    nb::class_<orvyquant::TradeRealizationCoverage>(module, "TradeRealizationCoverage")
+            .def(nb::new_([](const nb::int_ &instrument_id, std::string model_name,
+                             std::string model_version,
+                             const orvyquant::TradeRealizationStatus status,
+                             std::vector<orvyquant::MetricDiagnostic> diagnostics) {
+                     return orvyquant::TradeRealizationCoverage{
+                             .instrument_id = orvyquant::InstrumentId{
+                                     instrument_id_value(instrument_id)},
+                             .model = {.name = std::move(model_name), .version = std::move(model_version)},
+                             .status = status,
+                             .diagnostics = std::move(diagnostics)};
+                 }),
+                 nb::arg("instrument_id"), nb::arg("model_name"), nb::arg("model_version"),
+                 nb::arg("status"), nb::arg("diagnostics") = std::vector<orvyquant::MetricDiagnostic>{})
+            .def_prop_ro("instrument_id", [](const orvyquant::TradeRealizationCoverage &value) {
+                return static_cast<std::uint32_t>(value.instrument_id);
+            })
+            .def_prop_ro("model", [](const orvyquant::TradeRealizationCoverage &value) {
+                return nb::make_tuple(value.model.name, value.model.version);
+            })
+            .def_ro("status", &orvyquant::TradeRealizationCoverage::status)
+            .def_ro("diagnostics", &orvyquant::TradeRealizationCoverage::diagnostics)
+            .def("is_consistent", &orvyquant::TradeRealizationCoverage::is_consistent);
+
+    nb::class_<orvyquant::TradeRealizationSeries>(module, "TradeRealizationSeries")
+            .def(nb::init<>())
+            .def_rw("allocations", &orvyquant::TradeRealizationSeries::allocations)
+            .def_rw("coverage", &orvyquant::TradeRealizationSeries::coverage)
+            .def("is_consistent", &orvyquant::TradeRealizationSeries::is_consistent);
+
+    nb::enum_<orvyquant::TradeOutcomeState>(module, "TradeOutcomeState")
+            .value("CLOSED", orvyquant::TradeOutcomeState::Closed)
+            .value("OPEN", orvyquant::TradeOutcomeState::Open);
+
+    nb::enum_<orvyquant::TradeExecutionRole>(module, "TradeExecutionRole")
+            .value("ENTRY", orvyquant::TradeExecutionRole::Entry)
+            .value("EXIT", orvyquant::TradeExecutionRole::Exit);
+
+    nb::class_<orvyquant::TradeExecutionParticipation>(module, "TradeExecutionParticipation")
+            .def(nb::new_([](const std::uint64_t sequence, const std::uint64_t execution_id,
+                             const orvyquant::TradeExecutionRole role,
+                             const orvyquant::Quantity quantity,
+                             const nb::int_ &quantity_scale) {
+                     const auto scale = checked_python_unsigned_integer(quantity_scale);
+                     if (scale > orvyquant::max_quantity_decimal_places) {
+                         throw nb::value_error("quantity_decimal_places must be between 0 and 18");
+                     }
+                     return orvyquant::TradeExecutionParticipation{
+                             .accounting_sequence = sequence,
+                             .execution_id = orvyquant::ExecutionId{execution_id},
+                             .role = role,
+                             .quantity = quantity,
+                             .quantity_decimal_places = static_cast<std::uint8_t>(scale)};
+                 }),
+                 nb::arg("accounting_sequence"), nb::arg("execution_id"), nb::arg("role"),
+                 nb::arg("quantity"), nb::arg("quantity_decimal_places"))
+            .def_ro("accounting_sequence", &orvyquant::TradeExecutionParticipation::accounting_sequence)
+            .def_prop_ro("execution_id", [](const orvyquant::TradeExecutionParticipation &value) {
+                return static_cast<std::uint64_t>(value.execution_id);
+            })
+            .def_ro("role", &orvyquant::TradeExecutionParticipation::role)
+            .def_ro("quantity", &orvyquant::TradeExecutionParticipation::quantity)
+            .def_ro("quantity_decimal_places", &orvyquant::TradeExecutionParticipation::quantity_decimal_places)
+            .def("is_consistent", &orvyquant::TradeExecutionParticipation::is_consistent);
+
+    nb::class_<orvyquant::TradeCycleOutcome>(module, "TradeCycleOutcome")
+            .def(nb::new_([](const std::uint64_t id, const nb::int_ &instrument_id,
+                             const orvyquant::PositionSide direction,
+                             const orvyquant::TradeOutcomeState state,
+                             const std::uint64_t opened_sequence,
+                             const std::optional<std::uint64_t> closed_sequence,
+                             const orvyquant::MarketTimestamp opened_at,
+                             const std::optional<orvyquant::MarketTimestamp> closed_at,
+                             const bool opened_before_run,
+                             const orvyquant::Position remaining_position,
+                             const orvyquant::TradeRealizationStatus realization_status,
+                             std::string realization_model_name,
+                             std::string realization_model_version,
+                             std::vector<std::uint64_t> accounting_sequences,
+                             std::vector<std::uint64_t> entry_execution_ids,
+                             std::vector<std::uint64_t> exit_execution_ids,
+                             std::vector<orvyquant::TradeExecutionParticipation> participations,
+                             std::vector<orvyquant::TradeRealizedAllocation> allocations,
+                             std::vector<orvyquant::MetricDiagnostic> diagnostics) {
+                     auto entries = std::vector<orvyquant::ExecutionId>{};
+                     auto exits = std::vector<orvyquant::ExecutionId>{};
+                     entries.reserve(entry_execution_ids.size());
+                     exits.reserve(exit_execution_ids.size());
+                     for (const auto id_value : entry_execution_ids) {
+                         entries.push_back(orvyquant::ExecutionId{id_value});
+                     }
+                     for (const auto id_value : exit_execution_ids) {
+                         exits.push_back(orvyquant::ExecutionId{id_value});
+                     }
+                     return orvyquant::TradeCycleOutcome{
+                             .id = id,
+                             .instrument_id = orvyquant::InstrumentId{
+                                     instrument_id_value(instrument_id)},
+                             .direction = direction,
+                             .state = state,
+                             .opened_sequence = opened_sequence,
+                             .closed_sequence = closed_sequence,
+                             .opened_at = opened_at,
+                             .closed_at = closed_at,
+                             .opened_before_run = opened_before_run,
+                             .remaining_position = remaining_position,
+                             .realization_status = realization_status,
+                             .realization_model = {.name = std::move(realization_model_name), .version = std::move(realization_model_version)},
+                             .accounting_sequences = std::move(accounting_sequences),
+                             .entry_executions = std::move(entries),
+                             .exit_executions = std::move(exits),
+                             .execution_participations = std::move(participations),
+                             .realized_allocations = std::move(allocations),
+                             .diagnostics = std::move(diagnostics)};
+                 }),
+                 nb::arg("id"), nb::arg("instrument_id"), nb::arg("direction"),
+                 nb::arg("state"), nb::arg("opened_sequence"), nb::arg("closed_sequence"),
+                 nb::arg("opened_at"), nb::arg("closed_at"), nb::arg("opened_before_run"),
+                 nb::arg("remaining_position"), nb::arg("realization_status"),
+                 nb::arg("realization_model_name") = "",
+                 nb::arg("realization_model_version") = "",
+                 nb::arg("accounting_sequences") = std::vector<std::uint64_t>{},
+                 nb::arg("entry_execution_ids") = std::vector<std::uint64_t>{},
+                 nb::arg("exit_execution_ids") = std::vector<std::uint64_t>{},
+                 nb::arg("participations") =
+                         std::vector<orvyquant::TradeExecutionParticipation>{},
+                 nb::arg("allocations") = std::vector<orvyquant::TradeRealizedAllocation>{},
+                 nb::arg("diagnostics") = std::vector<orvyquant::MetricDiagnostic>{})
+            .def_prop_ro("instrument_id", [](const orvyquant::TradeCycleOutcome &value) {
+                return static_cast<std::uint32_t>(value.instrument_id);
+            })
+            .def_ro("id", &orvyquant::TradeCycleOutcome::id)
+            .def_ro("direction", &orvyquant::TradeCycleOutcome::direction)
+            .def_ro("state", &orvyquant::TradeCycleOutcome::state)
+            .def_ro("opened_sequence", &orvyquant::TradeCycleOutcome::opened_sequence)
+            .def_ro("closed_sequence", &orvyquant::TradeCycleOutcome::closed_sequence)
+            .def_ro("opened_at", &orvyquant::TradeCycleOutcome::opened_at)
+            .def_ro("closed_at", &orvyquant::TradeCycleOutcome::closed_at)
+            .def_ro("opened_before_run", &orvyquant::TradeCycleOutcome::opened_before_run)
+            .def_ro("remaining_position", &orvyquant::TradeCycleOutcome::remaining_position)
+            .def_ro("realization_status", &orvyquant::TradeCycleOutcome::realization_status)
+            .def_prop_ro("realization_model", [](const orvyquant::TradeCycleOutcome &value) {
+                return nb::make_tuple(value.realization_model.name,
+                                      value.realization_model.version);
+            })
+            .def_ro("accounting_sequences", &orvyquant::TradeCycleOutcome::accounting_sequences)
+            .def_prop_ro("entry_execution_ids", [](const orvyquant::TradeCycleOutcome &value) {
+                auto output = std::vector<std::uint64_t>{};
+                output.reserve(value.entry_executions.size());
+                for (const auto id : value.entry_executions) {
+                    output.push_back(static_cast<std::uint64_t>(id));
+                }
+                return output;
+            })
+            .def_prop_ro("exit_execution_ids", [](const orvyquant::TradeCycleOutcome &value) {
+                auto output = std::vector<std::uint64_t>{};
+                output.reserve(value.exit_executions.size());
+                for (const auto id : value.exit_executions) {
+                    output.push_back(static_cast<std::uint64_t>(id));
+                }
+                return output;
+            })
+            .def_ro("execution_participations", &orvyquant::TradeCycleOutcome::execution_participations)
+            .def_ro("realized_allocations", &orvyquant::TradeCycleOutcome::realized_allocations)
+            .def_ro("diagnostics", &orvyquant::TradeCycleOutcome::diagnostics)
+            .def("is_consistent", &orvyquant::TradeCycleOutcome::is_consistent);
+
+    nb::class_<orvyquant::TradeOutcomeSeries>(module, "TradeOutcomeSeries")
+            .def(nb::init<>())
+            .def_rw("closed_cycles", &orvyquant::TradeOutcomeSeries::closed_cycles)
+            .def_rw("open_cycles", &orvyquant::TradeOutcomeSeries::open_cycles)
+            .def_rw("diagnostics", &orvyquant::TradeOutcomeSeries::diagnostics)
+            .def("is_consistent", &orvyquant::TradeOutcomeSeries::is_consistent);
+
+    nb::enum_<orvyquant::TradeCostSourceKind>(module, "TradeCostSourceKind")
+            .value("EXECUTION_FEE", orvyquant::TradeCostSourceKind::ExecutionFee)
+            .value("ORDER_LIFECYCLE_FEE", orvyquant::TradeCostSourceKind::OrderLifecycleFee);
+
+    nb::class_<orvyquant::TradeCostAllocation>(module, "TradeCostAllocation")
+            .def(nb::new_([](const std::uint64_t cycle_id,
+                             const orvyquant::TradeCostSourceKind source_kind,
+                             const orvyquant::FeePosting source_posting,
+                             const orvyquant::Money allocated_amount,
+                             const std::optional<std::uint64_t> execution_id,
+                             const orvyquant::Quantity attributed_quantity,
+                             const nb::int_ &quantity_scale) {
+                     const auto scale = checked_python_unsigned_integer(quantity_scale);
+                     if (scale > orvyquant::max_quantity_decimal_places) {
+                         throw nb::value_error("quantity_decimal_places must be between 0 and 18");
+                     }
+                     return orvyquant::TradeCostAllocation{
+                             .cycle_id = cycle_id,
+                             .source_kind = source_kind,
+                             .source_posting = source_posting,
+                             .allocated_amount = allocated_amount,
+                             .execution_id = execution_id
+                                                     ? std::optional{orvyquant::ExecutionId{
+                                                               *execution_id}}
+                                                     : std::nullopt,
+                             .attributed_quantity = attributed_quantity,
+                             .quantity_decimal_places = static_cast<std::uint8_t>(scale)};
+                 }),
+                 nb::arg("cycle_id"), nb::arg("source_kind"), nb::arg("source_posting"),
+                 nb::arg("allocated_amount"), nb::arg("execution_id"),
+                 nb::arg("attributed_quantity"), nb::arg("quantity_decimal_places"))
+            .def_ro("cycle_id", &orvyquant::TradeCostAllocation::cycle_id)
+            .def_ro("source_kind", &orvyquant::TradeCostAllocation::source_kind)
+            .def_ro("source_posting", &orvyquant::TradeCostAllocation::source_posting)
+            .def_ro("allocated_amount", &orvyquant::TradeCostAllocation::allocated_amount)
+            .def_prop_ro("execution_id", [](const orvyquant::TradeCostAllocation &value) -> std::optional<std::uint64_t> {
+                return value.execution_id
+                               ? std::optional{static_cast<std::uint64_t>(*value.execution_id)}
+                               : std::nullopt;
+            })
+            .def_ro("attributed_quantity", &orvyquant::TradeCostAllocation::attributed_quantity)
+            .def_ro("quantity_decimal_places", &orvyquant::TradeCostAllocation::quantity_decimal_places)
+            .def("is_consistent", &orvyquant::TradeCostAllocation::is_consistent);
+
+    nb::class_<orvyquant::UnallocatedTradeCost>(module, "UnallocatedTradeCost")
+            .def(nb::new_([](const orvyquant::TradeCostSourceKind source_kind,
+                             const orvyquant::FeePosting posting,
+                             const std::optional<std::uint64_t> execution_id,
+                             std::string reason) {
+                     return orvyquant::UnallocatedTradeCost{
+                             .source_kind = source_kind,
+                             .posting = posting,
+                             .execution_id = execution_id
+                                                     ? std::optional{orvyquant::ExecutionId{
+                                                               *execution_id}}
+                                                     : std::nullopt,
+                             .reason = std::move(reason)};
+                 }),
+                 nb::arg("source_kind"), nb::arg("posting"), nb::arg("execution_id"),
+                 nb::arg("reason"))
+            .def_ro("source_kind", &orvyquant::UnallocatedTradeCost::source_kind)
+            .def_ro("posting", &orvyquant::UnallocatedTradeCost::posting)
+            .def_prop_ro("execution_id", [](const orvyquant::UnallocatedTradeCost &value) -> std::optional<std::uint64_t> {
+                return value.execution_id
+                               ? std::optional{static_cast<std::uint64_t>(*value.execution_id)}
+                               : std::nullopt;
+            })
+            .def_ro("reason", &orvyquant::UnallocatedTradeCost::reason)
+            .def("is_consistent", &orvyquant::UnallocatedTradeCost::is_consistent);
+
+    nb::class_<orvyquant::TradeCostAllocationSeries>(module, "TradeCostAllocationSeries")
+            .def(nb::new_([](std::string policy_name, std::string policy_version,
+                             std::vector<orvyquant::TradeCostAllocation> allocations,
+                             std::vector<orvyquant::UnallocatedTradeCost> unallocated) {
+                     return orvyquant::TradeCostAllocationSeries{
+                             .policy = {.name = std::move(policy_name),
+                                        .version = std::move(policy_version)},
+                             .allocations = std::move(allocations),
+                             .unallocated = std::move(unallocated)};
+                 }),
+                 nb::arg("policy_name"), nb::arg("policy_version"),
+                 nb::arg("allocations") = std::vector<orvyquant::TradeCostAllocation>{},
+                 nb::arg("unallocated") = std::vector<orvyquant::UnallocatedTradeCost>{})
+            .def_ro("allocations", &orvyquant::TradeCostAllocationSeries::allocations)
+            .def_ro("unallocated", &orvyquant::TradeCostAllocationSeries::unallocated)
+            .def_prop_ro("policy", [](const orvyquant::TradeCostAllocationSeries &value) {
+                return nb::make_tuple(value.policy.name, value.policy.version);
+            })
+            .def("is_consistent", &orvyquant::TradeCostAllocationSeries::is_consistent);
+
+    nb::class_<orvyquant::TradeCurrencyOutcome>(module, "TradeCurrencyOutcome")
+            .def_prop_ro("currency_id", [](const orvyquant::TradeCurrencyOutcome &value) {
+                return static_cast<std::uint32_t>(value.currency_id);
+            })
+            .def_ro("gross_realized", &orvyquant::TradeCurrencyOutcome::gross_realized)
+            .def_ro("signed_costs", &orvyquant::TradeCurrencyOutcome::signed_costs)
+            .def_ro("net_realized", &orvyquant::TradeCurrencyOutcome::net_realized)
+            .def("is_consistent", &orvyquant::TradeCurrencyOutcome::is_consistent);
+
+    nb::class_<orvyquant::TradeNetCycleOutcome>(module, "TradeNetCycleOutcome")
+            .def_prop_ro("cycle_id", [](const orvyquant::TradeNetCycleOutcome &value) {
+                return value.cycle_id;
+            })
+            .def_prop_ro("instrument_id", [](const orvyquant::TradeNetCycleOutcome &value) {
+                return static_cast<std::uint32_t>(value.instrument_id);
+            })
+            .def_ro("state", &orvyquant::TradeNetCycleOutcome::state)
+            .def_ro("closed_sequence", &orvyquant::TradeNetCycleOutcome::closed_sequence)
+            .def_ro("opened_at", &orvyquant::TradeNetCycleOutcome::opened_at)
+            .def_ro("closed_at", &orvyquant::TradeNetCycleOutcome::closed_at)
+            .def_ro("realization_complete", &orvyquant::TradeNetCycleOutcome::realization_complete)
+            .def_ro("currency_components", &orvyquant::TradeNetCycleOutcome::currency_components)
+            .def_ro("diagnostics", &orvyquant::TradeNetCycleOutcome::diagnostics)
+            .def("is_consistent", &orvyquant::TradeNetCycleOutcome::is_consistent);
+
+    nb::class_<orvyquant::TradeNetOutcomeSeries>(module, "TradeNetOutcomeSeries")
+            .def_ro("closed_cycles", &orvyquant::TradeNetOutcomeSeries::closed_cycles)
+            .def_ro("open_cycles", &orvyquant::TradeNetOutcomeSeries::open_cycles)
+            .def_ro("unallocated_costs", &orvyquant::TradeNetOutcomeSeries::unallocated_costs)
+            .def_ro("diagnostics", &orvyquant::TradeNetOutcomeSeries::diagnostics)
+            .def_prop_ro("cost_policy", [](const orvyquant::TradeNetOutcomeSeries &value) {
+                return nb::make_tuple(value.cost_policy.name, value.cost_policy.version);
+            })
+            .def("is_consistent", &orvyquant::TradeNetOutcomeSeries::is_consistent);
+
+    nb::class_<orvyquant::TradeMetricCounts>(module, "TradeMetricCounts")
+            .def_ro("closed_cycles", &orvyquant::TradeMetricCounts::closed_cycles)
+            .def_ro("complete_cycles", &orvyquant::TradeMetricCounts::complete_cycles)
+            .def_ro("incomplete_cycles", &orvyquant::TradeMetricCounts::incomplete_cycles)
+            .def_ro("winners", &orvyquant::TradeMetricCounts::winners)
+            .def_ro("losers", &orvyquant::TradeMetricCounts::losers)
+            .def_ro("break_even", &orvyquant::TradeMetricCounts::break_even)
+            .def_ro("unallocated_costs", &orvyquant::TradeMetricCounts::unallocated_costs);
+
+    nb::class_<orvyquant::TradeStreakSummary>(module, "TradeStreakSummary")
+            .def_ro("current_wins", &orvyquant::TradeStreakSummary::current_wins)
+            .def_ro("maximum_wins", &orvyquant::TradeStreakSummary::maximum_wins)
+            .def_ro("current_losses", &orvyquant::TradeStreakSummary::current_losses)
+            .def_ro("maximum_losses", &orvyquant::TradeStreakSummary::maximum_losses);
+
+    nb::class_<orvyquant::TradeHoldingDurationSummary>(module, "TradeHoldingDurationSummary")
+            .def_ro("measured_cycles", &orvyquant::TradeHoldingDurationSummary::measured_cycles)
+            .def_prop_ro("total_nanoseconds", [](const orvyquant::TradeHoldingDurationSummary &value) {
+                return value.total.count();
+            })
+            .def_prop_ro("average_nanoseconds", [](const orvyquant::TradeHoldingDurationSummary &value) {
+                return value.average.count();
+            });
+
+    nb::class_<orvyquant::TradeStatisticsByCurrency>(module, "TradeStatisticsByCurrency")
+            .def_prop_ro("currency_id", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return static_cast<std::uint32_t>(value.currency_id);
+            })
+            .def_prop_ro("counts", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.counts);
+            })
+            .def_prop_ro("win_rate", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.win_rate);
+            })
+            .def_prop_ro("net_profit", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.net_profit);
+            })
+            .def_prop_ro("gross_profit", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.gross_profit);
+            })
+            .def_prop_ro("gross_loss", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.gross_loss);
+            })
+            .def_prop_ro("profit_factor", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.profit_factor);
+            })
+            .def_prop_ro("expectancy", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.expectancy);
+            })
+            .def_prop_ro("average_win", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.average_win);
+            })
+            .def_prop_ro("average_loss", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.average_loss);
+            })
+            .def_prop_ro("streaks", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.streaks);
+            })
+            .def_prop_ro("holding_duration", [](const orvyquant::TradeStatisticsByCurrency &value) {
+                return metric_result_object(value.holding_duration);
+            });
+
+    nb::class_<orvyquant::TradeStatisticsReport>(module, "TradeStatisticsReport")
+            .def_ro("by_currency", &orvyquant::TradeStatisticsReport::by_currency)
+            .def_ro("open_cycle_count", &orvyquant::TradeStatisticsReport::open_cycle_count)
+            .def_ro("diagnostics", &orvyquant::TradeStatisticsReport::diagnostics)
+            .def("is_consistent", &orvyquant::TradeStatisticsReport::is_consistent);
+
+    nb::class_<orvyquant::TradeOutcomeAnalysis>(module, "TradeOutcomeAnalysis")
+            .def_ro("realizations", &orvyquant::TradeOutcomeAnalysis::realizations)
+            .def_ro("outcomes", &orvyquant::TradeOutcomeAnalysis::outcomes)
+            .def_ro("costs", &orvyquant::TradeOutcomeAnalysis::costs)
+            .def_ro("net_outcomes", &orvyquant::TradeOutcomeAnalysis::net_outcomes)
+            .def_ro("statistics", &orvyquant::TradeOutcomeAnalysis::statistics);
+
+    nb::class_<PythonTradeAnalysisOutcome>(module, "TradeAnalysisOutcome")
+            .def_ro("succeeded", &PythonTradeAnalysisOutcome::succeeded)
+            .def_ro("stage", &PythonTradeAnalysisOutcome::stage)
+            .def_ro("error_kind", &PythonTradeAnalysisOutcome::error_kind)
+            .def_prop_ro("result", [](PythonTradeAnalysisOutcome &outcome) -> orvyquant::TradeOutcomeAnalysis * { return outcome.result ? std::addressof(*outcome.result) : nullptr; }, nb::rv_policy::reference_internal);
+
+    /** @brief Owns validated trial history for built-in DSR and CSCV-PBO metrics. */
+    nb::class_<PythonExperimentSelection>(module, "ExperimentSelection")
+            .def(nb::init<std::string, std::string, const PythonRunResult &,
+                          const std::vector<std::uint32_t> &>(),
+                 nb::arg("name"), nb::arg("version"), nb::arg("baseline_run"),
+                 nb::arg("instrument_universe"))
+            .def("add_trial", &PythonExperimentSelection::add_trial,
+                 nb::arg("trial_id"), nb::arg("configuration_digest"), nb::arg("run"),
+                 nb::arg("returns") = nb::none())
+            .def("record_ineligible", &PythonExperimentSelection::record_ineligible,
+                 nb::arg("trial_id"), nb::arg("configuration_digest"), nb::arg("status"),
+                 nb::arg("reason"))
+            .def("mark_search_history_complete",
+                 &PythonExperimentSelection::mark_search_history_complete,
+                 nb::arg("complete") = true)
+            .def("is_consistent", &PythonExperimentSelection::is_consistent)
+            .def_prop_ro("attempt_count", &PythonExperimentSelection::attempt_count)
+            .def_prop_ro("trial_ids", &PythonExperimentSelection::trial_ids)
+            .def("calculate_deflated_sharpe",
+                 &PythonExperimentSelection::calculate_deflated_sharpe,
+                 nb::arg("selected_trial_id"), nb::arg("risk_free_return"),
+                 nb::arg("minimum_observations"),
+                 nb::arg("effective_independent_trials"), nb::arg("trial_count_method"))
+            .def("calculate_pbo", &PythonExperimentSelection::calculate_pbo,
+                 nb::arg("contiguous_blocks"), nb::arg("selection_metric"),
+                 nb::arg("rank_tie_rule"), nb::arg("maximum_partitions"));
 
     nb::class_<orvyquant::BarInterval>(module, "BarInterval")
             .def_static("from_bounds", &make_bar_interval, nb::arg("start"), nb::arg("end"))

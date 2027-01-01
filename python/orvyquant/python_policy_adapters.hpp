@@ -12,6 +12,7 @@
 #include "orvyquant/engine/headers/instrument_lifecycle_model.hpp"
 #include "orvyquant/domain/headers/accounting/cost_basis.hpp"
 #include "orvyquant/domain/headers/execution/next_quote_midpoint.hpp"
+#include "orvyquant/domain/headers/results/trade_analysis.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -328,7 +329,8 @@ namespace {
                         dict_set(output, "family_key", family.family_key);
                         dict_set(output, "normalized_metadata", family.normalized_metadata);
                     }
-                }, revision.family_terms);
+                },
+                           revision.family_terms);
                 return output;
             }
 
@@ -426,6 +428,99 @@ namespace {
             nb::object model_;
             nb::object state_{nb::none()};
             std::uint64_t version_{};
+        };
+
+        /** @brief Calls a Python family model against an immutable captured run. */
+        class TradeRealizationModelAdapter {
+        public:
+            TradeRealizationModelAdapter(nb::object model, nb::object run)
+                : model_{std::move(model)}, run_{std::move(run)} {
+                if (!nb::hasattr(model_, "realize") ||
+                    PyCallable_Check(model_.attr("realize").ptr()) == 0) {
+                    throw nb::type_error("realization_model must provide callable realize()");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Result<orvyquant::TradeRealizationSeries,
+                                            orvyquant::TradeRealizationError>
+            realize(const orvyquant::RunResultView<> &) const {
+                using Outcome = orvyquant::Result<orvyquant::TradeRealizationSeries,
+                                                  orvyquant::TradeRealizationError>;
+                try {
+                    return Outcome::success(nb::cast<orvyquant::TradeRealizationSeries>(
+                            model_.attr("realize")(run_)));
+                } catch (...) {
+                    PyErr_Clear();
+                    return Outcome::failure(orvyquant::TradeRealizationError::InvalidRunFacts);
+                }
+            }
+
+        private:
+            nb::object model_;
+            nb::object run_;
+        };
+
+        /** @brief Adapts a custom grouping result while preserving native validation. */
+        class TradeGroupingModelAdapter {
+        public:
+            TradeGroupingModelAdapter(nb::object model, nb::object run)
+                : model_{std::move(model)}, run_{std::move(run)} {
+                if (!nb::hasattr(model_, "group") ||
+                    PyCallable_Check(model_.attr("group").ptr()) == 0) {
+                    throw nb::type_error("grouping_model must provide callable group()");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Result<orvyquant::TradeOutcomeSeries,
+                                            orvyquant::TradeGroupingError>
+            group(const orvyquant::RunResultView<> &,
+                  const orvyquant::TradeRealizationSeries &realizations) const {
+                using Outcome = orvyquant::Result<orvyquant::TradeOutcomeSeries,
+                                                  orvyquant::TradeGroupingError>;
+                try {
+                    return Outcome::success(nb::cast<orvyquant::TradeOutcomeSeries>(
+                            model_.attr("group")(run_, nb::cast(realizations))));
+                } catch (...) {
+                    PyErr_Clear();
+                    return Outcome::failure(orvyquant::TradeGroupingError::InvalidRealizationSeries);
+                }
+            }
+
+        private:
+            nb::object model_;
+            nb::object run_;
+        };
+
+        /** @brief Adapts custom fee/cost attribution and returns native typed allocations. */
+        class TradeCostAllocationModelAdapter {
+        public:
+            TradeCostAllocationModelAdapter(nb::object model, nb::object run)
+                : model_{std::move(model)}, run_{std::move(run)} {
+                if (!nb::hasattr(model_, "allocate") ||
+                    PyCallable_Check(model_.attr("allocate").ptr()) == 0) {
+                    throw nb::type_error("cost_allocation_model must provide callable allocate()");
+                }
+            }
+
+            [[nodiscard]] orvyquant::Result<orvyquant::TradeCostAllocationSeries,
+                                            orvyquant::TradeCostAllocationError>
+            allocate(const orvyquant::RunResultView<> &,
+                     const orvyquant::TradeOutcomeSeries &outcomes) const {
+                using Outcome = orvyquant::Result<orvyquant::TradeCostAllocationSeries,
+                                                  orvyquant::TradeCostAllocationError>;
+                try {
+                    return Outcome::success(nb::cast<orvyquant::TradeCostAllocationSeries>(
+                            model_.attr("allocate")(run_, nb::cast(outcomes))));
+                } catch (...) {
+                    PyErr_Clear();
+                    return Outcome::failure(
+                            orvyquant::TradeCostAllocationError::InvalidAllocationPolicy);
+                }
+            }
+
+        private:
+            nb::object model_;
+            nb::object run_;
         };
 
         /** @brief Runs the generic native lifecycle model or a staged Python model. */
