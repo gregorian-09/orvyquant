@@ -389,7 +389,7 @@ grouped direct-order commands, and canonical result capture for every built-in
 accounted execution policy are in place. Python user-defined execution, risk,
 and fee-commit policies remain composed in C++; Python cash and fee callbacks
 cover transaction preparation only. Event-batch callback delivery and
-callback-performance measurement remain separate work. Wheel generation is
-configured for CPython 3.12–3.14 across the documented operating-system and
-architecture matrix; release automation and validation on native macOS and
-Windows builders remain to be completed.
+callback-performance measurement remain separate work. The GitHub Actions
+wheel workflow builds and import-smoke-tests CPython 3.12–3.14 wheels on the
+documented native operating systems and architectures, plus manylinux 2.28
+Linux wheels. Publishing release artifacts remains separate work.
