@@ -142,7 +142,8 @@ namespace orvyquant {
         MarketTimestamp available_at_;
     };
 
-    static_assert(sizeof(ReplayEvent) <= 96);
+    // Supported standard libraries lay out the payload variant differently.
+    static_assert(sizeof(ReplayEvent) <= 104);
     static_assert(std::is_trivially_copyable_v<ReplayEvent>);
 
 }  // namespace orvyquant
